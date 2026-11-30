@@ -134,3 +134,15 @@ jobs:
       # service account against a real API server (test/smoke/run.sh).
       - name: Shipped processor image in kind
         run: test/smoke/run.sh
+
+  nodestatus:
+    name: Node status writer (real API server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      # The writer as the node controller's service account in kind, and a second account refused.
+      - name: Node status writer in kind
+        run: test/nodestatus/run.sh
