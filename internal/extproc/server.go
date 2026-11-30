@@ -197,15 +197,16 @@ type Record struct {
 	// StopReason is how the provider said the response ended, in its own
 	// terms: the Anthropic stop_reason, the OpenAI chat finish_reason, or the
 	// OpenAI Responses status ("completed", "incomplete", "failed").
-	StopReason        string   `json:"stop_reason,omitempty"`
-	FirstChunkAfterMs float64  `json:"first_chunk_after_ms,omitempty"` // request EOS to first response chunk, as seen here
-	ChunkProcMaxUs    int64    `json:"chunk_proc_max_us"`
-	ChunkProcAvgUs    int64    `json:"chunk_proc_avg_us"`
-	EarlyEOS          bool     `json:"early_eos,omitempty"`
-	WatchdogFired     bool     `json:"watchdog_fired,omitempty"`
-	WebSocket         *WSStats `json:"websocket,omitempty"`
-	ObservabilityMode bool     `json:"observability_mode,omitempty"`
-	Ended             string   `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected
+	StopReason        string     `json:"stop_reason,omitempty"`
+	FirstChunkAfterMs float64    `json:"first_chunk_after_ms,omitempty"` // request EOS to first response chunk, as seen here
+	ChunkProcMaxUs    int64      `json:"chunk_proc_max_us"`
+	ChunkProcAvgUs    int64      `json:"chunk_proc_avg_us"`
+	EarlyEOS          bool       `json:"early_eos,omitempty"`
+	WatchdogFired     bool       `json:"watchdog_fired,omitempty"`
+	WebSocket         *WSStats   `json:"websocket,omitempty"`
+	MCP               *MCPRecord `json:"mcp,omitempty"`
+	ObservabilityMode bool       `json:"observability_mode,omitempty"`
+	Ended             string     `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected
 }
 
 // Verdict is the evaluator's verdict as the record carries it.
@@ -302,6 +303,7 @@ type txn struct {
 	track              streamfmt.Tracker // items and stop reason of the response stream
 	eosSent            bool
 	emitted            bool
+	mcp                mcpState
 
 	// Shared with the watchdog goroutine.
 	provider      atomic.Value // string: the provider Classify named
@@ -407,6 +409,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			t.rec.WatchdogFired = true
 		}
 		t.rec.Ended = how
+		t.rec.MCP = t.mcp.record()
 		if n := t.rec.ResponseChunks; n > 0 {
 			t.rec.ChunkProcAvgUs = t.procTotal.Microseconds() / int64(n)
 		}
@@ -569,6 +572,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if strings.EqualFold(h["upgrade"], "websocket") {
 			t.rec.WebSocket = &WSStats{}
 		}
+		t.mcp.headersSeen(h)
 		if a := req.GetAttributes()["envoy.filters.http.ext_proc"]; a != nil {
 			f := a.GetFields()
 			t.rec.Downstream = f["source.address"].GetStringValue()
@@ -634,6 +638,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if eos {
 			t.reqEOSAt = time.Now()
 		}
+		_, _ = t.mcp.body.Write(chunk)
 		if t.eval == nil || t.eval.decided {
 			return bodyResponse(chunk, eos), nil
 		}
@@ -897,6 +902,7 @@ func (t *txn) wsChunk(d *wsframe.Decoder, chunk []byte, in bool) {
 // trackEvent follows the items and the stop reason of the response stream, in
 // whichever of the known formats it arrives.
 func (t *txn) trackEvent(ev sse.Event) {
+	t.mcp.event(ev)
 	t.track.Event(ev)
 	if t.track.StopReason != "" {
 		t.rec.StopReason = t.track.StopReason

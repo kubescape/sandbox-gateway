@@ -49,6 +49,8 @@ type Request struct {
 	Model              string
 	HasModel           bool
 	Degraded           bool
+	// MCP is set for an MCP request (see MCPRequest).
+	MCP *MCPRequest
 }
 
 // Verdict is the evaluator's decision for one request.

@@ -1,0 +1,213 @@
+package extproc
+
+import (
+	"encoding/json"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+
+	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+)
+
+const mcpCall = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_weather","arguments":{"city":"Oslo"}}}`
+
+// mcpEval is a fake evaluator that also answers MCP requests in JSON-RPC.
+type mcpEval struct {
+	*fakeEval
+	got []plugin.MCPRequest
+}
+
+func (m *mcpEval) MCPDenyResponse(r plugin.MCPRequest, v plugin.Verdict) (int, http.Header, []byte) {
+	m.mu.Lock()
+	m.got = append(m.got, r)
+	m.mu.Unlock()
+	h := http.Header{}
+	h.Set("Content-Type", "application/json")
+	return 200, h, []byte(`{"jsonrpc":"2.0","id":` + r.Calls[0].ID + `,"error":{"code":-32003,"message":"` + v.Rule + `"}}`)
+}
+
+func sendMCPHeaders(t *testing.T, st extprocv3.ExternalProcessor_ProcessClient, kv ...string) {
+	t.Helper()
+	sendHeaders(t, st, append([]string{":path", "/mcp", ":authority", "mcp.example.com", "content-type", "application/json",
+		"accept", "application/json, text/event-stream"}, kv...)...)
+}
+
+// The JSON-RPC body is read as it streams, whatever the chunk boundaries.
+func TestMCPRequestReachesEvaluator(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	sendMCPHeaders(t, st, "mcp-protocol-version", "2025-06-18", "mcp-session-id", "s-1")
+	sendBody(t, st, mcpCall[:20], false)
+	sendBody(t, st, mcpCall[20:61], false)
+	recv(t, st)
+	sendBody(t, st, mcpCall[61:], true)
+	recv(t, st)
+	want := &plugin.MCPRequest{ProtocolVersion: "2025-06-18", HasSession: true,
+		Calls: []plugin.MCPCall{{Method: "tools/call", ID: "7", Tool: "get_weather"}}}
+	if got := h.eval.lastRequest().MCP; !reflect.DeepEqual(got, want) {
+		t.Fatalf("MCP = %+v", got)
+	}
+}
+
+// A tool name too long to read reaches the evaluator marked, not as a call with no tool.
+func TestMCPOverlongToolIsMarked(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	sendMCPHeaders(t, st)
+	sendBody(t, st, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"`+strings.Repeat("x", 300)+`"}}`, true)
+	recv(t, st)
+	got := h.eval.lastRequest().MCP
+	if got == nil || len(got.Calls) != 1 || !got.Calls[0].Overlong || got.Calls[0].Tool != "" || got.Calls[0].Method != "tools/call" {
+		t.Fatalf("MCP = %+v", got)
+	}
+}
+
+// With MCP headers and a body that is not JSON-RPC, nothing of the body reaches the evaluator.
+func TestMCPHeadersWithOtherBody(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	sendMCPHeaders(t, st, "mcp-protocol-version", "2025-06-18")
+	sendBody(t, st, `[{"a":1},{"b":2}]`, true)
+	recv(t, st)
+	want := &plugin.MCPRequest{ProtocolVersion: "2025-06-18"}
+	if got := h.eval.lastRequest().MCP; !reflect.DeepEqual(got, want) {
+		t.Fatalf("MCP = %+v", got)
+	}
+}
+
+// initialize comes before the client knows the protocol version: the body
+// alone makes it MCP.
+func TestInitializeIsMCPWithoutHeaders(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	sendMCPHeaders(t, st)
+	sendBody(t, st, `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`, true)
+	recv(t, st)
+	got := h.eval.lastRequest().MCP
+	if got == nil || len(got.Calls) != 1 || got.Calls[0].Method != "initialize" || got.Calls[0].ID != "0" {
+		t.Fatalf("MCP = %+v", got)
+	}
+}
+
+// A GET that opens the server's event stream has no body; its headers make it MCP.
+func TestMCPStreamOpenHasNoCalls(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: true,
+			Headers: hdrs(":method", "GET", ":path", "/mcp", ":authority", "mcp.example.com", "mcp-protocol-version", "2025-06-18")}}}))
+	recv(t, st)
+	if got := h.eval.lastRequest().MCP; got == nil || len(got.Calls) != 0 || got.ProtocolVersion != "2025-06-18" {
+		t.Fatalf("MCP = %+v", got)
+	}
+}
+
+func TestModelRequestIsNotMCP(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	sendHeaders(t, st)
+	sendBody(t, st, reqBody, true)
+	recv(t, st)
+	if got := h.eval.lastRequest().MCP; got != nil {
+		t.Fatalf("a model request read as MCP: %+v", got)
+	}
+}
+
+// A blocked MCP request gets the evaluator's JSON-RPC answer; a blocked model
+// request still gets DenyResponse.
+func TestMCPDenyUsesMCPDenier(t *testing.T) {
+	ev := &mcpEval{fakeEval: enforceDeny()}
+	st, h := start(t, Config{Evaluator: ev})
+	sendMCPHeaders(t, st)
+	sendBody(t, st, mcpCall, true)
+	r := recv(t, st)
+	ir := r.GetImmediateResponse()
+	if ir.GetStatus().GetCode() != 200 {
+		t.Fatalf("status = %v", ir.GetStatus())
+	}
+	var body struct {
+		ID    int `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(ir.GetBody(), &body); err != nil || body.ID != 7 || body.Error.Code != -32003 {
+		t.Fatalf("body = %s (%v)", ir.GetBody(), err)
+	}
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; rec.Ended != "denied" || rec.MCP == nil || rec.MCP.Methods[0] != "tools/call" {
+		t.Fatalf("record: %+v", rec)
+	}
+
+	st = h.stream(t)
+	sendHeaders(t, st)
+	sendBody(t, st, reqBody, true)
+	if got := immediateBody(recv(t, st)); got != fakeDenyBody(fakeRuleID) {
+		t.Fatalf("model request deny body = %s", got)
+	}
+	if _, _, denies, _ := ev.counts(); denies != 1 || len(ev.got) != 1 {
+		t.Fatalf("DenyResponse calls %d, MCPDenyResponse calls %d", denies, len(ev.got))
+	}
+}
+
+// An evaluator without MCPDenyResponse still blocks MCP requests, with DenyResponse.
+func TestMCPDenyFallsBackToDenyResponse(t *testing.T) {
+	st, _ := start(t, Config{Evaluator: enforceDeny()})
+	sendMCPHeaders(t, st)
+	sendBody(t, st, mcpCall, true)
+	if r := recv(t, st); !is403(r) || immediateBody(r) != fakeDenyBody(fakeRuleID) {
+		t.Fatalf("response = %v", r)
+	}
+}
+
+// The record carries the server, the methods and tools of the request, and
+// what the event-stream response held.
+func TestMCPRecord(t *testing.T) {
+	st, h := start(t, Config{Evaluator: auditDeny()})
+	sendMCPHeaders(t, st, "mcp-protocol-version", "2025-06-18")
+	sendBody(t, st, mcpCall, true)
+	recv(t, st)
+	must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extprocv3.HttpHeaders{Headers: hdrs(":status", "200", "content-type", "text/event-stream")}}}))
+	recv(t, st)
+	events := []string{
+		"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n",
+		"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: mess",
+		"age\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}\n\n",
+	}
+	for i, c := range events {
+		must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseBody{
+			ResponseBody: &extprocv3.HttpBody{Body: []byte(c), EndOfStream: i == len(events)-1}}}))
+		recv(t, st)
+	}
+	must(t, st.CloseSend())
+	rec := h.waitRecords(t, 1)[0]
+	if !rec.WouldDeny {
+		t.Fatalf("record: %+v", rec)
+	}
+	want := &MCPRecord{ProtocolVersion: "2025-06-18", Methods: []string{"tools/call"}, Tools: []string{"get_weather"},
+		ResponseMessages: 3, ServerRequests: []string{"sampling/createMessage"}}
+	if !reflect.DeepEqual(rec.MCP, want) {
+		t.Fatalf("MCP record = %+v", rec.MCP)
+	}
+	a := rec.C7().Attrs()
+	for k, v := range map[string]any{"gateway.mcp_server": "mcp.example.com", "gateway.mcp_method": "tools/call", "gateway.mcp_tool": "get_weather",
+		"gateway.mcp_protocol_version": "2025-06-18", "gateway.mcp_server_requests": "sampling/createMessage", "gateway.mcp_response_messages": 3,
+		"would_deny": true} {
+		if a[k] != v {
+			t.Errorf("%s = %v, want %v", k, a[k], v)
+		}
+	}
+}
+
+func TestModelRecordHasNoMCP(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	sendHeaders(t, st)
+	sendBody(t, st, reqBody, true)
+	recv(t, st)
+	must(t, st.CloseSend())
+	rec := h.waitRecords(t, 1)[0]
+	if rec.MCP != nil {
+		t.Fatalf("MCP record on a model request: %+v", rec.MCP)
+	}
+	if _, ok := rec.C7().Attrs()["gateway.mcp_server"]; ok {
+		t.Fatal("mcp_server attribute on a model request")
+	}
+}

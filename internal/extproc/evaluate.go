@@ -137,7 +137,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 	req := plugin.Request{
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,
 		Host: t.rec.Authority, Method: t.rec.Method, Path: t.rec.Path,
-		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel,
+		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.request(),
 	}
 	ev := s.cfg.Evaluator
 	v, err := run(s.calls, t.ctx, s.budget(), func(ctx context.Context) plugin.Verdict {
@@ -214,7 +214,12 @@ func (s *Server) block(t *txn, v plugin.Verdict) *extprocv3.ProcessingResponse {
 		body    []byte
 	}
 	ev, provider := s.cfg.Evaluator, t.rec.Provider
+	mcpReq := t.mcp.request()
 	a, err := run(s.calls, t.ctx, callbackBudget, func(context.Context) answer {
+		if d, ok := ev.(plugin.MCPDenier); ok && mcpReq != nil {
+			st, h, b := d.MCPDenyResponse(*mcpReq, v)
+			return answer{st, h, b}
+		}
 		st, h, b := ev.DenyResponse(provider, v)
 		return answer{st, h, b}
 	})
