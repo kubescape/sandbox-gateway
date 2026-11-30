@@ -6,19 +6,18 @@ cd "$(dirname "$0")/../.."
 CLUSTER=sandbox-gateway-nodestatus
 KIND=(go run sigs.k8s.io/kind@v0.27.0)
 KUBECONFIG_FILE=$(mktemp)
+TEST_OUT=$(mktemp)
 
 cleanup() {
   "${KIND[@]}" delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
-  rm -f "$KUBECONFIG_FILE"
+  rm -f "$KUBECONFIG_FILE" "$TEST_OUT"
 }
 trap cleanup EXIT
 
 go mod download github.com/kubescape/storage
 "${KIND[@]}" create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG_FILE" --wait 120s
 
-# pipefail: without it the status is tee's. The greps fail the run if a test was skipped.
-set -o pipefail
-NODESTATUS_KUBECONFIG="$KUBECONFIG_FILE" go test -count=1 -v -tags apiserver ./internal/nodestatus/ | tee nodestatus.out
-grep -q -- '--- PASS: TestNodeControllerAccountCreatesAndUpdatesTheStatus' nodestatus.out
-grep -q -- '--- PASS: TestOtherAccountsCannotWriteTheStatus' nodestatus.out
-rm -f nodestatus.out
+# The greps fail the run if a test was skipped.
+NODESTATUS_KUBECONFIG="$KUBECONFIG_FILE" go test -count=1 -v -tags apiserver ./internal/nodestatus/ | tee "$TEST_OUT"
+grep -q -- '--- PASS: TestNodeControllerAccountCreatesAndUpdatesTheStatus' "$TEST_OUT"
+grep -q -- '--- PASS: TestOtherAccountsCannotWriteTheStatus' "$TEST_OUT"

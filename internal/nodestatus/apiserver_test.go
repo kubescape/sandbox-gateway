@@ -48,7 +48,7 @@ func newCluster(t *testing.T) *cluster {
 	if path == "" {
 		t.Skip("NODESTATUS_KUBECONFIG is not set; test/nodestatus/run.sh starts a cluster and sets it")
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg, err := clientcmd.BuildConfigFromFlags("", path)
 	if err != nil {
 		t.Fatal(err)
@@ -88,8 +88,22 @@ func newCluster(t *testing.T) *cluster {
 		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: role.Name},
 		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "node-controller", Namespace: rbacNamespace}},
 	}
+	// "other" may read the object, so the writer's Get gets through and its Create is the call refused.
+	reader := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "nodestatus-it-reader"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{"kubescape.io"}, Resources: []string{"sandboxgatewaynodestatuses"}, Verbs: []string{"get"}},
+		},
+	}
+	readerBind := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "nodestatus-it-reader"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: reader.Name},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "other", Namespace: rbacNamespace}},
+	}
 	t.Cleanup(func() {
 		bg := context.Background()
+		_ = kube.RbacV1().ClusterRoleBindings().Delete(bg, readerBind.Name, metav1.DeleteOptions{})
+		_ = kube.RbacV1().ClusterRoles().Delete(bg, reader.Name, metav1.DeleteOptions{})
 		_ = kube.RbacV1().ClusterRoleBindings().Delete(bg, bind.Name, metav1.DeleteOptions{})
 		_ = kube.RbacV1().ClusterRoles().Delete(bg, role.Name, metav1.DeleteOptions{})
 		for _, sa := range []string{"node-controller", "other"} {
@@ -103,6 +117,14 @@ func newCluster(t *testing.T) *cluster {
 		t.Fatal(err)
 	}
 	if _, err := kube.RbacV1().ClusterRoleBindings().Create(ctx, bind, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = kube.RbacV1().ClusterRoleBindings().Delete(ctx, readerBind.Name, metav1.DeleteOptions{})
+	_ = kube.RbacV1().ClusterRoles().Delete(ctx, reader.Name, metav1.DeleteOptions{})
+	if _, err := kube.RbacV1().ClusterRoles().Create(ctx, reader, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kube.RbacV1().ClusterRoleBindings().Create(ctx, readerBind, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	_ = admin.Resource(Statuses).Delete(ctx, nodes.Items[0].Name, metav1.DeleteOptions{})
@@ -158,17 +180,20 @@ func liveWriter(client dynamic.Interface, node string, now *time.Time, counts *h
 
 func readStatus(t *testing.T, c *cluster) (*unstructured.Unstructured, int64) {
 	t.Helper()
-	obj, err := c.admin.Resource(Statuses).Get(context.Background(), c.node, metav1.GetOptions{})
+	obj, err := c.admin.Resource(Statuses).Get(t.Context(), c.node, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	exact, _, _ := unstructured.NestedInt64(obj.Object, "status", "hosts", "exact")
+	exact, found, err := unstructured.NestedInt64(obj.Object, "status", "hosts", "exact")
+	if err != nil || !found {
+		t.Fatalf("status.hosts.exact: found=%v err=%v", found, err)
+	}
 	return obj, exact
 }
 
 func TestNodeControllerAccountCreatesAndUpdatesTheStatus(t *testing.T) {
 	c := newCluster(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 	counts := hostset.Counts{Exact: 5, Cap: 256}
 	w := liveWriter(c.as("node-controller"), c.node, &now, &counts)
@@ -213,14 +238,15 @@ func TestNodeControllerAccountCreatesAndUpdatesTheStatus(t *testing.T) {
 
 func TestOtherAccountsCannotWriteTheStatus(t *testing.T) {
 	c := newCluster(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 	counts := hostset.Counts{Exact: 5, Cap: 256}
 
 	// Before the object exists: the writer's create is refused.
 	other := liveWriter(c.as("other"), c.node, &now, &counts)
-	if _, err := other.Tick(ctx); !apierrors.IsForbidden(err) {
-		t.Fatalf("a write by another account: got %v, want Forbidden", err)
+	_, err := other.Tick(ctx)
+	if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "cannot create") {
+		t.Fatalf("a write by another account: got %v, want Forbidden on create", err)
 	}
 	if _, err := c.admin.Resource(Statuses).Get(ctx, c.node, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the refused write left an object behind: %v", err)
