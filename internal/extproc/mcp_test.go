@@ -63,6 +63,18 @@ func TestMCPOverlongToolIsMarked(t *testing.T) {
 	}
 }
 
+// With MCP headers and a body that is not JSON-RPC, nothing of the body reaches the evaluator.
+func TestMCPHeadersWithOtherBody(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	sendMCPHeaders(t, st, "mcp-protocol-version", "2025-06-18")
+	sendBody(t, st, `[{"a":1},{"b":2}]`, true)
+	recv(t, st)
+	want := &plugin.MCPRequest{ProtocolVersion: "2025-06-18"}
+	if got := h.eval.lastRequest().MCP; !reflect.DeepEqual(got, want) {
+		t.Fatalf("MCP = %+v", got)
+	}
+}
+
 // initialize comes before the client knows the protocol version: the body
 // alone makes it MCP.
 func TestInitializeIsMCPWithoutHeaders(t *testing.T) {

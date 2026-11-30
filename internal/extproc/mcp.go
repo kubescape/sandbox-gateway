@@ -46,8 +46,9 @@ func (m *mcpState) request() *plugin.MCPRequest {
 	if !m.headers && !msg.IsJSONRPC() {
 		return nil
 	}
-	r := &plugin.MCPRequest{ProtocolVersion: m.version, HasSession: m.hasSession, Batch: msg.Batch, Truncated: msg.Truncated}
+	r := &plugin.MCPRequest{ProtocolVersion: m.version, HasSession: m.hasSession}
 	if msg.IsJSONRPC() {
+		r.Batch, r.Truncated = msg.Batch, msg.Truncated
 		for _, c := range msg.Calls {
 			r.Calls = append(r.Calls, plugin.MCPCall{Method: c.Method, ID: c.ID, Tool: c.Name, Overlong: c.Overlong})
 		}
