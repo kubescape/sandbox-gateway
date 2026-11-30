@@ -1,0 +1,46 @@
+# One surge rollout on the unpatched images (main at eb3c97e)
+== surge-1  11:42:15.057 .. 11:42:58.362 (43.3s)
+   drain start      11:42:19.241 gateway-r6drg
+   drain stopped    11:42:19.244 gateway-r6drg
+   drain deadline   11:42:49.271 gateway-r6drg
+   cut   long-0/h1 started 11:41:50.177 ended 11:42:49.279 after 237 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-3/h2 started 11:41:50.177 ended 11:42:49.285 after 237 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-2/h1 started 11:41:50.176 ended 11:42:49.287 after 237 events (+0.02s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 11:41:50.176 ended 11:42:49.287 after 237 events (+0.02s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                       2165 total     0 failed
+   probe /healthz/certs                         86 total     0 failed
+   probe /healthz/envoy                         86 total     0 failed
+   probe /healthz/processor                     86 total     2 failed  [11:42:15.464 .. 11:42:16.964, 1.5s]
+           2 x status 503: upstream connect error or disconnect/reset before headers. reset reason: remote 
+   sock extproc-maps.sock                       86 total    17 failed  [11:42:15.463 .. 11:42:57.963, 42.5s]
+          17 x dial unix /run/kubescape-sandbox/extproc-maps.sock: no such file or directory
+   sock extproc.sock                            86 total    16 failed  [11:42:15.463 .. 11:42:57.963, 42.5s]
+          16 x dial unix /run/kubescape-sandbox/extproc.sock: no such file or directory
+   sock gateway.sock                            86 total     0 failed
+   sock processor-health.sock                   86 total    16 failed  [11:42:15.464 .. 11:42:57.963, 42.5s]
+          16 x Get "http: no such file or directory
+   sock processor-maps-health.sock              86 total    17 failed  [11:42:15.463 .. 11:42:57.963, 42.5s]
+          17 x Get "http: no such file or directory
+   sock xds.sock                                86 total    16 failed  [11:42:15.463 .. 11:42:57.963, 42.5s]
+          16 x dial unix /run/kubescape-sandbox/xds.sock: no such file or directory
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:42:49.279 .. 11:42:49.287, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+
+# Shared socket directory after the rollout
+total 0
+drwxr-x---  2 65532 input  60 Nov 30 11:42 .
+drwxr-xr-x 13 root  root  280 Nov 30 11:34 ..
+srw-rw----  1 65532 input   0 Nov 30 11:42 gateway.sock
+
+# After one surge rollout on the unpatched images (main @ eb3c97e): only gateway.sock is left in the
+# shared directory. Restarting the new pod's Envoy container (kill 1) leaves it with no listeners.
+$ ls /run/kubescape-sandbox
+gateway.sock
+$ curl http://<node>:18444/healthz/envoy      (before the Envoy restart)
+200
+$ kubectl exec gateway-gmvxj -c envoy -- kill 1 ; sleep 20
+$ curl http://<node>:18444/healthz/envoy
+000  (connection refused; ss -ltn shows nothing on 18443/18444)
+pod gateway-gmvxj 3/4 Running, envoy restarted once, never ready again: xds.sock is gone

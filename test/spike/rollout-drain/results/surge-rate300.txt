@@ -1,0 +1,74 @@
+# surge-rate300: settings in out/surge-rate300/gateway.yaml at run time; summarize output follows
+== surge-1  11:54:40.823 .. 11:55:28.095 (47.3s)
+   drain start      11:54:48.891 gateway-jfrln
+   drain stopped    11:54:48.915 gateway-jfrln
+   drain deadline   11:55:18.919 gateway-jfrln
+   cut   long-2/h1 started 11:54:15.680 ended 11:55:18.935 after 251 events (+0.02s vs drain deadline): unexpected EOF: EOF
+   cut   long-0/h1 started 11:54:15.682 ended 11:55:18.943 after 250 events (+0.02s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 11:54:15.682 ended 11:55:18.944 after 250 events (+0.02s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-3/h2 started 11:54:15.681 ended 11:55:18.946 after 251 events (+0.03s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                      12350 total     6 failed  [11:54:48.932 .. 11:54:48.939, 0.0s]
+           6 x tls: connection reset by peer
+   probe /healthz/certs                         95 total     2 failed  [11:54:42.877 .. 11:54:48.934, 6.1s]
+           1 x Get "http: Client.Timeout
+           1 x Get "http: connection reset by peer
+   probe /healthz/envoy                         95 total     1 failed  [11:54:41.848 .. 11:54:41.848, 0.0s]
+           1 x Get "http: Client.Timeout
+   probe /healthz/processor                     95 total     2 failed  [11:54:41.936 .. 11:54:42.877, 0.9s]
+           2 x Get "http: Client.Timeout
+   sock extproc-maps.sock                       95 total     0 failed
+   sock extproc.sock                            95 total     0 failed
+   sock gateway.sock                            95 total     0 failed
+   sock processor-health.sock                   95 total     1 failed  [11:54:42.877 .. 11:54:42.877, 0.0s]
+           1 x Get "http: Client.Timeout
+   sock processor-maps-health.sock              95 total     0 failed
+   sock xds.sock                                95 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:55:18.935 .. 11:55:18.946, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+== surge-2  11:55:43.252 .. 11:56:27.272 (44.0s)
+   drain start      11:55:48.231 gateway-x4jgf
+   drain stopped    11:55:48.234 gateway-x4jgf
+   drain deadline   11:56:18.261 gateway-x4jgf
+   cut   long-0/h1 started 11:55:19.145 ended 11:56:18.272 after 237 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-2/h1 started 11:55:19.135 ended 11:56:18.273 after 237 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-3/h2 started 11:55:19.150 ended 11:56:18.278 after 237 events (+0.02s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-1/h2 started 11:55:19.146 ended 11:56:18.279 after 237 events (+0.02s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                      13084 total     2 failed  [11:55:48.235 .. 11:55:48.239, 0.0s]
+           2 x tls: connection reset by peer
+   probe /healthz/certs                         88 total     0 failed
+   probe /healthz/envoy                         88 total     0 failed
+   probe /healthz/processor                     88 total     0 failed
+   sock extproc-maps.sock                       88 total     0 failed
+   sock extproc.sock                            88 total     0 failed
+   sock gateway.sock                            88 total     0 failed
+   sock processor-health.sock                   88 total     0 failed
+   sock processor-maps-health.sock              88 total     0 failed
+   sock xds.sock                                88 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:56:18.272 .. 11:56:18.279, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+== surge-3  11:56:42.406 .. 11:57:25.615 (43.2s)
+   drain start      11:56:46.504 gateway-bv6qh
+   drain stopped    11:56:46.506 gateway-bv6qh
+   drain deadline   11:57:16.532 gateway-bv6qh
+   cut   long-3/h2 started 11:56:18.478 ended 11:57:16.539 after 232 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-0/h1 started 11:56:18.473 ended 11:57:16.539 after 231 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 11:56:18.479 ended 11:57:16.542 after 232 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-2/h1 started 11:56:18.473 ended 11:57:16.542 after 232 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   conn                                      11950 total     0 failed
+   probe /healthz/certs                         86 total     0 failed
+   probe /healthz/envoy                         86 total     0 failed
+   probe /healthz/processor                     86 total     0 failed
+   sock extproc-maps.sock                       86 total     0 failed
+   sock extproc.sock                            86 total     0 failed
+   sock gateway.sock                            86 total     0 failed
+   sock processor-health.sock                   86 total     0 failed
+   sock processor-maps-health.sock              86 total     0 failed
+   sock xds.sock                                86 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:57:16.539 .. 11:57:16.542, 0.0s]
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+           2 x unexpected EOF: EOF
