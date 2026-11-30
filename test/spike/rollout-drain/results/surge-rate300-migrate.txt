@@ -1,0 +1,111 @@
+# surge-rate300-migrate: settings in out/surge-rate300-migrate/gateway.yaml at run time; summarize output follows
+== surge-1  11:58:32.840 .. 11:59:16.051 (43.2s)
+   drain start      11:58:36.922 gateway-h8rcg
+   drain stopped    11:58:36.924 gateway-h8rcg
+   drain deadline   11:59:06.949 gateway-h8rcg
+   cut   long-0/h1 started 11:58:08.076 ended 11:59:06.956 after 236 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-2/h1 started 11:58:08.075 ended 11:59:06.957 after 236 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 11:58:08.076 ended 11:59:06.960 after 236 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-3/h2 started 11:58:08.075 ended 11:59:06.961 after 236 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                      12842 total     0 failed
+   probe /healthz/certs                         87 total     0 failed
+   probe /healthz/envoy                         87 total     0 failed
+   probe /healthz/processor                     87 total     0 failed
+   sock extproc-maps.sock                       87 total     0 failed
+   sock extproc.sock                            87 total     0 failed
+   sock gateway.sock                            87 total     0 failed
+   sock processor-health.sock                   87 total     0 failed
+   sock processor-maps-health.sock              87 total     0 failed
+   sock xds.sock                                87 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:59:06.956 .. 11:59:06.961, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+== surge-2  11:59:31.209 .. 12:00:15.349 (44.1s)
+   drain start      11:59:36.184 gateway-7ndmt
+   drain stopped    11:59:36.187 gateway-7ndmt
+   drain deadline   12:00:06.216 gateway-7ndmt
+   cut   long-2/h1 started 11:59:07.158 ended 12:00:06.236 after 237 events (+0.02s vs drain deadline): unexpected EOF: EOF
+   cut   long-3/h2 started 11:59:07.161 ended 12:00:06.250 after 237 events (+0.03s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-0/h1 started 11:59:07.158 ended 12:00:06.250 after 237 events (+0.03s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 11:59:07.160 ended 12:00:06.251 after 237 events (+0.03s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                      13139 total     0 failed
+   probe /healthz/certs                         88 total     0 failed
+   probe /healthz/envoy                         88 total     0 failed
+   probe /healthz/processor                     88 total     0 failed
+   sock extproc-maps.sock                       88 total     0 failed
+   sock extproc.sock                            88 total     0 failed
+   sock gateway.sock                            88 total     0 failed
+   sock processor-health.sock                   88 total     0 failed
+   sock processor-maps-health.sock              88 total     0 failed
+   sock xds.sock                                88 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [12:00:06.236 .. 12:00:06.251, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+== surge-3  12:00:30.459 .. 12:01:13.645 (43.2s)
+   drain start      12:00:34.609 gateway-zgmgm
+   drain stopped    12:00:34.623 gateway-zgmgm
+   drain deadline   12:01:04.645 gateway-zgmgm
+   cut   long-3/h2 started 12:00:06.451 ended 12:01:04.654 after 234 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-2/h1 started 12:00:06.436 ended 12:01:04.660 after 234 events (+0.02s vs drain deadline): unexpected EOF: EOF
+   cut   long-0/h1 started 12:00:06.451 ended 12:01:04.660 after 234 events (+0.02s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 12:00:06.451 ended 12:01:04.661 after 234 events (+0.02s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                      12878 total     0 failed
+   probe /healthz/certs                         86 total     0 failed
+   probe /healthz/envoy                         86 total     0 failed
+   probe /healthz/processor                     86 total     0 failed
+   sock extproc-maps.sock                       86 total     0 failed
+   sock extproc.sock                            86 total     0 failed
+   sock gateway.sock                            86 total     0 failed
+   sock processor-health.sock                   86 total     0 failed
+   sock processor-maps-health.sock              86 total     0 failed
+   sock xds.sock                                86 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [12:01:04.654 .. 12:01:04.661, 0.0s]
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+           2 x unexpected EOF: EOF
+== surge-4  12:01:28.772 .. 12:02:11.811 (43.0s)
+   drain start      12:01:32.767 gateway-kgz8m
+   drain stopped    12:01:32.768 gateway-kgz8m
+   drain deadline   12:02:02.781 gateway-kgz8m
+   cut   long-1/h2 started 12:01:04.861 ended 12:02:02.791 after 233 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-2/h1 started 12:01:04.861 ended 12:02:02.792 after 233 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-0/h1 started 12:01:04.861 ended 12:02:02.795 after 233 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-3/h2 started 12:01:04.855 ended 12:02:02.796 after 232 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                      12879 total     0 failed
+   probe /healthz/certs                         86 total     0 failed
+   probe /healthz/envoy                         86 total     0 failed
+   probe /healthz/processor                     86 total     0 failed
+   sock extproc-maps.sock                       86 total     0 failed
+   sock extproc.sock                            86 total     0 failed
+   sock gateway.sock                            86 total     0 failed
+   sock processor-health.sock                   86 total     0 failed
+   sock processor-maps-health.sock              86 total     0 failed
+   sock xds.sock                                86 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [12:02:02.791 .. 12:02:02.796, 0.0s]
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+           2 x unexpected EOF: EOF
+== surge-5  12:02:26.923 .. 12:03:09.969 (43.0s)
+   drain start      12:02:30.946 gateway-fhpxr
+   drain stopped    12:02:30.948 gateway-fhpxr
+   drain deadline   12:03:00.975 gateway-fhpxr
+   cut   long-0/h1 started 12:02:02.996 ended 12:03:00.983 after 233 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 12:02:02.991 ended 12:03:00.984 after 233 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-3/h2 started 12:02:02.996 ended 12:03:00.987 after 233 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-2/h1 started 12:02:02.992 ended 12:03:00.987 after 233 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   conn                                      12880 total     0 failed
+   probe /healthz/certs                         86 total     0 failed
+   probe /healthz/envoy                         86 total     0 failed
+   probe /healthz/processor                     86 total     0 failed
+   sock extproc-maps.sock                       86 total     0 failed
+   sock extproc.sock                            86 total     0 failed
+   sock gateway.sock                            86 total     0 failed
+   sock processor-health.sock                   86 total     0 failed
+   sock processor-maps-health.sock              86 total     0 failed
+   sock xds.sock                                86 total     0 failed
+   stream 20s                                   12 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [12:03:00.983 .. 12:03:00.987, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""

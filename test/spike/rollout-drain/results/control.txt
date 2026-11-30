@@ -1,0 +1,144 @@
+# control: kill-then-start. Per-stream 'cut' lines dropped: the stream loops retry every 200 ms while the port is closed, so the stream counts are attempts, not streams.
+== control-1  11:51:41.498 .. 11:51:51.687 (10.2s)
+   conn                                        509 total   200 failed  [11:51:41.703 .. 11:51:45.634, 3.9s]
+           4 x tls: connection reset by peer
+         196 x dial: connection refused
+   probe /healthz/certs                         20 total     8 failed  [11:51:41.835 .. 11:51:45.342, 3.5s]
+           8 x Get "http: connection refused
+   probe /healthz/envoy                         20 total     8 failed  [11:51:41.835 .. 11:51:45.342, 3.5s]
+           8 x Get "http: connection refused
+   probe /healthz/processor                     20 total     8 failed  [11:51:41.835 .. 11:51:45.342, 3.5s]
+           8 x Get "http: connection refused
+   sock extproc-maps.sock                       20 total     7 failed  [11:51:41.835 .. 11:51:44.834, 3.0s]
+           7 x dial unix /run/kubescape-sandbox/extproc-maps.sock: connection refused
+   sock extproc.sock                            20 total     6 failed  [11:51:41.834 .. 11:51:44.335, 2.5s]
+           6 x dial unix /run/kubescape-sandbox/extproc.sock: connection refused
+   sock gateway.sock                            20 total     6 failed  [11:51:41.835 .. 11:51:44.334, 2.5s]
+           6 x Get "http: connection refused
+   sock processor-health.sock                   20 total     6 failed  [11:51:41.835 .. 11:51:44.334, 2.5s]
+           6 x Get "http: connection refused
+   sock processor-maps-health.sock              20 total     7 failed  [11:51:41.835 .. 11:51:44.834, 3.0s]
+           7 x Get "http: connection refused
+   sock xds.sock                                20 total     6 failed  [11:51:41.834 .. 11:51:44.334, 2.5s]
+           6 x dial unix /run/kubescape-sandbox/xds.sock: connection refused
+   stream 20s                                   80 total    80 failed  [11:51:41.639 .. 11:51:45.548, 3.9s]
+          76 x dial tcp 172.18.0.2: connection refused
+           4 x unexpected EOF: EOF
+   stream 2m0s                                  80 total    80 failed  [11:51:41.660 .. 11:51:45.558, 3.9s]
+           4 x unexpected EOF: EOF
+          76 x dial tcp 172.18.0.2: connection refused
+== control-2  11:52:06.821 .. 11:52:16.783 (10.0s)
+   conn                                        498 total   178 failed  [11:52:07.226 .. 11:52:10.714, 3.5s]
+           1 x status 500: 
+           4 x tls: connection reset by peer
+         173 x dial: connection refused
+   probe /healthz/certs                         20 total     7 failed  [11:52:07.335 .. 11:52:10.334, 3.0s]
+           7 x Get "http: connection refused
+   probe /healthz/envoy                         20 total     7 failed  [11:52:07.336 .. 11:52:10.334, 3.0s]
+           7 x Get "http: connection refused
+   probe /healthz/processor                     20 total     7 failed  [11:52:07.335 .. 11:52:10.334, 3.0s]
+           7 x Get "http: connection refused
+   sock extproc-maps.sock                       20 total     6 failed  [11:52:07.335 .. 11:52:09.835, 2.5s]
+           6 x dial unix /run/kubescape-sandbox/extproc-maps.sock: connection refused
+   sock extproc.sock                            20 total     6 failed  [11:52:07.335 .. 11:52:09.835, 2.5s]
+           6 x dial unix /run/kubescape-sandbox/extproc.sock: connection refused
+   sock gateway.sock                            20 total     5 failed  [11:52:07.335 .. 11:52:09.335, 2.0s]
+           5 x Get "http: connection refused
+   sock processor-health.sock                   20 total     6 failed  [11:52:07.335 .. 11:52:09.835, 2.5s]
+           6 x Get "http: connection refused
+   sock processor-maps-health.sock              20 total     6 failed  [11:52:07.335 .. 11:52:09.835, 2.5s]
+           6 x Get "http: connection refused
+   sock xds.sock                                20 total     5 failed  [11:52:07.335 .. 11:52:09.335, 2.0s]
+           5 x dial unix /run/kubescape-sandbox/xds.sock: connection refused
+   stream 20s                                   72 total    72 failed  [11:52:07.166 .. 11:52:10.662, 3.5s]
+           4 x unexpected EOF: EOF
+          68 x dial tcp 172.18.0.2: connection refused
+   stream 2m0s                                  72 total    72 failed  [11:52:07.171 .. 11:52:10.662, 3.5s]
+           4 x unexpected EOF: EOF
+          68 x dial tcp 172.18.0.2: connection refused
+== control-3  11:52:31.955 .. 11:52:41.873 (9.9s)
+   conn                                        492 total   184 failed  [11:52:32.128 .. 11:52:35.854, 3.7s]
+           1 x read: EOF
+           1 x tls: connection reset by peer
+         182 x dial: connection refused
+   probe /healthz/certs                         20 total     8 failed  [11:52:32.433 .. 11:52:35.834, 3.4s]
+           8 x Get "http: connection refused
+   probe /healthz/envoy                         20 total     8 failed  [11:52:32.429 .. 11:52:35.834, 3.4s]
+           8 x Get "http: connection refused
+   probe /healthz/processor                     20 total     8 failed  [11:52:32.430 .. 11:52:35.834, 3.4s]
+           8 x Get "http: connection refused
+   sock extproc-maps.sock                       20 total     6 failed  [11:52:32.433 .. 11:52:34.836, 2.4s]
+           6 x dial unix /run/kubescape-sandbox/extproc-maps.sock: connection refused
+   sock extproc.sock                            20 total     6 failed  [11:52:32.433 .. 11:52:34.836, 2.4s]
+           6 x dial unix /run/kubescape-sandbox/extproc.sock: connection refused
+   sock gateway.sock                            20 total     6 failed  [11:52:32.433 .. 11:52:34.836, 2.4s]
+           6 x Get "http: connection refused
+   sock processor-health.sock                   20 total     6 failed  [11:52:32.433 .. 11:52:34.837, 2.4s]
+           6 x Get "http: connection refused
+   sock processor-maps-health.sock              20 total     6 failed  [11:52:32.432 .. 11:52:34.836, 2.4s]
+           6 x Get "http: connection refused
+   sock xds.sock                                20 total     6 failed  [11:52:32.433 .. 11:52:34.836, 2.4s]
+           6 x dial unix /run/kubescape-sandbox/xds.sock: connection refused
+   stream 20s                                   75 total    75 failed  [11:52:32.125 .. 11:52:35.849, 3.7s]
+           4 x unexpected EOF: EOF
+          71 x dial tcp 172.18.0.2: connection refused
+   stream 2m0s                                  72 total    72 failed  [11:52:32.125 .. 11:52:35.698, 3.6s]
+           4 x unexpected EOF: EOF
+          68 x dial tcp 172.18.0.2: connection refused
+== control-4  11:52:57.006 .. 11:53:05.905 (8.9s)
+   conn                                        445 total   141 failed  [11:52:57.111 .. 11:52:59.896, 2.8s]
+           1 x tls: connection reset by peer
+         140 x dial: connection refused
+   probe /healthz/certs                         18 total     6 failed  [11:52:57.334 .. 11:52:59.834, 2.5s]
+           6 x Get "http: connection refused
+   probe /healthz/envoy                         18 total     6 failed  [11:52:57.334 .. 11:52:59.834, 2.5s]
+           6 x Get "http: connection refused
+   probe /healthz/processor                     18 total     6 failed  [11:52:57.334 .. 11:52:59.834, 2.5s]
+           6 x Get "http: connection refused
+   sock extproc-maps.sock                       18 total     4 failed  [11:52:57.334 .. 11:52:58.834, 1.5s]
+           4 x dial unix /run/kubescape-sandbox/extproc-maps.sock: connection refused
+   sock extproc.sock                            18 total     4 failed  [11:52:57.334 .. 11:52:58.834, 1.5s]
+           4 x dial unix /run/kubescape-sandbox/extproc.sock: connection refused
+   sock gateway.sock                            18 total     4 failed  [11:52:57.334 .. 11:52:58.834, 1.5s]
+           4 x Get "http: connection refused
+   sock processor-health.sock                   18 total     4 failed  [11:52:57.334 .. 11:52:58.834, 1.5s]
+           4 x Get "http: connection refused
+   sock processor-maps-health.sock              18 total     4 failed  [11:52:57.334 .. 11:52:58.834, 1.5s]
+           4 x Get "http: connection refused
+   sock xds.sock                                18 total     4 failed  [11:52:57.334 .. 11:52:58.834, 1.5s]
+           4 x dial unix /run/kubescape-sandbox/xds.sock: connection refused
+   stream 20s                                   57 total    57 failed  [11:52:57.095 .. 11:52:59.911, 2.8s]
+           4 x unexpected EOF: EOF
+          53 x dial tcp 172.18.0.2: connection refused
+   stream 2m0s                                  57 total    57 failed  [11:52:57.093 .. 11:52:59.911, 2.8s]
+           4 x unexpected EOF: EOF
+          53 x dial tcp 172.18.0.2: connection refused
+== control-5  11:53:21.012 .. 11:53:31.224 (10.2s)
+   conn                                        510 total   196 failed  [11:53:21.147 .. 11:53:25.034, 3.9s]
+           1 x read: EOF
+           1 x tls: connection reset by peer
+         194 x dial: connection refused
+   probe /healthz/certs                         20 total     8 failed  [11:53:21.334 .. 11:53:24.834, 3.5s]
+           8 x Get "http: connection refused
+   probe /healthz/envoy                         20 total     8 failed  [11:53:21.334 .. 11:53:24.834, 3.5s]
+           8 x Get "http: connection refused
+   probe /healthz/processor                     20 total     8 failed  [11:53:21.334 .. 11:53:24.834, 3.5s]
+           8 x Get "http: connection refused
+   sock extproc-maps.sock                       20 total     6 failed  [11:53:21.334 .. 11:53:23.834, 2.5s]
+           6 x dial unix /run/kubescape-sandbox/extproc-maps.sock: connection refused
+   sock extproc.sock                            20 total     6 failed  [11:53:21.334 .. 11:53:23.834, 2.5s]
+           6 x dial unix /run/kubescape-sandbox/extproc.sock: connection refused
+   sock gateway.sock                            20 total     6 failed  [11:53:21.334 .. 11:53:23.834, 2.5s]
+           6 x Get "http: connection refused
+   sock processor-health.sock                   20 total     6 failed  [11:53:21.334 .. 11:53:23.834, 2.5s]
+           6 x Get "http: connection refused
+   sock processor-maps-health.sock              20 total     6 failed  [11:53:21.334 .. 11:53:23.834, 2.5s]
+           6 x Get "http: connection refused
+   sock xds.sock                                20 total     6 failed  [11:53:21.334 .. 11:53:23.834, 2.5s]
+           6 x dial unix /run/kubescape-sandbox/xds.sock: connection refused
+   stream 20s                                   80 total    80 failed  [11:53:21.130 .. 11:53:24.976, 3.8s]
+           4 x unexpected EOF: EOF
+          76 x dial tcp 172.18.0.2: connection refused
+   stream 2m0s                                  80 total    80 failed  [11:53:21.134 .. 11:53:24.974, 3.8s]
+           4 x unexpected EOF: EOF
+          76 x dial tcp 172.18.0.2: connection refused

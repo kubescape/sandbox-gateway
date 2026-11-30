@@ -1,0 +1,87 @@
+# Everything but the gateway: RBAC, the mock upstream, the client pod and its policy, and the pinned maps.
+apiVersion: v1
+kind: Namespace
+metadata: {name: spike}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: gateway, namespace: spike}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: spike-gateway}
+rules:
+- apiGroups: [""]
+  resources: [pods, namespaces]
+  verbs: [list, watch]
+- apiGroups: [""]
+  resources: [nodes]
+  verbs: [get]
+- apiGroups: [kubescape.io]
+  resources: [sandboxpolicies, clustersandboxpolicies]
+  verbs: [list, watch]
+- apiGroups: [kubescape.io]
+  resources: [sandboxgatewaynodestatuses]
+  verbs: [get, create]
+- apiGroups: [kubescape.io]
+  resources: [sandboxgatewaynodestatuses/status]
+  verbs: [update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: spike-gateway}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: spike-gateway}
+subjects:
+- {kind: ServiceAccount, name: gateway, namespace: spike}
+---
+# Decrypted requests go here; a fixed cluster IP so Envoy's bootstrap can name it.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: upstream, namespace: spike}
+spec:
+  selector: {matchLabels: {app: upstream}}
+  template:
+    metadata: {labels: {app: upstream}}
+    spec:
+      containers:
+      - name: upstream
+        image: sandbox-gateway/spike-drain:dev
+        imagePullPolicy: Never
+        command: [loadgen, upstream, --listen, ":8080"]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: upstream, namespace: spike}
+spec:
+  clusterIP: 10.96.200.10
+  selector: {app: upstream}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+apiVersion: kubescape.io/v1alpha1
+kind: SandboxPolicy
+metadata: {name: agent, namespace: spike}
+spec:
+  selector: {podSelector: {matchLabels: {app: agent}}}
+  containers: ["*"]
+  mode: enforce
+  http:
+    default: {llm: allow, mcp: allow, other: allow}
+    decrypt: {exactHosts: [api.anthropic.com]}
+---
+# Created and pinned once, as node-agent would; both gateway generations open them.
+apiVersion: v1
+kind: Pod
+metadata: {name: pinmaps, namespace: spike}
+spec:
+  restartPolicy: Never
+  containers:
+  - name: pinmaps
+    image: sandbox-gateway/test-fixtures:spike
+    imagePullPolicy: Never
+    command: [pinmaps]
+    securityContext: {privileged: true, runAsUser: 0, runAsGroup: 0}
+    volumeMounts:
+    - {name: bpf, mountPath: /sys/fs/bpf}
+  volumes:
+  - name: bpf
+    hostPath: {path: /sys/fs/bpf, type: Directory}
