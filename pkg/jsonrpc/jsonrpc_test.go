@@ -1,0 +1,129 @@
+package jsonrpc
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestParse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want Message
+	}{
+		{"tools call", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_weather","arguments":{"name":"nested","city":"Oslo"}}}`,
+			Message{Version: "2.0", Calls: []Call{{Method: "tools/call", ID: "7", Name: "get_weather"}}, Complete: true}},
+		{"string id, keys in another order", `{"params":{"arguments":{},"name":"x"},"method":"prompts/get","id":"a-1","jsonrpc":"2.0"}`,
+			Message{Version: "2.0", Calls: []Call{{Method: "prompts/get", ID: `"a-1"`, Name: "x"}}, Complete: true}},
+		{"notification", `{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			Message{Version: "2.0", Calls: []Call{{Method: "notifications/initialized"}}, Complete: true}},
+		{"response", `{"jsonrpc":"2.0","id":3,"result":{"method":"not this","name":"nor this"}}`,
+			Message{Version: "2.0", Calls: []Call{{ID: "3"}}, Complete: true}},
+		{"null id", `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"x"}}`,
+			Message{Version: "2.0", Calls: []Call{{}}, Complete: true}},
+		{"batch", ` [ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}} , {"jsonrpc":"2.0","method":"tools/list"} ] `,
+			Message{Version: "2.0", Batch: true, Calls: []Call{{Method: "initialize", ID: "1"}, {Method: "tools/list"}}, Complete: true}},
+		{"escaped method", `{"jsonrpc":"2.0","id":1,"method":"tools\/call","params":{"name":"a\"b"}}`,
+			Message{Version: "2.0", Calls: []Call{{Method: "tools/call", ID: "1", Name: `a"b`}}, Complete: true}},
+		{"method in a string value is not read", `{"jsonrpc":"2.0","id":1,"params":{"text":"\"method\":\"tools/call\""},"method":"ping"}`,
+			Message{Version: "2.0", Calls: []Call{{Method: "ping", ID: "1"}}, Complete: true}},
+		{"not json", `method=tools/call`, Message{}},
+		{"scalar", `42`, Message{}},
+		{"model request", `{"model":"claude-3","messages":[{"role":"user","content":"hi"}]}`,
+			Message{Calls: []Call{{}}, Complete: true}},
+		{"truncated body", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"`, Message{Version: "2.0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Parse([]byte(tc.body)); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got  %+v\nwant %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Chunk boundaries fall anywhere in a streamed body: inside a key, an escape,
+// a number. Every split must read the same as the whole.
+func TestEverySplitReadsTheSame(t *testing.T) {
+	body := `[{"jsonrpc":"2.0","id":12345,"method":"tools/call","params":{"name":"se\"arch","arguments":{"q":"été"}}},{"jsonrpc":"2.0","id":"x","method":"ping"}]`
+	want := Parse([]byte(body))
+	if len(want.Calls) != 2 || want.Calls[0].Name != `se"arch` || want.Calls[0].ID != "12345" {
+		t.Fatalf("whole body read wrong: %+v", want)
+	}
+	for i := 0; i <= len(body); i++ {
+		for j := i; j <= len(body); j += 7 {
+			var s Scanner
+			_, _ = s.Write([]byte(body[:i]))
+			_, _ = s.Write([]byte(body[i:j]))
+			_, _ = s.Write([]byte(body[j:]))
+			if got := s.Message(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("split at %d,%d: got %+v", i, j, got)
+			}
+		}
+	}
+	var s Scanner // one byte at a time
+	for i := range len(body) {
+		_, _ = s.Write([]byte{body[i]})
+	}
+	if got := s.Message(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("byte by byte: got %+v", got)
+	}
+}
+
+// A long value is dropped, not cut: a prefix of a method name could match a
+// rule the full name does not.
+func TestLongValuesAreDropped(t *testing.T) {
+	long := strings.Repeat("m", MaxValue+1)
+	got := Parse([]byte(`{"jsonrpc":"2.0","id":"` + long + `","method":"` + long + `","params":{"name":"ok"}}`))
+	if want := []Call{{Name: "ok"}}; !reflect.DeepEqual(got.Calls, want) {
+		t.Fatalf("got %+v", got.Calls)
+	}
+	exact := strings.Repeat("m", MaxValue)
+	if got := Parse([]byte(`{"method":"` + exact + `"}`)); got.Calls[0].Method != exact {
+		t.Fatalf("a value of exactly MaxValue bytes was dropped")
+	}
+}
+
+func TestBatchLimit(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("[")
+	for i := range MaxCalls + 3 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"jsonrpc":"2.0","method":"ping"}`)
+	}
+	b.WriteString("]")
+	got := Parse([]byte(b.String()))
+	if len(got.Calls) != MaxCalls || !got.Truncated || !got.Complete {
+		t.Fatalf("calls %d truncated %v complete %v", len(got.Calls), got.Truncated, got.Complete)
+	}
+}
+
+// The scanner keeps a few bytes per field, whatever the body's size.
+func TestLargeBodyInConstantMemory(t *testing.T) {
+	var s Scanner
+	_, _ = s.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{"blob":"`))
+	chunk := []byte(strings.Repeat("A", 64<<10))
+	for range 160 { // 10 MiB
+		_, _ = s.Write(chunk)
+	}
+	_, _ = s.Write([]byte(`"},"name":"upload"}}`))
+	if cap(s.buf) > 4*MaxValue {
+		t.Fatalf("scanner buffer grew to %d bytes", cap(s.buf))
+	}
+	if got := s.Message(); !got.Complete || got.Calls[0].Name != "upload" || got.Calls[0].Method != "tools/call" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestIsJSONRPC(t *testing.T) {
+	if !Parse([]byte(`{"jsonrpc":"2.0","method":"ping"}`)).IsJSONRPC() {
+		t.Fatal("a notification is JSON-RPC")
+	}
+	for _, body := range []string{`{"model":"x"}`, `{"jsonrpc":"1.0","method":"ping"}`, `[]`, `nope`} {
+		if Parse([]byte(body)).IsJSONRPC() {
+			t.Fatalf("%s read as JSON-RPC 2.0", body)
+		}
+	}
+}

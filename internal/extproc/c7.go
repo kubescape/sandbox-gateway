@@ -78,6 +78,7 @@ func (r Record) C7() record.Record {
 			g["lookup_error"] = id.LookupError
 		}
 	}
+	r.MCP.gatewayAttrs(g, r.Authority)
 	if ws := r.WebSocket; ws != nil {
 		g["ws_messages_in"], g["ws_messages_out"] = ws.MessagesIn, ws.MessagesOut
 		g["ws_bytes_in"], g["ws_bytes_out"] = ws.BytesIn, ws.BytesOut

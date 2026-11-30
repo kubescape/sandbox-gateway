@@ -84,6 +84,12 @@ With an evaluator, one request goes like this:
 3. At the end of the body, or at the trailers, the pipe is closed, `Classify` returns, and `Evaluate` gets the `Request`: the workload (with the fail posture from the `bindings` table and the policy references from the lookup), host, method, path, headers, model, the cached policy sections and whether the decision is degraded (see "Policies and degraded decisions").
 4. A verdict of `deny` in `enforce` mode blocks the request with the evaluator's `DenyResponse`. A `deny` in `audit` mode passes and the record has `would_deny`. Anything else passes and the held chunk is released.
 
+### MCP requests
+
+An MCP request over streamable HTTP reaches `Evaluate` with `Request.MCP` set. The processor reads it as it streams (`pkg/jsonrpc`, constant memory): each JSON-RPC message's `method`, `id` and `params.name`, with the `MCP-Protocol-Version` header and whether an `Mcp-Session-Id` was sent. A request is MCP when it carries an MCP header (`MCP-Protocol-Version`, `Mcp-Session-Id` or `Mcp-Method`) or its body is JSON-RPC 2.0. `initialize` has no MCP header yet, so the body decides; a GET that opens the server's event stream has no body, so the headers do. Any other request has `MCP` nil. A batch lists every message, up to 64; a value over 256 bytes is dropped rather than cut.
+
+To block an MCP request the processor calls the evaluator's `MCPDenyResponse` when it implements `plugin.MCPDenier`, so the answer can be a JSON-RPC error with the request's `id` that the client matches to its call. An evaluator without it blocks MCP requests with `DenyResponse`. MCP over WebSocket is not parsed this way; its frames only add to the WebSocket counts.
+
 Every call into the evaluator is bounded, because Go cannot stop a function that ignores its context:
 
 - Each call runs in its own goroutine and holds one of `-max-evaluator-calls` slots until it returns. A call past its deadline keeps its slot and counts as stuck; `/stats` shows `stuckEvaluatorCalls`.
@@ -127,6 +133,7 @@ Both blocks above happen at the request headers, so none of the request reaches 
 | Package | What it does |
 |---|---|
 | `pkg/jsonscan` | reads named top-level string fields, such as `model`, from a JSON request body in constant memory |
+| `pkg/jsonrpc` | reads each JSON-RPC message's `method`, `id` and `params.name` from an MCP request body, or from an event's data, in constant memory |
 | `internal/sse` | splits a server-sent event stream into events, whatever the chunk boundaries |
 | `internal/streamfmt` | recognises Anthropic Messages, OpenAI Chat Completions and OpenAI Responses events, and tracks the items, the stop reason and the end of the stream |
 | `internal/renumber` | removes items from a stream and renumbers the ones after them |
@@ -156,6 +163,8 @@ Its attributes use the C7 names as they are:
 | `conn_local_addr`, `conn_local_port`, `orig_dst` | the join key. `request_position` is never sent (above) |
 
 Everything else the processor measured goes under `gateway.`: the transaction id, authority, method, path and protocol, status, how the transaction ended, byte and event counts, timings, the reject reason, and the kernel half of the identity.
+
+An MCP transaction also has `gateway.mcp_server` (the host), `gateway.mcp_method` and `gateway.mcp_tool` (comma-separated for a batch), `gateway.mcp_protocol_version`, `gateway.mcp_batch`, and, for an event-stream response, `gateway.mcp_response_messages` and `gateway.mcp_server_requests`: the methods of the requests the server sent back, such as `sampling/createMessage`, up to 16. The JSON log line has the same under `mcp`.
 
 Each export carries three resource attributes: `service.name` (`sandbox-egress-gateway`), `k8s.node.name` (from `NODE_NAME`) and `account`, the tenant, from `ACCOUNT_ID`. The backend's ingester keys records on `account` (SUB-9954).
 
