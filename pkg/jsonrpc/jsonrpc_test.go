@@ -28,6 +28,8 @@ func TestParse(t *testing.T) {
 			Message{Version: "2.0", RPC: true, Calls: []Call{{Method: "tools/call", ID: "1", Name: `a"b`}}, Complete: true}},
 		{"method in a string value is not read", `{"jsonrpc":"2.0","id":1,"params":{"text":"\"method\":\"tools/call\""},"method":"ping"}`,
 			Message{Version: "2.0", RPC: true, Calls: []Call{{Method: "ping", ID: "1"}}, Complete: true}},
+		{"invalid ids are dropped", `[{"id":foo,"method":"a"},{"id":true,"method":"b"},{"id":"bad\q","method":"c"},{"id":{"x":1},"method":"d"},{"id":-1.5e3,"method":"e"}]`,
+			Message{Batch: true, RPC: true, Calls: []Call{{Method: "a"}, {Method: "b"}, {Method: "c"}, {Method: "d"}, {Method: "e", ID: "-1.5e3"}}, Complete: true}},
 		{"not json", `method=tools/call`, Message{}},
 		{"scalar", `42`, Message{}},
 		{"model request", `{"model":"claude-3","messages":[{"role":"user","content":"hi"}]}`,

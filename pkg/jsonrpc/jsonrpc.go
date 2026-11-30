@@ -20,8 +20,9 @@ const (
 type Call struct {
 	// Method is empty for a response.
 	Method string
-	// ID is the id as raw JSON (a string with its quotes, a number), empty
-	// for a notification. An id longer than MaxValue is dropped.
+	// ID is the id as raw JSON, a valid string with its quotes or a number;
+	// empty for a notification. Any other id, or one longer than MaxValue,
+	// is dropped.
 	ID string
 	// Name is params.name, which tools/call and prompts/get carry.
 	Name string
@@ -249,7 +250,7 @@ func (s *Scanner) store(quoted bool) {
 	}
 	switch s.field {
 	case "id":
-		if string(s.buf) != "null" {
+		if validID(s.buf) {
 			s.cur.ID = string(s.buf)
 		}
 	case "method":
@@ -268,6 +269,16 @@ func (s *Scanner) store(quoted bool) {
 		}
 	}
 	s.field = ""
+}
+
+// validID reports whether raw is an id JSON-RPC allows besides null: a valid
+// JSON string or number.
+func validID(raw []byte) bool {
+	if len(raw) == 0 || !json.Valid(raw) {
+		return false
+	}
+	c := raw[0]
+	return c == '"' || c == '-' || (c >= '0' && c <= '9')
 }
 
 func (s *Scanner) push(obj bool) {
