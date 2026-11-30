@@ -23,7 +23,7 @@ import (
 
 // afterSend, when set by a test, runs right after a response is sent. It
 // lets a test land a Set in the gap between a send and the next wait.
-var afterSend func()
+var afterSend atomic.Pointer[func()]
 
 // ListenerTypeURL is the xDS type of a Listener resource.
 const ListenerTypeURL = "type.googleapis.com/envoy.config.listener.v3.Listener"
@@ -142,8 +142,8 @@ func (s *LDS) StreamListeners(stream listenerservicev3.ListenerDiscoveryService_
 			TypeUrl: ListenerTypeURL, VersionInfo: version, Resources: resources,
 			Nonce: strconv.FormatUint(s.nonce.Add(1), 10),
 		})
-		if afterSend != nil {
-			afterSend()
+		if f := afterSend.Load(); f != nil {
+			(*f)()
 		}
 		return err
 	}
