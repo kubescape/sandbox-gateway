@@ -37,26 +37,19 @@ type Message struct {
 	Batch bool
 	// Truncated is set when a batch held more than MaxCalls messages.
 	Truncated bool
+	// RPC is set when some message, past MaxCalls included, has
+	// "jsonrpc": "2.0" or a method. Another message cannot clear it.
+	RPC bool
 	// Complete is set when the scanner saw the end of the outermost value.
 	Complete bool
 }
 
-// IsJSONRPC reports whether the message is JSON-RPC: at least one call or
-// response, and "jsonrpc": "2.0" or a method. A method alone counts, so a
-// wrong or missing version cannot hide a call from the gateway.
+// IsJSONRPC reports whether the body is JSON-RPC: some message has
+// "jsonrpc": "2.0" or a method (RPC), and there is at least one message. A
+// method alone counts, so a wrong version, another batch element's version
+// or a message past MaxCalls cannot hide a call from the gateway.
 func (m Message) IsJSONRPC() bool {
-	if len(m.Calls) == 0 {
-		return false
-	}
-	if m.Version == "2.0" {
-		return true
-	}
-	for _, c := range m.Calls {
-		if c.Method != "" {
-			return true
-		}
-	}
-	return false
+	return m.RPC && (len(m.Calls) > 0 || m.Truncated)
 }
 
 // Parse reads one complete message from data.
@@ -83,6 +76,7 @@ type Scanner struct {
 	stopped bool // not JSON, or the outermost value ended
 	msg     Message
 	cur     *Call
+	past    bool // cur is a message past MaxCalls: read for RPC, not kept
 
 	inStr, esc, isKey bool
 	inScalar          bool
@@ -260,6 +254,7 @@ func (s *Scanner) store(quoted bool) {
 	case "method":
 		if quoted {
 			s.cur.Method = s.text()
+			s.msg.RPC = s.msg.RPC || s.cur.Method != ""
 		}
 	case "name":
 		if quoted {
@@ -268,6 +263,7 @@ func (s *Scanner) store(quoted bool) {
 	case "jsonrpc":
 		if quoted {
 			s.msg.Version = s.text()
+			s.msg.RPC = s.msg.RPC || s.msg.Version == "2.0"
 		}
 	}
 	s.field = ""
@@ -276,12 +272,8 @@ func (s *Scanner) store(quoted bool) {
 func (s *Scanner) push(obj bool) {
 	s.stack = append(s.stack, frame{obj: obj, expectKey: obj})
 	if obj && len(s.stack) == s.msgAt {
-		if len(s.msg.Calls) >= MaxCalls {
-			s.msg.Truncated = true
-			s.cur = nil
-			return
-		}
-		s.cur = &Call{}
+		s.cur, s.past = &Call{}, len(s.msg.Calls) >= MaxCalls
+		s.msg.Truncated = s.msg.Truncated || s.past
 	}
 }
 
@@ -292,7 +284,9 @@ func (s *Scanner) pop() {
 	}
 	t := s.stack[len(s.stack)-1]
 	if t.obj && len(s.stack) == s.msgAt && s.cur != nil {
-		s.msg.Calls = append(s.msg.Calls, *s.cur)
+		if !s.past {
+			s.msg.Calls = append(s.msg.Calls, *s.cur)
+		}
 		s.cur = nil
 	}
 	s.stack = s.stack[:len(s.stack)-1]

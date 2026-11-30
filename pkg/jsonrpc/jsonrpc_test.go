@@ -13,26 +13,26 @@ func TestParse(t *testing.T) {
 		want Message
 	}{
 		{"tools call", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_weather","arguments":{"name":"nested","city":"Oslo"}}}`,
-			Message{Version: "2.0", Calls: []Call{{Method: "tools/call", ID: "7", Name: "get_weather"}}, Complete: true}},
+			Message{Version: "2.0", RPC: true, Calls: []Call{{Method: "tools/call", ID: "7", Name: "get_weather"}}, Complete: true}},
 		{"string id, keys in another order", `{"params":{"arguments":{},"name":"x"},"method":"prompts/get","id":"a-1","jsonrpc":"2.0"}`,
-			Message{Version: "2.0", Calls: []Call{{Method: "prompts/get", ID: `"a-1"`, Name: "x"}}, Complete: true}},
+			Message{Version: "2.0", RPC: true, Calls: []Call{{Method: "prompts/get", ID: `"a-1"`, Name: "x"}}, Complete: true}},
 		{"notification", `{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-			Message{Version: "2.0", Calls: []Call{{Method: "notifications/initialized"}}, Complete: true}},
+			Message{Version: "2.0", RPC: true, Calls: []Call{{Method: "notifications/initialized"}}, Complete: true}},
 		{"response", `{"jsonrpc":"2.0","id":3,"result":{"method":"not this","name":"nor this"}}`,
-			Message{Version: "2.0", Calls: []Call{{ID: "3"}}, Complete: true}},
+			Message{Version: "2.0", RPC: true, Calls: []Call{{ID: "3"}}, Complete: true}},
 		{"null id", `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"x"}}`,
-			Message{Version: "2.0", Calls: []Call{{}}, Complete: true}},
+			Message{Version: "2.0", RPC: true, Calls: []Call{{}}, Complete: true}},
 		{"batch", ` [ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}} , {"jsonrpc":"2.0","method":"tools/list"} ] `,
-			Message{Version: "2.0", Batch: true, Calls: []Call{{Method: "initialize", ID: "1"}, {Method: "tools/list"}}, Complete: true}},
+			Message{Version: "2.0", RPC: true, Batch: true, Calls: []Call{{Method: "initialize", ID: "1"}, {Method: "tools/list"}}, Complete: true}},
 		{"escaped method", `{"jsonrpc":"2.0","id":1,"method":"tools\/call","params":{"name":"a\"b"}}`,
-			Message{Version: "2.0", Calls: []Call{{Method: "tools/call", ID: "1", Name: `a"b`}}, Complete: true}},
+			Message{Version: "2.0", RPC: true, Calls: []Call{{Method: "tools/call", ID: "1", Name: `a"b`}}, Complete: true}},
 		{"method in a string value is not read", `{"jsonrpc":"2.0","id":1,"params":{"text":"\"method\":\"tools/call\""},"method":"ping"}`,
-			Message{Version: "2.0", Calls: []Call{{Method: "ping", ID: "1"}}, Complete: true}},
+			Message{Version: "2.0", RPC: true, Calls: []Call{{Method: "ping", ID: "1"}}, Complete: true}},
 		{"not json", `method=tools/call`, Message{}},
 		{"scalar", `42`, Message{}},
 		{"model request", `{"model":"claude-3","messages":[{"role":"user","content":"hi"}]}`,
 			Message{Calls: []Call{{}}, Complete: true}},
-		{"truncated body", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"`, Message{Version: "2.0"}},
+		{"truncated body", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"`, Message{Version: "2.0", RPC: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Parse([]byte(tc.body)); !reflect.DeepEqual(got, tc.want) {
@@ -85,6 +85,20 @@ func TestLongValuesAreDropped(t *testing.T) {
 	exact := strings.Repeat("m", MaxValue)
 	if got := Parse([]byte(`{"method":"` + exact + `"}`)); got.Calls[0].Method != exact {
 		t.Fatalf("a value of exactly MaxValue bytes was dropped")
+	}
+}
+
+// Messages past the cap are still read for what makes the body JSON-RPC, and
+// one element's version cannot clear another's.
+func TestBatchCannotHideJSONRPC(t *testing.T) {
+	empty := strings.TrimSuffix(strings.Repeat("{},", MaxCalls), ",")
+	got := Parse([]byte("[" + empty + `,{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}}]`))
+	if !got.IsJSONRPC() || !got.Truncated || len(got.Calls) != MaxCalls {
+		t.Fatalf("a call past the cap hid the body: rpc %v truncated %v calls %d", got.RPC, got.Truncated, len(got.Calls))
+	}
+	got = Parse([]byte(`[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"1.0","id":2,"result":{}}]`))
+	if !got.IsJSONRPC() {
+		t.Fatal("a later element's version cleared the batch")
 	}
 }
 
