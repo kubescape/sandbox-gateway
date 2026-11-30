@@ -26,6 +26,9 @@ type Call struct {
 	ID string
 	// Name is params.name, which tools/call and prompts/get carry.
 	Name string
+	// Overlong is set when a method, id or name was longer than MaxValue
+	// and so was dropped, not read.
+	Overlong bool
 }
 
 // Message is what a Scanner read.
@@ -244,31 +247,42 @@ func (s *Scanner) text() string {
 	return v
 }
 
+// store records the value just read. Like a decoder, a repeated key takes
+// the later value, so a later value that is null, invalid or too long clears
+// the earlier one; one too long also marks the call Overlong.
 func (s *Scanner) store(quoted bool) {
-	if s.field == "" || s.over || s.cur == nil {
+	field := s.field
+	s.field = ""
+	if field == "" || s.cur == nil {
 		return
 	}
-	switch s.field {
+	if s.over && field != "jsonrpc" {
+		s.cur.Overlong = true
+	}
+	switch field {
 	case "id":
-		if validID(s.buf) {
+		s.cur.ID = ""
+		if !s.over && validID(s.buf) {
 			s.cur.ID = string(s.buf)
 		}
 	case "method":
+		s.cur.Method = ""
 		if quoted {
 			s.cur.Method = s.text()
-			s.msg.RPC = s.msg.RPC || s.cur.Method != ""
+			// A method too long to read is still a method.
+			s.msg.RPC = s.msg.RPC || s.cur.Method != "" || s.over
 		}
 	case "name":
+		s.cur.Name = ""
 		if quoted {
 			s.cur.Name = s.text()
 		}
 	case "jsonrpc":
-		if quoted {
+		if quoted && !s.over {
 			s.msg.Version = s.text()
 			s.msg.RPC = s.msg.RPC || s.msg.Version == "2.0"
 		}
 	}
-	s.field = ""
 }
 
 // validID reports whether raw is an id JSON-RPC allows besides null: a valid

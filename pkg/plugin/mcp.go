@@ -27,6 +27,9 @@ type MCPCall struct {
 	ID string
 	// Tool is params.name: the tool of tools/call, the prompt of prompts/get.
 	Tool string
+	// Overlong is set when the method, id or tool was too long to read and
+	// so is empty here.
+	Overlong bool
 }
 
 // MCPDenier is implemented by an Evaluator that answers a blocked MCP request

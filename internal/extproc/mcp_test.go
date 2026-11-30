@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -46,6 +47,18 @@ func TestMCPRequestReachesEvaluator(t *testing.T) {
 	want := &plugin.MCPRequest{ProtocolVersion: "2025-06-18", HasSession: true,
 		Calls: []plugin.MCPCall{{Method: "tools/call", ID: "7", Tool: "get_weather"}}}
 	if got := h.eval.lastRequest().MCP; !reflect.DeepEqual(got, want) {
+		t.Fatalf("MCP = %+v", got)
+	}
+}
+
+// A tool name too long to read reaches the evaluator marked, not as a call with no tool.
+func TestMCPOverlongToolIsMarked(t *testing.T) {
+	st, h := start(t, Config{Evaluator: allowAll()})
+	sendMCPHeaders(t, st)
+	sendBody(t, st, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"`+strings.Repeat("x", 300)+`"}}`, true)
+	recv(t, st)
+	got := h.eval.lastRequest().MCP
+	if got == nil || len(got.Calls) != 1 || !got.Calls[0].Overlong || got.Calls[0].Tool != "" || got.Calls[0].Method != "tools/call" {
 		t.Fatalf("MCP = %+v", got)
 	}
 }

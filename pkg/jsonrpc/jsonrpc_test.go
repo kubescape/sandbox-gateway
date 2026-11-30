@@ -77,12 +77,21 @@ func TestEverySplitReadsTheSame(t *testing.T) {
 func TestLongValuesAreDropped(t *testing.T) {
 	long := strings.Repeat("m", MaxValue+1)
 	got := Parse([]byte(`{"jsonrpc":"2.0","id":"` + long + `","method":"` + long + `","params":{"name":"ok"}}`))
-	if want := []Call{{Name: "ok"}}; !reflect.DeepEqual(got.Calls, want) {
+	if want := []Call{{Name: "ok", Overlong: true}}; !reflect.DeepEqual(got.Calls, want) {
 		t.Fatalf("got %+v", got.Calls)
 	}
 	escaped := strings.Repeat(`\u0061`, 44) // 264 bytes on the wire, 44 decoded
 	if got := Parse([]byte(`{"method":"m","params":{"name":"` + escaped + `"}}`)); got.Calls[0].Name != "" {
 		t.Fatalf("a name over the limit on the wire was kept: %q", got.Calls[0].Name)
+	}
+	// A repeated key takes the later value, as decoders do, even when that
+	// value is too long or null.
+	got = Parse([]byte(`{"jsonrpc":"2.0","method":"ping","method":"` + long + `","id":1,"id":null,"params":{"name":"a","name":"` + long + `"}}`))
+	if want := []Call{{Overlong: true}}; !reflect.DeepEqual(got.Calls, want) || !got.IsJSONRPC() {
+		t.Fatalf("repeated keys: got %+v", got)
+	}
+	if got := Parse([]byte(`{"method":"ping","method":5,"params":{"name":"a","name":null}}`)); got.Calls[0] != (Call{}) {
+		t.Fatalf("a later non-string value kept the earlier one: %+v", got.Calls[0])
 	}
 	exact := strings.Repeat("m", MaxValue)
 	if got := Parse([]byte(`{"method":"` + exact + `"}`)); got.Calls[0].Method != exact {
