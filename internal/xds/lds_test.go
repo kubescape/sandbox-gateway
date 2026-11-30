@@ -180,13 +180,14 @@ func TestASetBetweenSendAndWaitIsNotMissed(t *testing.T) {
 	in := reader(stream)
 	_, _ = srv.Set(build(t, "api.anthropic.com"))
 	var once bool
-	afterSend = func() {
+	hook := func() {
 		if !once {
 			once = true
 			_, _ = srv.Set(build(t, "api.anthropic.com", "api.openai.com"))
 		}
 	}
-	t.Cleanup(func() { afterSend = nil })
+	afterSend.Store(&hook)
+	t.Cleanup(func() { afterSend.Store(nil) })
 	_ = stream.Send(&discoveryv3.DiscoveryRequest{TypeUrl: ListenerTypeURL})
 	first := in.within(5 * time.Second)
 	if first == nil {
