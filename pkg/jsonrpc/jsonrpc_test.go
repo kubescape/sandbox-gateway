@@ -138,6 +138,28 @@ func TestLargeBodyInConstantMemory(t *testing.T) {
 // A body a server would run must not escape being read as JSON-RPC: a
 // repeated version key (decoders keep the last), a wrong or missing version
 // next to a method, a byte order mark.
+// Nesting below params is counted, not stacked, so memory stays constant and
+// the fields after it are still read.
+func TestDeepNestingInConstantMemory(t *testing.T) {
+	const depth = 100000
+	var s Scanner
+	_, _ = s.Write([]byte(`{"jsonrpc":"2.0","id":1,"params":{"arguments":`))
+	for range depth {
+		_, _ = s.Write([]byte(`{"name":"inner","a":[`))
+	}
+	for range depth {
+		_, _ = s.Write([]byte(`]}`))
+	}
+	_, _ = s.Write([]byte(`,"name":"outer"},"method":"tools/call"}`))
+	if len(s.stack) > 3 || cap(s.stack) > 8 {
+		t.Fatalf("stack grew to %d frames (cap %d)", len(s.stack), cap(s.stack))
+	}
+	got := s.Message()
+	if !got.Complete || len(got.Calls) != 1 || got.Calls[0].Name != "outer" || got.Calls[0].Method != "tools/call" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 func TestIsJSONRPC(t *testing.T) {
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","method":"ping"}`,

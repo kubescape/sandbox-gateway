@@ -70,8 +70,9 @@ type frame struct {
 // needs to find the fields, and stops at the first byte that cannot start a
 // JSON object or array.
 type Scanner struct {
-	stack   []frame
-	msgAt   int // stack depth of a message object: 1, or 2 in a batch
+	stack   []frame // at most msgAt+1 frames: deeper containers are only counted
+	deeper  int     // containers open below the last frame
+	msgAt   int     // stack depth of a message object: 1, or 2 in a batch
 	started bool
 	stopped bool // not JSON, or the outermost value ended
 	msg     Message
@@ -143,13 +144,13 @@ func (s *Scanner) step(c byte) {
 	case '}', ']':
 		s.pop()
 	case ',':
-		if t := s.top(); t != nil && t.obj {
+		if t := s.top(); t != nil && t.obj && s.deeper == 0 {
 			t.expectKey, t.key = true, ""
 		}
 	case ':':
 	case '"':
 		s.inStr, s.esc = true, false
-		s.isKey = s.top() != nil && s.top().obj && s.top().expectKey
+		s.isKey = s.deeper == 0 && s.top() != nil && s.top().obj && s.top().expectKey
 		if s.isKey {
 			s.begin("key")
 		} else {
@@ -182,7 +183,7 @@ func (s *Scanner) top() *frame {
 func (s *Scanner) valueField() string {
 	d := len(s.stack)
 	t := s.top()
-	if t == nil || !t.obj || s.cur == nil {
+	if t == nil || !t.obj || s.cur == nil || s.deeper > 0 {
 		return ""
 	}
 	switch {
@@ -270,6 +271,10 @@ func (s *Scanner) store(quoted bool) {
 }
 
 func (s *Scanner) push(obj bool) {
+	if len(s.stack) > s.msgAt {
+		s.deeper++
+		return
+	}
 	s.stack = append(s.stack, frame{obj: obj, expectKey: obj})
 	if obj && len(s.stack) == s.msgAt {
 		s.cur, s.past = &Call{}, len(s.msg.Calls) >= MaxCalls
@@ -278,6 +283,10 @@ func (s *Scanner) push(obj bool) {
 }
 
 func (s *Scanner) pop() {
+	if s.deeper > 0 {
+		s.deeper--
+		return
+	}
 	if len(s.stack) == 0 {
 		s.stopped = true
 		return
