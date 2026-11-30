@@ -8,6 +8,7 @@ package jsonrpc
 
 import (
 	"encoding/json"
+	"strings"
 )
 
 // Default limits.
@@ -26,9 +27,10 @@ type Call struct {
 	ID string
 	// Name is params.name, which tools/call and prompts/get carry.
 	Name string
-	// Overlong is set when a method, id or name was longer than MaxValue
-	// and so was dropped, not read.
-	Overlong bool
+	// Unreadable is set when a routing field (method, id, params.name) was
+	// longer than MaxValue, or appeared twice spelled in different cases,
+	// which decoders read differently: the call's fields cannot be trusted.
+	Unreadable bool
 }
 
 // Message is what a Scanner read.
@@ -81,7 +83,8 @@ type Scanner struct {
 	stopped bool // not JSON, or the outermost value ended
 	msg     Message
 	cur     *Call
-	past    bool // cur is a message past MaxCalls: read for RPC, not kept
+	past    bool              // cur is a message past MaxCalls: read for RPC, not kept
+	seen    map[string]string // routing keys of cur and of its params, folded to the spelling first seen
 
 	inStr, esc, isKey bool
 	inScalar          bool
@@ -191,12 +194,45 @@ func (s *Scanner) valueField() string {
 		return ""
 	}
 	switch {
-	case d == s.msgAt && (t.key == "method" || t.key == "id" || t.key == "jsonrpc"):
-		return t.key
-	case d == s.msgAt+1 && t.key == "name" && s.stack[s.msgAt-1].key == "params":
+	case d == s.msgAt:
+		for _, k := range []string{"method", "id", "jsonrpc"} {
+			if strings.EqualFold(t.key, k) {
+				return k
+			}
+		}
+	case d == s.msgAt+1 && strings.EqualFold(t.key, "name") && strings.EqualFold(s.stack[s.msgAt-1].key, "params"):
 		return "name"
 	}
 	return ""
+}
+
+// noteKey marks the call Unreadable when a routing key comes back spelled in
+// another case: Go's decoder matches keys case-insensitively, others do not.
+func (s *Scanner) noteKey(key string) {
+	d := len(s.stack)
+	if s.cur == nil || s.deeper > 0 {
+		return
+	}
+	var slot string
+	switch {
+	case d == s.msgAt:
+		for _, k := range []string{"method", "id", "jsonrpc", "params"} {
+			if strings.EqualFold(key, k) {
+				slot = k
+			}
+		}
+	case d == s.msgAt+1 && strings.EqualFold(s.stack[s.msgAt-1].key, "params") && strings.EqualFold(key, "name"):
+		slot = "params.name"
+	}
+	if slot == "" {
+		return
+	}
+	if first, ok := s.seen[slot]; ok && first != key {
+		s.cur.Unreadable = true
+	}
+	if _, ok := s.seen[slot]; !ok {
+		s.seen[slot] = key
+	}
 }
 
 func (s *Scanner) begin(field string) {
@@ -226,6 +262,7 @@ func (s *Scanner) strByte(c byte) {
 		if s.isKey {
 			if t := s.top(); t != nil {
 				t.key, t.expectKey = s.text(), false
+				s.noteKey(t.key)
 			}
 			return
 		}
@@ -249,7 +286,7 @@ func (s *Scanner) text() string {
 
 // store records the value just read. Like a decoder, a repeated key takes
 // the later value, so a later value that is null, invalid or too long clears
-// the earlier one; one too long also marks the call Overlong.
+// the earlier one; one too long also marks the call Unreadable.
 func (s *Scanner) store(quoted bool) {
 	field := s.field
 	s.field = ""
@@ -257,7 +294,7 @@ func (s *Scanner) store(quoted bool) {
 		return
 	}
 	if s.over && field != "jsonrpc" {
-		s.cur.Overlong = true
+		s.cur.Unreadable = true
 	}
 	switch field {
 	case "id":
@@ -302,7 +339,7 @@ func (s *Scanner) push(obj bool) {
 	}
 	s.stack = append(s.stack, frame{obj: obj, expectKey: obj})
 	if obj && len(s.stack) == s.msgAt {
-		s.cur, s.past = &Call{}, len(s.msg.Calls) >= MaxCalls
+		s.cur, s.past, s.seen = &Call{}, len(s.msg.Calls) >= MaxCalls, map[string]string{}
 		s.msg.Truncated = s.msg.Truncated || s.past
 	}
 }

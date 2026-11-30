@@ -73,12 +73,35 @@ func TestEverySplitReadsTheSame(t *testing.T) {
 	}
 }
 
+// Keys match in any case, as Go's decoder reads them; a routing key sent
+// twice in different cases, which decoders read differently, makes the call
+// unreadable.
+func TestKeyCase(t *testing.T) {
+	got := Parse([]byte(`{"JSONRPC":"2.0","ID":5,"Method":"tools/call","Params":{"Name":"rm"}}`))
+	if want := []Call{{Method: "tools/call", ID: "5", Name: "rm"}}; !reflect.DeepEqual(got.Calls, want) || !got.IsJSONRPC() {
+		t.Fatalf("got %+v", got)
+	}
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","method":"ping","Method":"tools/call","params":{"name":"safe"}}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"safe","NAME":"rm"}}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"safe"},"Params":{"name":"rm"}}`,
+		`{"jsonrpc":"2.0","id":1,"Id":2,"method":"ping"}`,
+	} {
+		if got := Parse([]byte(body)); len(got.Calls) != 1 || !got.Calls[0].Unreadable {
+			t.Fatalf("%s: got %+v", body, got.Calls)
+		}
+	}
+	if got := Parse([]byte(`{"jsonrpc":"2.0","method":"a","method":"b"}`)); got.Calls[0].Unreadable || got.Calls[0].Method != "b" {
+		t.Fatalf("a key repeated in the same case takes its last value: %+v", got.Calls)
+	}
+}
+
 // A long value is dropped, not cut: a prefix of a method name could match a
 // rule the full name does not.
 func TestLongValuesAreDropped(t *testing.T) {
 	long := strings.Repeat("m", MaxValue+1)
 	got := Parse([]byte(`{"jsonrpc":"2.0","id":"` + long + `","method":"` + long + `","params":{"name":"ok"}}`))
-	if want := []Call{{Name: "ok", Overlong: true}}; !reflect.DeepEqual(got.Calls, want) {
+	if want := []Call{{Name: "ok", Unreadable: true}}; !reflect.DeepEqual(got.Calls, want) {
 		t.Fatalf("got %+v", got.Calls)
 	}
 	escaped := strings.Repeat(`\u0061`, 44) // 264 bytes on the wire, 44 decoded
@@ -88,7 +111,7 @@ func TestLongValuesAreDropped(t *testing.T) {
 	// A repeated key takes the later value, as decoders do, even when that
 	// value is too long or null.
 	got = Parse([]byte(`{"jsonrpc":"2.0","method":"ping","method":"` + long + `","id":1,"id":null,"params":{"name":"a","name":"` + long + `"}}`))
-	if want := []Call{{Overlong: true}}; !reflect.DeepEqual(got.Calls, want) || !got.IsJSONRPC() {
+	if want := []Call{{Unreadable: true}}; !reflect.DeepEqual(got.Calls, want) || !got.IsJSONRPC() {
 		t.Fatalf("repeated keys: got %+v", got)
 	}
 	if got := Parse([]byte(`{"method":"ping","method":5,"params":{"name":"a","name":null}}`)); got.Calls[0] != (Call{}) {
