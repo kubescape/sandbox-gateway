@@ -29,8 +29,8 @@ type Call struct {
 
 // Message is what a Scanner read.
 type Message struct {
-	// Version is the first "jsonrpc" member read; "2.0" for a conforming
-	// message.
+	// Version is the last "jsonrpc" member read, as most decoders keep the
+	// last of a repeated key; "2.0" for a conforming message.
 	Version string
 	Calls   []Call
 	// Batch is set when the body is a JSON array of messages.
@@ -41,10 +41,22 @@ type Message struct {
 	Complete bool
 }
 
-// IsJSONRPC reports whether the message is JSON-RPC 2.0 with at least one
-// call or response.
+// IsJSONRPC reports whether the message is JSON-RPC: at least one call or
+// response, and "jsonrpc": "2.0" or a method. A method alone counts, so a
+// wrong or missing version cannot hide a call from the gateway.
 func (m Message) IsJSONRPC() bool {
-	return m.Version == "2.0" && len(m.Calls) > 0
+	if len(m.Calls) == 0 {
+		return false
+	}
+	if m.Version == "2.0" {
+		return true
+	}
+	for _, c := range m.Calls {
+		if c.Method != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Parse reads one complete message from data.
@@ -113,6 +125,9 @@ func (s *Scanner) step(c byte) {
 	switch c {
 	case ' ', '\t', '\n', '\r':
 		return
+	}
+	if !s.started && (c == 0xEF || c == 0xBB || c == 0xBF) {
+		return // a UTF-8 byte order mark, which decoders that strip it accept
 	}
 	if !s.started {
 		s.started = true
@@ -251,7 +266,7 @@ func (s *Scanner) store(quoted bool) {
 			s.cur.Name = s.text()
 		}
 	case "jsonrpc":
-		if quoted && s.msg.Version == "" {
+		if quoted {
 			s.msg.Version = s.text()
 		}
 	}

@@ -78,6 +78,10 @@ func TestLongValuesAreDropped(t *testing.T) {
 	if want := []Call{{Name: "ok"}}; !reflect.DeepEqual(got.Calls, want) {
 		t.Fatalf("got %+v", got.Calls)
 	}
+	escaped := strings.Repeat(`\u0061`, 44) // 264 bytes on the wire, 44 decoded
+	if got := Parse([]byte(`{"method":"m","params":{"name":"` + escaped + `"}}`)); got.Calls[0].Name != "" {
+		t.Fatalf("a name over the limit on the wire was kept: %q", got.Calls[0].Name)
+	}
 	exact := strings.Repeat("m", MaxValue)
 	if got := Parse([]byte(`{"method":"` + exact + `"}`)); got.Calls[0].Method != exact {
 		t.Fatalf("a value of exactly MaxValue bytes was dropped")
@@ -117,11 +121,26 @@ func TestLargeBodyInConstantMemory(t *testing.T) {
 	}
 }
 
+// A body a server would run must not escape being read as JSON-RPC: a
+// repeated version key (decoders keep the last), a wrong or missing version
+// next to a method, a byte order mark.
 func TestIsJSONRPC(t *testing.T) {
-	if !Parse([]byte(`{"jsonrpc":"2.0","method":"ping"}`)).IsJSONRPC() {
-		t.Fatal("a notification is JSON-RPC")
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","method":"ping"}`,
+		`{"jsonrpc":"1.0","jsonrpc":"2.0","id":1,"method":"tools/call"}`,
+		`{"jsonrpc":"1.0","id":1,"method":"tools/call"}`,
+		`{"id":1,"method":"tools/call"}`,
+		"\xef\xbb\xbf{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}",
+		`{"jsonrpc":"2.0","id":4,"result":{}}`,
+	} {
+		if !Parse([]byte(body)).IsJSONRPC() {
+			t.Fatalf("%q not read as JSON-RPC", body)
+		}
 	}
-	for _, body := range []string{`{"model":"x"}`, `{"jsonrpc":"1.0","method":"ping"}`, `[]`, `nope`} {
+	if got := Parse([]byte(`{"jsonrpc":"1.0","jsonrpc":"2.0","method":"x"}`)).Version; got != "2.0" {
+		t.Fatalf("version = %q, want the last one", got)
+	}
+	for _, body := range []string{`{"model":"x"}`, `{"jsonrpc":"1.0","id":4,"result":{}}`, `[]`, `nope`} {
 		if Parse([]byte(body)).IsJSONRPC() {
 			t.Fatalf("%s read as JSON-RPC 2.0", body)
 		}
