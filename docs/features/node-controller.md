@@ -265,4 +265,29 @@ Pods the view leaves out:
 | No listener without the node controller | an Envoy started while it is down refuses connections on the health port |
 | The root can change | with a new root the fingerprint changes and a client trusting only the new root verifies |
 
-Not covered here: the node status object (no API server; unit tests only), overload, and a SigV4-signed request through the `accept-encoding: identity` rewrite.
+Not covered here: overload.
+
+### Node status against a real API server
+
+`test/nodestatus/run.sh` (CI job "Node status writer (real API server)") starts a kind cluster, installs the `SandboxGatewayNodeStatus` CRD from the pinned `kubescape/storage`, and runs the `apiserver`-tagged tests in `internal/nodestatus` with `NODESTATUS_KUBECONFIG` set. The service accounts get a ClusterRole with the rules above, bound to the node controller's account only.
+
+| Behaviour | What the test checks |
+|---|---|
+| The writer creates and updates the object | as the node controller's account, the first tick creates the object with an owner reference to the Node, and a changed host count updates the status and moves the resource version |
+| Other accounts are refused | an account with no binding gets `Forbidden` on create, `UpdateStatus` and `Update`, and the stored status is unchanged |
+| The account has no more than it needs | the node controller's account gets `Forbidden` on `Update` of the object itself |
+
+Without the build tag, or without `NODESTATUS_KUBECONFIG`, the tests are not built or are skipped.
+
+### The `accept-encoding: identity` rewrite and SigV4
+
+A client that signs `accept-encoding` would fail the signature check at the provider after the rewrite. Checked on 2026-11-30 against a local TLS mock with dummy credentials, recording `SignedHeaders` for Bedrock runtime calls:
+
+| Client | Calls | `accept-encoding` in `SignedHeaders` |
+|---|---|---|
+| AWS CLI 2.25.6 | `invoke-model`, `converse` (the CLI has no streaming Bedrock commands) | no; it sends `identity`, unsigned |
+| aws-sdk-go-v2 (bedrockruntime) | `InvokeModel`, `InvokeModelWithResponseStream`, `Converse`, `ConverseStream` | no; Go's transport adds `gzip` after signing |
+| AWS SDK for JavaScript v3 (client-bedrock-runtime 3.1181.0) | the same four | no; it sends none, and signs `:authority` over HTTP/2 |
+| boto3 | not re-run | `botocore` signs every header it holds except `expect`, `transfer-encoding`, `user-agent` and `x-amzn-trace-id`; the HTTP layer adds `accept-encoding` after signing |
+
+All four signers sign any header the application sets before signing, so a client that sets `accept-encoding` itself would be signed. None of the default clients do, so the rewrite stays and the processor does not decompress. The mock does not verify signatures, and nothing here ran against the real service.
