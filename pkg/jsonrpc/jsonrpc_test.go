@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -169,6 +170,28 @@ func TestDeepNestingInConstantMemory(t *testing.T) {
 	if !got.Complete || len(got.Calls) != 1 || got.Calls[0].Name != "outer" || got.Calls[0].Method != "tools/call" {
 		t.Fatalf("got %+v", got)
 	}
+}
+
+// A body of nothing but opening brackets, the shape that once grew a frame
+// per byte, keeps the heap flat.
+func TestOpenBracketsKeepHeapFlat(t *testing.T) {
+	chunk := []byte(strings.Repeat("[", 64<<10))
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	var s Scanner
+	for range 1024 { // 64 MiB
+		_, _ = s.Write(chunk)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if grew := int64(after.HeapAlloc) - int64(before.HeapAlloc); grew > 1<<20 {
+		t.Fatalf("heap grew by %d bytes", grew)
+	}
+	if s.deeper != 64<<20-3 {
+		t.Fatalf("nesting counted %d", s.deeper)
+	}
+	runtime.KeepAlive(&s)
 }
 
 func TestIsJSONRPC(t *testing.T) {
