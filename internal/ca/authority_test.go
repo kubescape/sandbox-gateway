@@ -225,3 +225,25 @@ func TestNoLeafFromAnExpiredIntermediate(t *testing.T) {
 		t.Fatalf("after a new intermediate: %v", err)
 	}
 }
+
+func TestALeafCappedAtTheIntermediatesExpiryIsNotReminted(t *testing.T) {
+	clk := &fakeClock{t: time.Now()}
+	a, _ := newIssuer(t, time.Hour, 2*time.Hour, clk)
+	end := a.inter.NotAfter
+	// Negative control: an uncapped leaf past half its life is minted again.
+	first, _ := a.Leaf("a.example.com")
+	clk.t = clk.t.Add(31 * time.Minute)
+	second, _ := a.Leaf("a.example.com")
+	if second.Serial == first.Serial {
+		t.Fatal("an uncapped leaf past half its life was not renewed")
+	}
+	clk.t = end.Add(-20 * time.Minute)
+	capped, err := a.Leaf("a.example.com")
+	if err != nil || !capped.NotAfter.Equal(end) {
+		t.Fatalf("leaf %v, err %v; want one capped at %s", capped.NotAfter, err, end)
+	}
+	clk.t = end.Add(-time.Minute)
+	if again, _ := a.Leaf("a.example.com"); again.Serial != capped.Serial {
+		t.Fatal("a leaf capped at the intermediate's expiry was minted again")
+	}
+}

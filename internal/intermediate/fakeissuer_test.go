@@ -187,3 +187,38 @@ func (f *fakeIssuer) serve(w http.ResponseWriter, r *http.Request) {
 		NotAfter:        notAfter,
 	})
 }
+
+// newFakeIssuerWith serves TLS with the given certificate.
+func newFakeIssuerWith(t *testing.T, serving tls.Certificate, signer caPair, now func() time.Time) *fakeIssuer {
+	t.Helper()
+	f := &fakeIssuer{t: t, now: now, ttl: 24 * time.Hour, signer: signer}
+	f.srv = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
+	f.srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	f.srv.TLS = &tls.Config{Certificates: []tls.Certificate{serving}}
+	f.srv.StartTLS()
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+// newIntermediateCA is a path-length-0 CA signed by root, like a node intermediate.
+func newIntermediateCA(t *testing.T, root caPair) caPair {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "node intermediate"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true, MaxPathLenZero: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, root.cert, key.Public(), root.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return caPair{cert, key}
+}

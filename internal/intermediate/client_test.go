@@ -654,3 +654,42 @@ func TestRunInstallsAndStops(t *testing.T) {
 		t.Fatalf("status %+v", e.c.Status())
 	}
 }
+
+func TestIssuerServedThroughAnIntermediateGetsNoToken(t *testing.T) {
+	e := newEnv(t)
+	inter := newIntermediateCA(t, e.rootA)
+	leaf := servingLeaf(t, inter)
+	leaf.Certificate = append(leaf.Certificate, inter.cert.Raw)
+	iss := newFakeIssuerWith(t, leaf, e.rootA, e.clk.Now)
+	c, err := New(Config{
+		URL: iss.srv.URL, TokenPath: e.tokenPath, BundlePath: e.bundle, RotationPath: e.rotPath,
+		Node: "node-a", Authority: e.auth, Now: e.clk.Now, Rand: func() float64 { return e.rand },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.renew(context.Background()); err == nil || !strings.Contains(err.Error(), "signed directly by a trusted root") {
+		t.Fatalf("error %v, want a refusal of the intermediate-signed serving certificate", err)
+	}
+	if iss.requests() != 0 {
+		t.Fatal("the token reached an issuer served through an intermediate")
+	}
+	// Control: the root-signed issuer of the same env is accepted.
+	if err := e.c.renew(context.Background()); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+func TestRepeated429sBackOff(t *testing.T) {
+	e := newEnv(t)
+	e.iss.set(func(f *fakeIssuer) { f.status, f.retryAfter = http.StatusTooManyRequests, "1" })
+	var waits []time.Duration
+	for range 4 {
+		w := e.tick()
+		waits = append(waits, w)
+		e.clk.Advance(w)
+	}
+	if waits[0] != 2*time.Second || waits[3] != 16*time.Second {
+		t.Fatalf("waits %v, want the backoff to grow past a 1s Retry-After", waits)
+	}
+}

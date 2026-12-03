@@ -129,7 +129,7 @@ Overload settings are not configured yet. Envoy's global request shedding also a
 - A leaf lives one hour (`-leaf-ttl`) and is re-minted once it is past half of that. The maintenance pass asks for each cached leaf every minute and pushes the ones that changed, so a leaf is renewed well before it expires. Envoy never asks again on its own.
 - A leaf's chain is the leaf and the intermediate. Pods trust the root.
 - Replacing the intermediate drops every leaf. The maintenance pass that the replacement triggers mints them again and pushes them at once.
-- Once the intermediate has expired, no leaf is minted or handed out (`ca.ErrIntermediateExpired`), cached ones included. New asks are refused, and the maintenance pass sends every name a stream holds in `removed_resources`, so Envoy never serves an expired leaf. With a new intermediate, the next ask for a name mints it again.
+- Once the intermediate has expired, no leaf is minted or handed out (`ca.ErrIntermediateExpired`), cached ones included. New asks are refused, and the next maintenance pass (within `-renew-every`) sends every name a stream holds in `removed_resources`, so Envoy stops serving the expired leaves. With a new intermediate, the next ask for a name mints it again.
 - `Authority.State` reports `CanDecrypt` (false when there is no intermediate, or the one held has less than one leaf lifetime left), `ValidUntil` (the earliest expiry among the leaves held and the intermediate) and the root's SHA-256 fingerprint. The leaves held are exactly the cached names.
 
 ### The intermediate from the operator
@@ -138,7 +138,7 @@ The operator holds one root for the cluster and signs a short-lived intermediate
 
 1. It makes a new ECDSA P-256 key in memory for every request. The key is never written to disk and never sent: the request carries only a CSR.
 2. It posts `{"csr": "<PEM>", "node": "<-node-name>"}` to `<-issuer-url>/v1/sandbox-gateway/intermediates` with `Authorization: Bearer <token>`. The token is read from `-issuer-token` on every request, since the kubelet rotates it.
-3. The TLS connection trusts only the roots in `-trust-bundle` (the trust ConfigMap's `ca.crt`), which is also read on every request. Proxy settings are ignored and redirects are not followed, so the token goes to that endpoint or nowhere.
+3. The TLS connection trusts only the roots in `-trust-bundle` (the trust ConfigMap's `ca.crt`), which is also read on every request. The serving certificate must be signed by a root itself, so a node intermediate cannot pose as the issuer. Proxy settings are ignored and redirects are not followed, so the token goes to that endpoint or nowhere.
 4. A 200 answer is installed only if all of these hold. Otherwise it is dropped and counted as a failure:
    - the certificate is for our key;
    - it is a CA with path length 0 that may sign certificates;
@@ -150,7 +150,7 @@ The operator holds one root for the cluster and signs a short-lived intermediate
 Renewal:
 
 - **Half life.** Renewal is due at 45–55% of the intermediate's remaining life when it arrived. With the operator's 24 hours, that is about 12 hours.
-- **Failures.** A 429 waits for its `Retry-After` (capped at 5 minutes). Any other refusal (400, 401, 403, 5xx), a network error or a refused answer backs off from 2 seconds, doubling, ±20%, up to 5 minutes. A process restarted within the operator's 30-second per-node limit gets a 429 and waits it out.
+- **Failures.** Any refusal (400, 401, 403, 429, 5xx), a network error or a refused answer backs off from 2 seconds, doubling, ±20%, up to 5 minutes. A 429 waits at least its `Retry-After` (also capped at 5 minutes), so repeated 429s still back off. A process restarted within the operator's 30-second per-node limit gets a 429 and waits it out.
 - **Keep the current one.** While renewals fail, the current intermediate keeps signing until it expires. `canDecrypt` goes false once less than one leaf lifetime (`-leaf-ttl`) is left, and true again when a renewal arrives.
 - **Startup.** Until the first answer there is no intermediate: leaf asks are refused and `canDecrypt` is false. The listeners are served anyway.
 
@@ -272,9 +272,9 @@ Pods the view leaves out:
 |---|---|
 | Happy path | the CSR carries a P-256 key, the token and the node; the intermediate is installed, `rootFingerprint` is the root's, and a minted leaf verifies to the root |
 | Refusals | 400, 401, 403, 500 and 503 install nothing and back off 2s, 4s, … capped at 5m; success resets the backoff |
-| 429 | `Retry-After: 7` is waited out, and no request is sent before it ends; a missing one backs off; a huge one is capped |
+| 429 | `Retry-After: 7` is waited out, and no request is sent before it ends; a missing one backs off; a huge one is capped; repeated 429s with `Retry-After: 1` still back off |
 | Refused answers | a wrong key, a non-CA, path length 1 or none, no cert-sign usage, a wrong `rootFingerprint`, a root not in the bundle, a certificate not signed by the root, and an expired one are each refused by their own check; the same issuer untampered is accepted |
-| Untrusted issuer | an issuer the bundle does not trust never receives the token |
+| Untrusted issuer | an issuer the bundle does not trust, or one served through an intermediate, never receives the token |
 | Half life | no request before 12 hours, a renewal at 12 hours; the jitter stays within 45–55% |
 | Keep the current one | while renewals fail, the intermediate is kept and `canDecrypt` stays true until less than one leaf lifetime is left |
 | Token | re-read on every request; an empty file sends nothing |

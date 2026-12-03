@@ -292,18 +292,18 @@ func (r rotation) replaceReason(root string, trusted []*x509.Certificate, window
 
 func (c *Client) fail(now time.Time, err error) {
 	c.failures++
-	var ra *retryAfterError
-	var wait time.Duration
-	if errors.As(err, &ra) && ra.after > 0 {
-		wait = min(ra.after, c.cfg.MaxBackoff)
+	if c.backoff == 0 {
+		c.backoff = c.cfg.MinBackoff
 	} else {
-		if c.backoff == 0 {
-			c.backoff = c.cfg.MinBackoff
-		} else {
-			c.backoff = min(c.backoff*2, c.cfg.MaxBackoff)
-		}
-		wait = min(time.Duration(float64(c.backoff)*(0.8+0.4*c.cfg.Rand())), c.cfg.MaxBackoff)
+		c.backoff = min(c.backoff*2, c.cfg.MaxBackoff)
 	}
+	wait := time.Duration(float64(c.backoff) * (0.8 + 0.4*c.cfg.Rand()))
+	// Retry-After is a floor, so repeated 429s still back off and spread out.
+	var ra *retryAfterError
+	if errors.As(err, &ra) {
+		wait = max(wait, ra.after)
+	}
+	wait = min(wait, c.cfg.MaxBackoff)
 	c.retryAt = now.Add(wait)
 	c.cfg.Log.Warn("intermediate: request failed", "error", err, "retry_in", wait, "failures", c.failures,
 		"current_not_after", c.notAfter())
@@ -420,12 +420,23 @@ func (c *Client) httpClient(trusted []*x509.Certificate) *http.Client {
 	}
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:             nil,
-			TLSClientConfig:   &tls.Config{RootCAs: pool, ServerName: c.host, MinVersion: tls.VersionTLS12},
+			Proxy: nil,
+			TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: c.host, MinVersion: tls.VersionTLS12,
+				VerifyConnection: rootSignedOnly},
 			DisableKeepAlives: true,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+// rootSignedOnly refuses a serving certificate not signed by a root itself, so a node intermediate cannot pose as the issuer.
+func rootSignedOnly(cs tls.ConnectionState) error {
+	for _, chain := range cs.VerifiedChains {
+		if len(chain) == 2 {
+			return nil
+		}
+	}
+	return errors.New("issuer certificate is not signed directly by a trusted root")
 }
 
 // StatusError is a refusal other than 429.
@@ -451,7 +462,7 @@ func (e *retryAfterError) Error() string {
 func parseRetryAfter(v string, now time.Time) time.Duration {
 	v = strings.TrimSpace(v)
 	if s, err := strconv.Atoi(v); err == nil && s >= 0 {
-		return time.Duration(s) * time.Second
+		return time.Duration(min(s, 1<<31)) * time.Second // no overflow
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		return t.Sub(now)
@@ -462,7 +473,7 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 func errorText(raw []byte) string {
 	s := strings.TrimSpace(strings.ToValidUTF8(string(raw), "?"))
 	if len(s) > maxErrorText {
-		s = s[:maxErrorText]
+		s = strings.ToValidUTF8(s[:maxErrorText], "") // drop a rune cut in half
 	}
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {

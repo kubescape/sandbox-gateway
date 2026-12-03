@@ -103,7 +103,8 @@ func (a *Authority) Leaf(name string) (Leaf, error) {
 	if !now.Before(a.inter.NotAfter) {
 		return Leaf{}, ErrIntermediateExpired
 	}
-	if l, ok := a.leaves[name]; ok && now.Before(l.NotAfter.Add(-a.leafTTL/2)) {
+	// A leaf capped at the intermediate's expiry cannot be bettered: keep it.
+	if l, ok := a.leaves[name]; ok && (now.Before(l.NotAfter.Add(-a.leafTTL/2)) || !l.NotAfter.Before(a.inter.NotAfter)) {
 		return l, nil
 	}
 	l, err := a.mint(name, now)
