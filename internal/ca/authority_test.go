@@ -194,3 +194,56 @@ func TestCanDecryptTurnsFalseWhenTheIntermediateIsNotRenewed(t *testing.T) {
 		t.Fatal("a renewal restores it")
 	}
 }
+
+func TestNoLeafFromAnExpiredIntermediate(t *testing.T) {
+	clk := &fakeClock{t: time.Now()}
+	a, s := newIssuer(t, time.Hour, 2*time.Hour, clk)
+	if _, err := a.Leaf("cached.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	inter := a.inter.NotAfter
+	// Negative control: a second before expiry both names still get a leaf.
+	clk.t = inter.Add(-time.Second)
+	for _, n := range []string{"cached.example.com", "new.example.com"} {
+		if _, err := a.Leaf(n); err != nil {
+			t.Fatalf("%s before expiry: %v", n, err)
+		}
+	}
+	for _, at := range []time.Time{inter, inter.Add(time.Hour)} {
+		clk.t = at
+		for _, n := range []string{"cached.example.com", "new.example.com", "other.example.com"} {
+			if l, err := a.Leaf(n); !errors.Is(err, ErrIntermediateExpired) || l.CertPEM != nil {
+				t.Fatalf("%s at %s past expiry: err = %v", n, at.Sub(inter), err)
+			}
+		}
+	}
+	// A new intermediate mints again.
+	if err := s.Issue(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Leaf("cached.example.com"); err != nil {
+		t.Fatalf("after a new intermediate: %v", err)
+	}
+}
+
+func TestALeafCappedAtTheIntermediatesExpiryIsNotReminted(t *testing.T) {
+	clk := &fakeClock{t: time.Now()}
+	a, _ := newIssuer(t, time.Hour, 2*time.Hour, clk)
+	end := a.inter.NotAfter
+	// Negative control: an uncapped leaf past half its life is minted again.
+	first, _ := a.Leaf("a.example.com")
+	clk.t = clk.t.Add(31 * time.Minute)
+	second, _ := a.Leaf("a.example.com")
+	if second.Serial == first.Serial {
+		t.Fatal("an uncapped leaf past half its life was not renewed")
+	}
+	clk.t = end.Add(-20 * time.Minute)
+	capped, err := a.Leaf("a.example.com")
+	if err != nil || !capped.NotAfter.Equal(end) {
+		t.Fatalf("leaf %v, err %v; want one capped at %s", capped.NotAfter, err, end)
+	}
+	clk.t = end.Add(-time.Minute)
+	if again, _ := a.Leaf("a.example.com"); again.Serial != capped.Serial {
+		t.Fatal("a leaf capped at the intermediate's expiry was minted again")
+	}
+}

@@ -112,7 +112,7 @@ type Counts struct {
 	RateLimited, RefusedRate int64
 	RefusedOverCap           int64
 	// RefusedName counts names that are never minted (DefaultName, .invalid,
-	// IP literals, not a hostname).
+	// .svc, .cluster.local, IP literals, not a hostname).
 	RefusedName int64
 	Released    int64
 	// Readmitted counts released names minted again without a token.
@@ -151,8 +151,12 @@ func NewMinter(leaves Leaves, cfg MinterConfig) *Minter {
 	}
 }
 
+// neverMinted are domains with no leaf on the SNI path: the reserved .invalid,
+// and the in-cluster names the operator's intermediate may not sign.
+var neverMinted = []string{"invalid", "svc", "cluster.local"}
+
 // Mintable reports whether name may ever get a leaf on the SNI path: a
-// hostname outside the reserved .invalid domain. An IP literal is refused;
+// hostname outside the neverMinted domains. An IP literal is refused;
 // IP-SAN leaves come only from the SNI-less path.
 func Mintable(name string) bool {
 	if name == "" || len(name) > 253 {
@@ -162,8 +166,10 @@ func Mintable(name string) bool {
 		return false
 	}
 	n := strings.ToLower(name)
-	if n == "invalid" || strings.HasSuffix(n, ".invalid") {
-		return false
+	for _, d := range neverMinted {
+		if n == d || strings.HasSuffix(n, "."+d) {
+			return false
+		}
 	}
 	for _, l := range strings.Split(n, ".") {
 		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {

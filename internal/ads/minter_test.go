@@ -149,6 +149,28 @@ func TestNamesThatAreNeverMinted(t *testing.T) {
 	}
 }
 
+func TestInClusterNamesAreNeverMinted(t *testing.T) {
+	m, _ := newTestMinter(t, newClock(), MinterConfig{})
+	refused := []string{"svc", "kubernetes.default.svc", "operator.kubescape.svc", "cluster.local", "operator.kubescape.svc.cluster.local", "X.Default.SVC"}
+	for _, name := range refused {
+		if Mintable(name) {
+			t.Errorf("%q is mintable", name)
+		}
+		if _, err := m.Get(context.Background(), name); !errors.Is(err, ErrRefusedName) {
+			t.Errorf("%q: err = %v, want a refusal", name, err)
+		}
+	}
+	// Negative control: names that only look alike are minted.
+	for _, name := range []string{"svc.example.com", "mysvc", "api.notsvc", "cluster.local.example.com", "xcluster.local"} {
+		if _, err := m.Get(context.Background(), name); err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	if c := m.Counts(); c.RefusedName != int64(len(refused)) || c.Cached != 5 || c.Minted != 5 {
+		t.Fatalf("counts = %+v", c)
+	}
+}
+
 func TestTheCapRefusesNewNamesAndKeepsCachedOnes(t *testing.T) {
 	clk := newClock()
 	m, _ := newTestMinter(t, clk, MinterConfig{Cap: 2, IdleAfter: 10 * time.Minute})

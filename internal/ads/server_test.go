@@ -355,6 +355,44 @@ func TestARenewedLeafIsPushedBeforeItExpires(t *testing.T) {
 	}
 }
 
+func TestAnExpiredIntermediateRefusesInsteadOfServingExpiredLeaves(t *testing.T) {
+	r := newRig(t, MinterConfig{IdleAfter: -1})
+	e := r.connect(t)
+	e.ask("a.example.com", "b.example.com")
+	if got := e.answers(time.Second, "a.example.com", "b.example.com"); got["a.example.com"].leaf == nil || got["b.example.com"].leaf == nil {
+		t.Fatalf("first answers = %+v", got)
+	}
+	// Negative control: before expiry, maintenance refuses nothing.
+	r.clk.add(47 * time.Hour)
+	r.srv.Maintain()
+	for resp := e.next(SecretTypeURL, 300*time.Millisecond); resp != nil; resp = e.next(SecretTypeURL, 300*time.Millisecond) {
+		if len(resp.GetRemovedResources()) != 0 {
+			t.Fatalf("refused before expiry: %v", resp.GetRemovedResources())
+		}
+	}
+	r.clk.add(2 * time.Hour) // past the stand-in's 48 hours
+	r.srv.Maintain()
+	got := e.answers(time.Second, "a.example.com", "b.example.com")
+	for _, n := range []string{"a.example.com", "b.example.com"} {
+		if !got[n].refused {
+			t.Fatalf("%s after expiry: %+v, want a refusal", n, got[n])
+		}
+	}
+	e.ask("a.example.com", "c.example.com")
+	got = e.answers(time.Second, "a.example.com", "c.example.com")
+	if !got["a.example.com"].refused || !got["c.example.com"].refused {
+		t.Fatalf("asks after expiry = %+v, want refusals", got)
+	}
+	// A new intermediate serves the cached name again.
+	if err := r.issuer.Issue(); err != nil {
+		t.Fatal(err)
+	}
+	e.ask("a.example.com")
+	if o := e.answers(time.Second, "a.example.com")["a.example.com"]; o.leaf == nil {
+		t.Fatalf("after a new intermediate: %+v", o)
+	}
+}
+
 func TestANewIntermediateRepushesEveryLeaf(t *testing.T) {
 	r := newRig(t, MinterConfig{})
 	e := r.connect(t)
