@@ -1,21 +1,19 @@
-// Package processor is the whole processor program, for builds that add an
-// evaluator. Such a build is a main package that imports its evaluator, which
-// calls plugin.Register from an init function, and then calls Main:
+// Package processor is the whole processor program. It decides requests with
+// the rule evaluator in pkg/evaluator and records them as the capture config
+// asks. A build that adds a provider registry or an exporter is a main package
+// that calls Run:
 //
-//	package main
+//	func main() {
+//		processor.Run(processor.Options{Registry: myRegistry{}, Exporter: myExporter{}})
+//	}
 //
-//	import (
-//		_ "example.com/evaluator" // registers itself
-//		"github.com/kubescape/sandbox-gateway/pkg/processor"
-//	)
-//
-//	func main() { processor.Main() }
-//
-// cmd/processor is the same program with no evaluator imported.
+// An evaluator registered with plugin.Register replaces the rule evaluator.
+// cmd/processor is Main: no registry and the logging exporter.
 package processor
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"log/slog"
 	"os"
@@ -27,16 +25,33 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/lookup"
 	"github.com/kubescape/sandbox-gateway/internal/policysource"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
 
-// Main parses the flags, opens the kernel tables, and serves until SIGTERM
-// or an interrupt, with the evaluator the build registered, if any. It exits
-// the process when it cannot start.
-func Main() {
+// Options are what a build adds to the processor.
+type Options struct {
+	// Registry resolves destClass and llm targets. Without one no host is a
+	// model provider: those targets match nothing and every request falls
+	// to the other default.
+	Registry evaluator.Registry
+	// Exporter receives captured transactions; nil logs one line for each.
+	Exporter capture.Exporter
+	// Mask replaces the default credential-header masking.
+	Mask capture.MaskFunc
+}
+
+// Main is Run with no options.
+func Main() { Run(Options{}) }
+
+// Run parses the flags, opens the kernel tables, and serves until SIGTERM or
+// an interrupt. It exits the process when it cannot start.
+func Run(o Options) {
 	cfg := app.Flags(flag.CommandLine)
+	captureFile := flag.String("capture-config", "", "JSON capture config to record by; empty records nothing")
 	mapsDir := flag.String("maps-dir", conntable.DefaultDir, "directory where node-agent pins the conns and bindings maps")
 	lookupSocket := flag.String("lookup-socket", lookup.DefaultSocket, "node-agent's workload lookup socket")
 	lookupRefresh := flag.Duration("lookup-refresh", 5*time.Second, "ask node-agent again after a cached workload is this old")
@@ -56,6 +71,24 @@ func Main() {
 	cfg.Conns = conns
 	cfg.Lookup = lookup.New(*lookupSocket, *lookupRefresh, time.Now).Workload
 	cfg.Evaluator = plugin.Registered()
+	if cfg.Evaluator == nil {
+		if o.Registry == nil {
+			log.Warn("no provider registry: destClass and llm rules match nothing")
+		}
+		cfg.Evaluator = evaluator.New(o.Registry)
+	}
+	if *captureFile != "" {
+		c, err := readCaptureConfig(*captureFile)
+		if err != nil {
+			log.Error("read the capture config", "error", err)
+			os.Exit(1)
+		}
+		cfg.Capture = capture.NewPolicy(c, o.Mask)
+	}
+	cfg.Exporter = o.Exporter
+	if cfg.Exporter == nil {
+		cfg.Exporter = capture.Log{Logger: log}
+	}
 
 	// The policy informers run with the pod's service account. The processor
 	// runs as a pod and takes no kubeconfig.
@@ -77,4 +110,13 @@ func Main() {
 		log.Error("processor", "error", err)
 		os.Exit(1)
 	}
+}
+
+func readCaptureConfig(path string) (capture.Config, error) {
+	var c capture.Config
+	b, err := os.ReadFile(path) //nolint:gosec // an operator-given path
+	if err != nil {
+		return c, err
+	}
+	return c, json.Unmarshal(b, &c)
 }

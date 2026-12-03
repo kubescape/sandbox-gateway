@@ -42,6 +42,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/stale"
 	"github.com/kubescape/sandbox-gateway/internal/streamfmt"
 	"github.com/kubescape/sandbox-gateway/internal/wsframe"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
@@ -118,8 +119,12 @@ type Config struct {
 	// (internal/renumber). Removal has no rule yet (plan decision 8): only
 	// test programs set it.
 	Remove func() renumber.Filter
-	Emit   func(Record) // called once per transaction; default logs JSON
-	Log    *slog.Logger
+	// Capture decides what each transaction records; nil records nothing.
+	Capture *capture.Policy
+	// Exporter receives each captured transaction; nil drops them.
+	Exporter capture.Exporter
+	Emit     func(Record) // called once per transaction; default logs JSON
+	Log      *slog.Logger
 }
 
 // DefaultStaleAfter is how long a workload's policy may go without a source
@@ -289,8 +294,9 @@ type txn struct {
 	sections           []plugin.PolicySection
 	in                 input // the decision table's input, set by the policy stage
 	headers            http.Header
-	eval               *evaluation // nil when the request is not being evaluated
-	held               []byte      // the newest request chunk, not forwarded until the verdict
+	eval               *evaluation       // nil when the request is not being evaluated
+	capture            *capture.Recorder // nil when nothing is recorded
+	held               []byte            // the newest request chunk, not forwarded until the verdict
 	holding            bool
 	wsIn               wsframe.Decoder
 	wsOut              wsframe.Decoder
@@ -412,6 +418,9 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 		}
 		if t.rec.Degraded {
 			s.degraded.Add(1)
+		}
+		if tx, ok := t.capture.Finish(); ok && s.cfg.Exporter != nil {
+			s.cfg.Exporter.Export(ctx, tx)
 		}
 		s.cfg.Emit(t.rec)
 	}
@@ -579,6 +588,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			return reject(reason), nil
 		}
 		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
+		t.capture = s.cfg.Capture.Begin(t.rec.TransactionID, h[":scheme"], normalizeHost(t.rec.Authority),
+			t.rec.Method, t.rec.Path, t.workload())
+		t.capture.Headers(capture.Request, t.rec.Method+" "+t.rec.Path, withHost(t.headers, t.rec.Authority))
 		if v.RequestHeaders.GetEndOfStream() {
 			t.reqEOSAt = time.Now()
 		}
@@ -627,6 +639,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		chunk := v.RequestBody.GetBody()
 		eos := v.RequestBody.GetEndOfStream()
 		t.rec.RequestBytes += len(chunk)
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Request, chunk, eos)
+		}
 		if t.rec.WebSocket != nil {
 			t.wsChunk(&t.wsIn, chunk, true)
 			return bodyResponse(chunk, eos), nil
@@ -694,6 +709,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if ce := h["content-encoding"]; ce != "" && ce != "identity" {
 			t.rec.ContentEncoding = ce
 		}
+		t.capture.Headers(capture.Response, h[":status"], httpHeaders(v.ResponseHeaders.GetHeaders()))
 		if strings.HasPrefix(h["content-type"], "application/vnd.amazon.eventstream") {
 			t.es = &eventstream.Decoder{}
 		}
@@ -758,6 +774,9 @@ func (s *Server) responseChunk(stream extprocv3.ExternalProcessor_ProcessServer,
 	}
 
 	forward := chunk
+	if t.rec.WebSocket == nil {
+		t.capture.Body(capture.Response, chunk, eos)
+	}
 	if t.rec.WebSocket != nil {
 		t.wsChunk(&t.wsOut, chunk, false)
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
@@ -964,6 +983,15 @@ func headerMap(hm *corev3.HeaderMap) map[string]string {
 			v = string(h.GetRawValue())
 		}
 		out[strings.ToLower(h.GetKey())] = v
+	}
+	return out
+}
+
+// withHost returns h with the request's authority as its Host header.
+func withHost(h http.Header, authority string) http.Header {
+	out := h.Clone()
+	if authority != "" {
+		out.Set("Host", authority)
 	}
 	return out
 }

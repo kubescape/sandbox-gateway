@@ -9,7 +9,7 @@ scope: repo
 
 The processor is the gateway's Envoy external processor (`ext_proc`). Envoy sends it every decrypted request and response in `FULL_DUPLEX_STREAMED` mode, so the processor sees each body chunk and returns the bytes Envoy forwards. It works out which pod sent the request, hands the request to the evaluator and enforces its verdict, parses the streamed response, and writes one record per transaction.
 
-The program is `pkg/processor.Main()`; `cmd/processor` calls it and registers no evaluator. The wiring is `internal/app`, the server `internal/extproc`.
+The program is `pkg/processor.Run(Options)`; `cmd/processor` calls `Main()`, which is `Run` with no provider registry and the logging exporter. The wiring is `internal/app`, the server `internal/extproc`, the rule evaluator `pkg/evaluator` and the capture recorder `pkg/capture`.
 
 ## Who sent the request
 
@@ -75,7 +75,7 @@ The processor opens both maps read-only at start and exits if either is missing 
 
 The processor decides nothing itself. An evaluator does, through the interface in `pkg/plugin` (contract C6): `Classify` names the provider and model from the host, the path and the body; `Evaluate` returns a verdict; `DenyResponse` and `StreamError` give the provider-shaped answers for a blocked request and for a stream ended by the watchdog.
 
-A build registers its evaluator with `plugin.Register`, from an `init` function of the evaluator's package, and then calls `processor.Main()`. A build that registers none passes every request: nothing is held, classified or evaluated, and the start-up log and `/stats` on the debug server report `"evaluator":"unavailable"`.
+The processor uses the rule evaluator in `pkg/evaluator` (see "Rule evaluator"). A build may replace it by registering another evaluator with `plugin.Register` from an `init` function. Only test servers built on `internal/app` with no evaluator pass every request unevaluated; they report `"evaluator":"unavailable"` in the start-up log, `/stats` and the health path.
 
 With an evaluator, one request goes like this:
 
@@ -97,6 +97,68 @@ Every call into the evaluator is bounded, because Go cannot stop a function that
 The watchdog ends a response whose chunk takes longer than `-chunk-budget` with the evaluator's `StreamError` frame and end of stream. With no evaluator, or a `StreamError` that cannot answer in 200 ms, the stream ends with no frame.
 
 The record carries `provider`, `model`, the `verdict` (action, mode, rule, origin, policy uid and revision), `would_deny`, `degraded` and `evaluator_error`, which says which call failed and how. The access log shows `rule_id`, `action`, `mode`, `would_deny`, `degraded` and `model`.
+
+## Rule evaluator
+
+`pkg/evaluator` judges a request against the `http` sections of every object that covers the pod, unmerged as the policy source gives them:
+
+1. Objects whose `spec.mode` is `"off"` decide nothing; with only those, the verdict is empty and the request passes. `"off"` is the kill switch.
+2. A deny rule that matches and whose own `except` list does not lifts it wins. Across objects an enforce deny beats an audit deny, then the first found. No allow, from any object, cancels a deny.
+3. Otherwise the first matching allow.
+4. Otherwise the section default for the traffic class: `llm` for a model provider endpoint, `other` for the rest (`mcp` is not classified yet). Across objects the most limiting default wins: an enforce deny, then an audit deny, then `audit`, then `allow`. `audit` and `allow` both pass. The rule is `default/<class>`.
+
+A rule's mode is its own `mode`, else `spec.mode` (audit when unset). A default has no mode and runs at `spec.mode`. A deny in audit mode passes with `would_deny`.
+
+A target's predicates are ANDed and the entries of each list ORed. A target with no predicate the gateway knows matches nothing, so an exception like that lifts nothing and a rule like that never widens.
+
+| Predicate | Matches |
+|---|---|
+| `host` | a name, or a pattern: a leading `*.` is one or more labels, any other `*` stays within its label, and the last two labels are literal. Port, trailing dot and case are ignored |
+| `destClass` | `modelProvider`: a host the provider registry names as a model inference endpoint |
+| `llm.provider` | the registry's provider slug for the host |
+| `llm.region` | the host's region, `*` globs allowed. Applies only to a regional endpoint, so it is skipped on a provider with no regions |
+| `llm.account` | the account of a model ARN |
+| `llm.model` | any spelling the registry gives for the model, `*` globs allowed. Applies only to a request that carries a model |
+
+An `llm` target none of whose parts applies matches nothing. So a request to a model provider with no model, such as a model listing, is judged on provider and region: an exception `{provider: [anthropic], model: ["claude-*"]}` lifts a deny for `GET /v1/models` on `api.anthropic.com`, and a deny on `{model: [...]}` alone does not apply to it. `method`, `path` and `header` predicates are not in the CRD yet; the matcher has a place for each.
+
+`Classify` takes the provider from the host, the model from the path where the registry says the provider puts it there (Bedrock), else from the top-level `model` field of the JSON body, read in constant memory.
+
+The provider knowledge comes through the `Registry` interface:
+
+| Method | Returns |
+|---|---|
+| `Endpoint(host)` | the provider slug, the region the host names, and whether the provider is regional; `ok` is false for any host that is not a model inference endpoint |
+| `PathModel(provider, path)` | the model a path carries |
+| `ModelSpellings(provider, host, model)` | the forms of a model id an entry may match, and the account a model ARN names |
+
+`processor.Run` takes the registry in `Options.Registry`. Without one, no host is a model provider: `destClass` and `llm` targets match nothing, every request is class `other` and falls to `default.other` unless a `host` rule decides it, and the processor logs a warning at start.
+
+`evaluator.FailPosture` merges `onUnavailable` across the covering objects, `deny` winning and `"off"` objects not counting. The processor does not use it: the posture it acts on comes from the `bindings` table (see below).
+
+`DenyResponse` is a JSON 403 that names the rule; `StreamError` gives no frame. Provider-shaped errors are later work.
+
+## Capture
+
+The processor records what it decrypts as the capture config asks (`pkg/capture`). It reads the config from the JSON file `-capture-config` at start; with none it records nothing. The fields it reads are those of the capture config document: `defaultLevel`, `rules` (first match wins on `protocol`, `host` or a subdomain of it, `hostPrefix`, `hostSuffix` and `pathContains`), `maskKnownCredentialHeaders`, `extraCredentialHeaders`, `maxFragmentBytes` (default 64 KiB) and `maxTransactionBytes` (default 1 MiB). An empty or unknown level is `none`.
+
+| Level | Recorded |
+|---|---|
+| `none` | nothing |
+| `headers` | the request and response header blocks |
+| `full` | the header blocks and both bodies, split into fragments at `maxFragmentBytes` and cut at `maxTransactionBytes` across both bodies; a cut ends the body with an end-of-stream fragment and marks the transaction truncated |
+
+A header block is the request line (`METHOD path`) or the status, then the headers sorted by name in HTTP/1.1 form, with `Host` set from `:authority`. Credential headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `x-amz-security-token`, `x-amzn-authorization`, `cookie`, `set-cookie`, unless `maskKnownCredentialHeaders` is false, plus `extraCredentialHeaders`) are recorded as `[masked]`. A build can replace that with `Options.Mask`. Bodies are recorded as they arrived from the client and the upstream. WebSocket frames are not recorded.
+
+When the transaction ends, the processor hands it to the exporter, with the same transaction id as the verdict record:
+
+```go
+type Exporter interface {
+	Export(ctx context.Context, tx capture.Transaction)
+}
+```
+
+`Export` runs on the request path and must return quickly. `capture.Log`, the default, logs one debug line per transaction with no content; `capture.Nop` drops them. A build that uploads fragments passes its own in `Options.Exporter`.
 
 ## Policies and degraded decisions
 
@@ -173,6 +235,7 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 | `-health-socket` | `unix:///run/kubescape-sandbox/processor-health.sock` | where `GET /healthz/processor` is served |
 | `-otlp-endpoint`, `-records` | empty | where records go besides the log |
 | `-debug-addr` | `127.0.0.1:9102` | debug server, no authentication |
+| `-capture-config` | empty | JSON capture config to record by; empty records nothing |
 
 ## Testing
 
@@ -184,7 +247,7 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 
 `SDK=1 test/integration/run.sh` (CI job "SDK streams") runs the stack with `-remove-first-tool` and a policy that decrypts both hosts, then streams three mock scenarios with the provider SDKs through Envoy as `it-pod`, trusting only the gateway CA. With no redirect in the stack, each client sends its connections to the providers' hosts on port 443 to Envoy's redirect listener itself, keeping the provider's URL, SNI and Host. The SDKs are Python `anthropic` 2.6.0 and `openai` 3.46.0, Node `@anthropic-ai/sdk` 1.6.0 and `openai` 7.53.0, each with the raw event iterator and the stream helper (`test/sdk`). The scenarios are Anthropic text, tool, text (`s4-a-text-tool-text`), an OpenAI chat response with two tool calls (`s4-o-baseline`), and a Responses function call followed by a message (`s4-r-baseline`). It also streams `s4-a-trailers` with streamcheck: the tool is removed, the last event's blank line is a lone CR, and the body ends in an HTTP trailer (the generated Envoy config enables trailers on the mock's cluster). The processor must forward the event the editor still holds before it answers the trailers. `test/sdk/check.py` requires that no SDK raises, that the removed call is gone and the remaining indexes run from 0, that Anthropic's second text block (index 2 upstream) arrives as index 1 with the stop reason still `tool_use`, that Responses sequence numbers stay contiguous, and that no helper's final object holds the removed item.
 
-`test/smoke/run.sh` (CI job "Processor image smoke") runs the shipped image itself in kind: as its own user, against empty `conns` and `bindings` maps pinned in the node's bpffs (`test/smoke/pinmaps`), with a service account against a real API server and the storage CRDs. The account starts with no RBAC, so the health path must answer 503; once a ClusterRole with `list` and `watch` on both kinds is bound to it, the informers sync and it must answer 200 with `"evaluator":"unavailable"`. The same image with no maps must exit with "open the connection tables". The processor opens the maps as a non-root user with no capabilities. A kernel that refuses `bpf()` to unprivileged users (`kernel.unprivileged_bpf_disabled` on older kernels) would need `CAP_BPF` for it; the smoke job shows what the CI runner's kernel allows.
+`test/smoke/run.sh` (CI job "Processor image smoke") runs the shipped image itself in kind: as its own user, against empty `conns` and `bindings` maps pinned in the node's bpffs (`test/smoke/pinmaps`), with a service account against a real API server and the storage CRDs. The account starts with no RBAC, so the health path must answer 503; once a ClusterRole with `list` and `watch` on both kinds is bound to it, the informers sync and it must answer 200 with `"evaluator":"available"`. The same image with no maps must exit with "open the connection tables". The processor opens the maps as a non-root user with no capabilities. A kernel that refuses `bpf()` to unprivileged users (`kernel.unprivileged_bpf_disabled` on older kernels) would need `CAP_BPF` for it; the smoke job shows what the CI runner's kernel allows.
 
 ### Latency
 
