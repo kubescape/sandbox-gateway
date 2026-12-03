@@ -25,7 +25,7 @@ services:
       SANDBOX_GATEWAY_SOCKET_GID: "101"
     # No API server here: the node (its pods and their policy objects) is node.yaml.
     # Decrypted TLS requests go to the mock provider's cluster, not to the real hosts.
-    command: ["--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
+    command: ["--dev-self-signed", "--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
               "--node-name", "it-node", "--view-file", "/etc/it/node.yaml",
               "--tls-cluster", "mock_anthropic",
               # Small and fast on purpose, so run.sh can watch the rules work: leaves that

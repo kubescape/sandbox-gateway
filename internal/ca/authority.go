@@ -199,9 +199,9 @@ func (a *Authority) State() State {
 	return s
 }
 
-// SelfSigned stands in for the operator until it issues node intermediates:
-// it holds a root and signs this node's intermediate itself. The root is
-// created in memory unless one is given.
+// SelfSigned stands in for the operator in test stacks: it holds a root and
+// signs this node's intermediate itself. The root is created in memory unless
+// one is given.
 type SelfSigned struct {
 	authority *Authority
 	root      *x509.Certificate

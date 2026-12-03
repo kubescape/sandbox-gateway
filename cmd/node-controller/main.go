@@ -30,6 +30,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/controller"
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
 	"github.com/kubescape/sandbox-gateway/internal/gatewaysock"
+	"github.com/kubescape/sandbox-gateway/internal/intermediate"
 	"github.com/kubescape/sandbox-gateway/internal/nodestatus"
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
 	"github.com/kubescape/sandbox-gateway/internal/runutil"
@@ -50,15 +51,20 @@ func main() {
 	idleAfter := flag.Duration("idle-after", 20*time.Minute, "release a name not asked for in this long; negative never releases")
 	leafTTL := flag.Duration("leaf-ttl", time.Hour, "leaf validity; a leaf is renewed at half of it")
 	renew := flag.Duration("renew-every", time.Minute, "how often cached leaves are checked for renewal and idle names released")
-	interTTL := flag.Duration("intermediate-ttl", 24*time.Hour, "validity of the stand-in intermediate; replaced at half of it")
 	port := flag.Uint("listener-port", 18443, "port of the redirect listener")
 	healthPort := flag.Uint("health-port", 18444, "port of the health listener node-agent probes")
 	filterTimeout := flag.Duration("listener-filter-timeout", time.Second, "how long the redirect listener waits for a client's first bytes before it goes to the L4 chain")
 	tlsTimeout := flag.Duration("tls-connect-timeout", 5*time.Second, "bound on a downstream TLS handshake, the wait for its leaf included")
 	tlsCluster := flag.String("tls-cluster", "orig_dst_tls", "bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock")
-	rootCert := flag.String("ca-cert", "", "root certificate (PEM) the stand-in intermediate is signed by; empty creates one in memory")
-	rootKey := flag.String("ca-key", "", "key of -ca-cert (PEM)")
-	genRoot := flag.Bool("gen-ca", false, "create the -ca-cert and -ca-key files if they do not exist (test stacks)")
+	issuerURL := flag.String("issuer-url", "", "base URL of the operator's intermediate signing endpoint, e.g. https://operator.kubescape.svc:8446")
+	issuerToken := flag.String("issuer-token", "/var/run/secrets/sandbox-gateway/token", "projected service-account token sent to the issuer; read on every request")
+	trustBundle := flag.String("trust-bundle", "/etc/sandbox-gateway/trust/ca.crt", "PEM roots the issuer and its answers are checked against (the trust ConfigMap's ca.crt)")
+	rotationFile := flag.String("rotation-file", "/etc/sandbox-gateway/trust/rotation.json", "root rotation state (the trust ConfigMap's rotation.json)")
+	devSelfSigned := flag.Bool("dev-self-signed", false, "sign the intermediate from a local stand-in root, not the operator (test stacks only)")
+	interTTL := flag.Duration("intermediate-ttl", 24*time.Hour, "with -dev-self-signed: validity of the stand-in intermediate; replaced at half of it")
+	rootCert := flag.String("ca-cert", "", "with -dev-self-signed: root certificate (PEM) the stand-in intermediate is signed by; empty creates one in memory")
+	rootKey := flag.String("ca-key", "", "with -dev-self-signed: key of -ca-cert (PEM)")
+	genRoot := flag.Bool("gen-ca", false, "with -dev-self-signed: create the -ca-cert and -ca-key files if they do not exist")
 	debug := flag.String("debug-addr", "", "debug HTTP address (/stats, /debug/vars); it has no authentication, so keep it on loopback; empty disables")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -66,24 +72,35 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	// The intermediate. Until the operator issues node intermediates, this
-	// process signs its own from a stand-in root.
-	root, rootSigner, err := standInRoot(*rootCert, *rootKey, *genRoot)
-	if err != nil {
-		fatal(log, "stand-in root", err)
-	}
+	// The intermediate: from the operator, or from a stand-in root in test stacks.
 	authority := ca.NewAuthority(*leafTTL, nil)
-	issuer, err := ca.NewSelfSigned(authority, root, rootSigner, *interTTL)
-	if err != nil {
-		fatal(log, "stand-in issuer", err)
+	var issuer *intermediate.Client
+	switch {
+	case *devSelfSigned && *issuerURL != "":
+		fatal(log, "intermediate", errors.New("-dev-self-signed and -issuer-url are exclusive"))
+	case *devSelfSigned:
+		if err := runStandIn(ctx, log, authority, *rootCert, *rootKey, *genRoot, *interTTL); err != nil {
+			fatal(log, "stand-in intermediate", err)
+		}
+	case *issuerURL != "":
+		if *rootCert != "" || *rootKey != "" || *genRoot {
+			fatal(log, "intermediate", errors.New("-ca-cert, -ca-key and -gen-ca need -dev-self-signed"))
+		}
+		var err error
+		issuer, err = intermediate.New(intermediate.Config{
+			URL: *issuerURL, TokenPath: *issuerToken, BundlePath: *trustBundle, RotationPath: *rotationFile,
+			Node: *node, Authority: authority, Log: log,
+		})
+		if err != nil {
+			fatal(log, "intermediate issuer", err)
+		}
+		go issuer.Run(ctx)
+	default:
+		fatal(log, "intermediate", errors.New("set -issuer-url, or -dev-self-signed in test stacks"))
 	}
-	if err := issuer.Issue(); err != nil {
-		fatal(log, "issue intermediate", err)
-	}
-	log.Info("intermediate issued by the stand-in root", "root_fingerprint", authority.State().RootFingerprint)
-	go issuer.Run(ctx, func(err error) { log.Error("renew intermediate", "error", err) })
 
 	// The node view.
+	var err error
 	var view nodeview.Source
 	var client dynamic.Interface // nil with -view-file: no API server, so no status object
 	if *viewFile != "" {
@@ -158,7 +175,7 @@ func main() {
 	runutil.ServeDebug(*debug, func() any {
 		current, acked, rejected, reason := server.Version()
 		state := authority.State()
-		return map[string]any{
+		vars := map[string]any{
 			"names":            minter.Counts(),
 			"view_synced":      view.Synced(),
 			"reconciles":       ctrl.Reconciles.Load(),
@@ -171,6 +188,10 @@ func main() {
 			},
 			"certs": map[string]any{"can_decrypt": state.CanDecrypt, "valid_until": state.ValidUntil, "root_fingerprint": state.RootFingerprint, "leaves": len(authority.Held())},
 		}
+		if issuer != nil {
+			vars["issuer"] = issuer.Status()
+		}
+		return vars
 	})
 
 	lis, err := runutil.Listen(*listen)
@@ -206,6 +227,24 @@ func localAddrs() []netip.Addr {
 		}
 	}
 	return out
+}
+
+// runStandIn signs the intermediate from a local root and renews it; test stacks only.
+func runStandIn(ctx context.Context, log *slog.Logger, authority *ca.Authority, certPath, keyPath string, generate bool, ttl time.Duration) error {
+	root, rootSigner, err := standInRoot(certPath, keyPath, generate)
+	if err != nil {
+		return err
+	}
+	issuer, err := ca.NewSelfSigned(authority, root, rootSigner, ttl)
+	if err != nil {
+		return err
+	}
+	if err := issuer.Issue(); err != nil {
+		return err
+	}
+	log.Warn("intermediate issued by a stand-in root; test stacks only", "root_fingerprint", authority.State().RootFingerprint)
+	go issuer.Run(ctx, func(err error) { log.Error("renew intermediate", "error", err) })
+	return nil
 }
 
 // standInRoot loads the root the stand-in intermediate is signed by. With no

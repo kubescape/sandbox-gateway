@@ -7,7 +7,7 @@ scope: repo
 
 # Node controller
 
-The node controller is the gateway's control process on one node. It serves Envoy its listeners and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`.
+The node controller is the gateway's control process on one node. It serves Envoy its listeners and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the client of the operator's intermediate signing endpoint is `internal/intermediate`.
 
 The plan for what is not built yet (overload settings) is `docs/superpowers/plans/2026-11-24-node-controller.md`.
 
@@ -131,7 +131,47 @@ Overload settings are not configured yet. Envoy's global request shedding also a
 - Replacing the intermediate drops every leaf. The maintenance pass that the replacement triggers mints them again and pushes them at once.
 - `Authority.State` reports `CanDecrypt` (false when there is no intermediate, or the one held has less than one leaf lifetime left), `ValidUntil` (the earliest expiry among the leaves held and the intermediate) and the root's SHA-256 fingerprint. The leaves held are exactly the cached names.
 
-Until the operator issues node intermediates, `ca.SelfSigned` stands in: the process signs its own intermediate (24 hours, `-intermediate-ttl`, replaced at half) from a root it creates in memory. `-ca-cert`, `-ca-key` and `-gen-ca` put that root on disk, for test stacks whose client has to trust it.
+### The intermediate from the operator
+
+The operator holds one root for the cluster and signs a short-lived intermediate for each node (see the operator's `docs/features/sandbox-gateway-ca.md`). `internal/intermediate.Client` gets it, when `-issuer-url` is set:
+
+1. It makes a new ECDSA P-256 key in memory for every request. The key is never written to disk and never sent: the request carries only a CSR.
+2. It posts `{"csr": "<PEM>", "node": "<-node-name>"}` to `<-issuer-url>/v1/sandbox-gateway/intermediates` with `Authorization: Bearer <token>`. The token is read from `-issuer-token` on every request, since the kubelet rotates it.
+3. The TLS connection trusts only the roots in `-trust-bundle` (the trust ConfigMap's `ca.crt`), which is also read on every request. Proxy settings are ignored and redirects are not followed, so the token goes to that endpoint or nowhere.
+4. A 200 answer is installed only if all of these hold. Otherwise it is dropped and counted as a failure:
+   - the certificate is for our key;
+   - it is a CA with path length 0 that may sign certificates;
+   - the fingerprint of the returned `root` equals `rootFingerprint`;
+   - that root is in the trust bundle;
+   - the certificate chains to that root and is valid now.
+5. The certificate, the key and the root go to `ca.Authority.Replace`. Every leaf is dropped and minted again under the new intermediate, and the ADS server pushes them at once. `/healthz/certs` then reports that root's `rootFingerprint`.
+
+Renewal:
+
+- **Half life.** Renewal is due at 45–55% of the intermediate's remaining life when it arrived. With the operator's 24 hours, that is about 12 hours.
+- **Failures.** A 429 waits for its `Retry-After` (capped at 5 minutes). Any other refusal (400, 401, 403, 5xx), a network error or a refused answer backs off from 2 seconds, doubling, ±20%, up to 5 minutes. A process restarted within the operator's 30-second per-node limit gets a 429 and waits it out.
+- **Keep the current one.** While renewals fail, the current intermediate keeps signing until it expires. `canDecrypt` goes false once less than one leaf lifetime (`-leaf-ttl`) is left, and true again when a renewal arrives.
+- **Startup.** Until the first answer there is no intermediate: leaf asks are refused and `canDecrypt` is false. The listeners are served anyway.
+
+Rotation: the client reads `-trust-bundle` and `-rotation-file` every 30 seconds. The operator decides which root signs; the client only asks again early, at a random point in the next 30 seconds, when:
+
+- our root has left the bundle;
+- `rotation.json` lists our root as neither `currentRoot` nor `nextRoot` (the window ended and the file moved on, or an emergency rotation);
+- `windowEnds` has passed and our root is not `nextRoot`, even before the file is rewritten.
+
+While a window is open, the operator moves a node to the next root only once every prepared pod on it trusts that root, and the client cannot tell when that is. The node moves at its next half-life renewal after that point. Each distinct state of the two files triggers at most one early request. If the operator still signs from the old root, that answer is installed and the client waits for the next change.
+
+`-dev-self-signed` keeps the stand-in for test stacks with no operator: `ca.SelfSigned` signs the intermediate (24 hours, `-intermediate-ttl`, replaced at half) from a root it creates in memory. `-ca-cert`, `-ca-key` and `-gen-ca` put that root on disk, for test stacks whose client has to trust it. They are refused without `-dev-self-signed`. The process does not start unless exactly one of `-issuer-url` and `-dev-self-signed` is set.
+
+### What the chart needs
+
+For the node-controller container of the gateway DaemonSet, which runs in the operator's namespace as the service account the operator expects (`sandboxGateway.serviceAccount`, default `sandbox-gateway`):
+
+- `-issuer-url=https://<operator service>.<namespace>.svc:8446`.
+- A projected service-account token volume with `audience: sandbox-gateway.kubescape.io`, mounted on the node-controller container only, at `/var/run/secrets/sandbox-gateway/token` (`-issuer-token`). The token is bound to the pod, which is what the operator checks. It is separate from the default service-account token, which the API client keeps using.
+- `NODE_NAME` from the downward API (`fieldRef: spec.nodeName`). The operator refuses a `node` that is not the token's pod's node.
+- The ConfigMap `sandbox-gateway-trust` mounted read-only at `/etc/sandbox-gateway/trust`, with keys `ca.crt` and `rotation.json` (`-trust-bundle`, `-rotation-file`). Mount the whole ConfigMap, not a `subPath`, because the kubelet does not update `subPath` mounts.
+- Network access from the gateway pods to the operator's pods on TCP 8446. The operator's NetworkPolicy has to admit them. The gateway is on the host network, so that usually means admitting the node addresses.
 
 ## Node status
 
@@ -169,7 +209,11 @@ With `-view-file` there is no API server and no status object is written.
 | `-mint-rate`, `-mint-burst`, `-mint-max-delay` | 100, 50, 1.5s | the global mint rate limit; a negative rate turns it off |
 | `-idle-after` | 20m | idle release; negative never releases |
 | `-leaf-ttl`, `-renew-every` | 1h, 1m | leaves |
-| `-intermediate-ttl` | 24h | the stand-in intermediate |
+| `-issuer-url` | | base URL of the operator's signing endpoint (https); see "The intermediate from the operator" |
+| `-issuer-token` | `/var/run/secrets/sandbox-gateway/token` | projected token, audience `sandbox-gateway.kubescape.io` |
+| `-trust-bundle`, `-rotation-file` | `/etc/sandbox-gateway/trust/ca.crt`, `/etc/sandbox-gateway/trust/rotation.json` | the trust ConfigMap |
+| `-dev-self-signed` | off | the stand-in intermediate, for test stacks |
+| `-intermediate-ttl`, `-ca-cert`, `-ca-key`, `-gen-ca` | 24h | the stand-in intermediate; only with `-dev-self-signed` |
 | `-listener-port`, `-health-port` | 18443, 18444 | the redirect and health listeners |
 | `-listener-filter-timeout` | 1s | wait for a client's first bytes before L4 |
 | `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS chain |
@@ -218,6 +262,21 @@ Pods the view leaves out:
 | A new intermediate | every cached leaf is pushed again |
 | Reconnects | held names are adopted without the rate limit; a held name whose version is current is not sent again but is still renewed |
 | Listeners | nothing before the first set; deltas with `removed_resources`; ACK and NACK tracked; a reconnecting Envoy gets only what it lacks |
+
+`internal/intermediate` runs the client against an `httptest` issuer that signs the way the operator does and serves TLS from a root-signed leaf. Each security check has a negative control: the test case that must fail when that check is removed was run with the check removed, and failed.
+
+| Rule | Check |
+|---|---|
+| Happy path | the CSR carries a P-256 key, the token and the node; the intermediate is installed, `rootFingerprint` is the root's, and a minted leaf verifies to the root |
+| Refusals | 400, 401, 403, 500 and 503 install nothing and back off 2s, 4s, … capped at 5m; success resets the backoff |
+| 429 | `Retry-After: 7` is waited out, and no request is sent before it ends; a missing one backs off; a huge one is capped |
+| Refused answers | a wrong key, a non-CA, path length 1 or none, no cert-sign usage, a wrong `rootFingerprint`, a root not in the bundle, a certificate not signed by the root, and an expired one are each refused by their own check; the same issuer untampered is accepted |
+| Untrusted issuer | an issuer the bundle does not trust never receives the token |
+| Half life | no request before 12 hours, a renewal at 12 hours; the jitter stays within 45–55% |
+| Keep the current one | while renewals fail, the intermediate is kept and `canDecrypt` stays true until less than one leaf lifetime is left |
+| Token | re-read on every request; an empty file sends nothing |
+| Rotation | an open window does not renew; `currentRoot` moving on, `windowEnds` passing, an emergency and the root leaving the bundle each renew early, once; an issuer still on the old root is asked once, not in a loop |
+| Key on disk | after three renewals no file in the temp dirs holds the key in any encoding; each renewal uses a new key. Control: a written key is found |
 
 `test/integration/run.sh` (CI job "Integration (Envoy v1.40.2)") runs the node controller image, Envoy at the pinned version, a test build of the processor and a mock provider. There is no API server and no redirect: the node is `test/integration/node.yaml`, and `test/origdst` supplies each connection's original destination (the mock's TLS port for one client, its plain HTTP port for another). Decrypted TLS requests go to the mock's cluster (`-tls-cluster`). Leaves live 40 seconds, the handshake bound is 3 seconds and the cap is 24, so the rules show within one run. `test/rawconn` sends a hand-built ClientHello with any SNI, since Go's TLS client never sends an IP literal.
 
