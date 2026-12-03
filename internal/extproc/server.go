@@ -108,8 +108,8 @@ type Config struct {
 	Lookup LookupFunc
 	// Policies is the policy source (contract C11): the http sections of the
 	// objects a workload's lookup names. nil turns the policy stage off: no
-	// sections, nothing degraded, no decrypt-list guard. Only tests leave it
-	// nil; the processor always sets it.
+	// sections and nothing degraded. Only tests leave it nil; the processor
+	// always sets it.
 	Policies PolicySource
 	// Stale decides when a workload's policy is too old to trust. nil means a
 	// tracker with DefaultStaleAfter.
@@ -589,17 +589,20 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if strings.EqualFold(h["upgrade"], "websocket") {
 			t.rec.WebSocket = &WSStats{}
 		}
+		var sni, destination string
 		if a := req.GetAttributes()["envoy.filters.http.ext_proc"]; a != nil {
 			f := a.GetFields()
 			t.rec.Downstream = f["source.address"].GetStringValue()
 			t.rec.Protocol = f["request.protocol"].GetStringValue()
-			t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority,
-				f["connection.requested_server_name"].GetStringValue(), f["destination.address"].GetStringValue())
+			sni = f["connection.requested_server_name"].GetStringValue()
+			destination = f["destination.address"].GetStringValue()
 		}
 		if reason := s.identify(stream.Context(), t); reason != "" {
 			t.rec.Ended, t.rec.RejectReason = "rejected", reason
 			return reject(reason), nil
 		}
+		// Only an attributed connection may cost a DNS lookup.
+		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)
 		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
 		if v.RequestHeaders.GetEndOfStream() {
 			t.reqEOSAt = time.Now()
@@ -612,8 +615,8 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			DynamicMetadata: auditMetadata(identityFields(t.rec.Identity))}
 		pre := s.policyStage(t)
 		if pre.Block {
-			// Known before any body: a host no policy decrypts (decision 5),
-			// or a deny pod with nothing cached. Refused at the headers, so
+			// Known before any body: a deny pod with nothing cached.
+			// Refused at the headers, so
 			// none of the request reaches the provider. The provider is not
 			// known yet, so the answer is the framework's own 403. Nothing
 			// is captured.

@@ -130,3 +130,132 @@ func TestAnUnverifiedPlainHostReachesTheEvaluatorAndTheRecords(t *testing.T) {
 		t.Fatalf("a matching destination was marked unverified")
 	}
 }
+
+// gatedDNS blocks every lookup until release is closed, and honours its ctx.
+type gatedDNS struct {
+	release chan struct{}
+	mu      sync.Mutex
+	calls   int
+	answer  []netip.Addr
+	err     error
+}
+
+func (g *gatedDNS) resolve(ctx context.Context, _ string) ([]netip.Addr, error) {
+	g.mu.Lock()
+	g.calls++
+	g.mu.Unlock()
+	select {
+	case <-g.release:
+		return g.answer, g.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (g *gatedDNS) count() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls
+}
+
+func waitUntil(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestACallerThatGoesAwayDoesNotPoisonTheCache(t *testing.T) {
+	g := &gatedDNS{release: make(chan struct{}), answer: addrs("203.0.113.5")}
+	c := newHostCache(g.resolve, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool)
+	go func() { done <- c.hostUnverified(ctx, "example.org", "", "203.0.113.5:80") }()
+	waitUntil(t, func() bool { return g.count() == 1 })
+	cancel() // the client resets mid-lookup
+	if !<-done {
+		t.Fatal("a caller that went away got a verified answer")
+	}
+	close(g.release) // the shared lookup goes on and succeeds
+	waitUntil(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.inflight) == 0 })
+	if c.hostUnverified(context.Background(), "example.org", "", "203.0.113.5:80") {
+		t.Fatal("the next request found the cancelled caller's error")
+	}
+	if g.count() != 1 {
+		t.Fatalf("%d lookups; the finished one should be cached", g.count())
+	}
+}
+
+func TestATimedOutLookupIsNotCached(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{}}
+	timeouts := 0
+	c := newHostCache(func(ctx context.Context, host string) ([]netip.Addr, error) {
+		timeouts++
+		return nil, context.DeadlineExceeded
+	}, nil)
+	c.hostUnverified(context.Background(), "slow.example", "", "203.0.113.5:80")
+	c.hostUnverified(context.Background(), "slow.example", "", "203.0.113.5:80")
+	if timeouts != 2 {
+		t.Fatalf("%d lookups; a timeout must not be cached", timeouts)
+	}
+	// Negative control: a real answer, even "no such host", is cached.
+	c = newHostCache(dns.resolve, nil)
+	c.hostUnverified(context.Background(), "nowhere.example", "", "203.0.113.5:80")
+	c.hostUnverified(context.Background(), "nowhere.example", "", "203.0.113.5:80")
+	if dns.calls != 1 {
+		t.Fatalf("%d lookups for a cached NXDOMAIN", dns.calls)
+	}
+}
+
+func TestConcurrentAsksForOneHostShareOneLookup(t *testing.T) {
+	g := &gatedDNS{release: make(chan struct{}), answer: addrs("203.0.113.5")}
+	c := newHostCache(g.resolve, nil)
+	var wg sync.WaitGroup
+	ask := func(host string) {
+		wg.Add(1)
+		go func() { defer wg.Done(); c.hostUnverified(context.Background(), host, "", "203.0.113.5:80") }()
+	}
+	for i := 0; i < 10; i++ {
+		ask("example.org")
+	}
+	waitUntil(t, func() bool { return g.count() >= 1 })
+	time.Sleep(20 * time.Millisecond)
+	close(g.release)
+	wg.Wait()
+	if g.count() != 1 {
+		t.Fatalf("%d lookups for ten concurrent asks", g.count())
+	}
+	// Negative control: different hosts each get their own lookup.
+	g2 := &gatedDNS{release: make(chan struct{}), answer: addrs("203.0.113.5")}
+	c = newHostCache(g2.resolve, nil)
+	close(g2.release)
+	for _, h := range []string{"a.example", "b.example", "c.example"} {
+		c.hostUnverified(context.Background(), h, "", "203.0.113.5:80")
+	}
+	if g2.count() != 3 {
+		t.Fatalf("%d lookups for three hosts", g2.count())
+	}
+}
+
+func TestAnUnattributedConnectionCostsNoLookup(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"example.org": addrs("203.0.113.5")}}
+	_, h := start(t, Config{Evaluator: allowAll(), Resolve: dns.resolve})
+	st := h.stream(t)
+	must(t, st.Send(&extprocv3.ProcessingRequest{
+		Attributes: plainAttrs("10.0.0.6:1111", "203.0.113.5:80"), // not in the connection table
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+			Headers: hdrs(":method", "GET", ":path", "/", ":authority", "example.org")}}}))
+	wantRejected(t, recv(t, st), h, "no_connection_entry")
+	if dns.calls != 0 {
+		t.Fatalf("%d lookups for a rejected connection", dns.calls)
+	}
+	// Negative control: an attributed connection is checked.
+	plainRequest(t, h, "example.org", "203.0.113.5:80")
+	if dns.calls != 1 {
+		t.Fatalf("%d lookups for an attributed connection", dns.calls)
+	}
+}

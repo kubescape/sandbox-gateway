@@ -2,6 +2,7 @@ package extproc
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -27,12 +28,20 @@ type resolved struct {
 	expires time.Time
 }
 
+// flight is one lookup in progress; concurrent asks for the host share it.
+type flight struct {
+	done  chan struct{}
+	addrs []netip.Addr
+	err   error
+}
+
 // hostCache wraps a resolver with a short TTL cache.
 type hostCache struct {
-	resolve ResolveFunc
-	now     func() time.Time
-	mu      sync.Mutex
-	entries map[string]resolved
+	resolve  ResolveFunc
+	now      func() time.Time
+	mu       sync.Mutex
+	entries  map[string]resolved
+	inflight map[string]*flight
 }
 
 func newHostCache(r ResolveFunc, now func() time.Time) *hostCache {
@@ -42,7 +51,7 @@ func newHostCache(r ResolveFunc, now func() time.Time) *hostCache {
 	if now == nil {
 		now = time.Now
 	}
-	return &hostCache{resolve: r, now: now, entries: map[string]resolved{}}
+	return &hostCache{resolve: r, now: now, entries: map[string]resolved{}, inflight: map[string]*flight{}}
 }
 
 func systemResolve(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -53,18 +62,44 @@ func systemResolve(ctx context.Context, host string) ([]netip.Addr, error) {
 	return ips, nil
 }
 
+// lookup answers from the cache, or joins or starts the one lookup for host.
+// The lookup runs on its own bounded context, so a caller that goes away
+// neither cancels it for the others nor leaves an error in the cache.
 func (c *hostCache) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
-	now := c.now()
 	c.mu.Lock()
-	if e, ok := c.entries[host]; ok && now.Before(e.expires) {
+	if e, ok := c.entries[host]; ok && c.now().Before(e.expires) {
 		c.mu.Unlock()
 		return e.addrs, e.err
 	}
+	f, ok := c.inflight[host]
+	if !ok {
+		f = &flight{done: make(chan struct{})}
+		c.inflight[host] = f
+		go c.run(host, f)
+	}
 	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-	defer cancel()
+	select {
+	case <-f.done:
+		return f.addrs, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *hostCache) run(host string, f *flight) {
+	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
 	addrs, err := c.resolve(ctx, host)
+	cancel()
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.inflight, host)
+	f.addrs, f.err = addrs, err
+	close(f.done)
+	// A timed-out or cancelled lookup says nothing about the host.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	now := c.now()
 	if len(c.entries) >= maxCachedHosts {
 		for k, e := range c.entries {
 			if !now.Before(e.expires) {
@@ -76,8 +111,6 @@ func (c *hostCache) lookup(ctx context.Context, host string) ([]netip.Addr, erro
 		}
 	}
 	c.entries[host] = resolved{addrs: addrs, err: err, expires: now.Add(hostTTL)}
-	c.mu.Unlock()
-	return addrs, err
 }
 
 // hostUnverified reports whether Host cannot be tied to the connection. On
