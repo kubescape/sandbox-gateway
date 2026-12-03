@@ -1,4 +1,4 @@
-# The client: a pod on the node that the policy decrypts api.anthropic.com for. It dials the node's
+# The client: a pod on the node that the policy selects. It dials the node's
 # ports directly, as the redirect would, and reads the shared socket directory.
 apiVersion: v1
 kind: Pod

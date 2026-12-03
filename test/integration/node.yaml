@@ -1,13 +1,11 @@
 # The node as the integration stack's node controller sees it, in place of an API server:
-# two pods at the fixed addresses of the two client containers, and the policy object
-# that selects each.
+# pods at the fixed addresses of the client containers, and the policy objects that
+# select them. A selected pod reaches the redirect listener; every TLS connection from it
+# is decrypted, whatever the SNI.
 #
-# it-pod is decrypted for both hosts. (The processor's own policy file lists only
-# api.anthropic.com for it, so its decrypt-list guard has something to refuse.)
-# other-pod is decrypted for api.openai.com only: when it asks for api.anthropic.com it
-# must be passed through, though another pod's policy names that host.
-# unredirected-pod is selected by a policy too, but the test's connection table has no
-# entry for its address: a passthrough connection from it has no destination.
+# The test's connection table sends it-pod to the mock's TLS port and other-pod to its
+# plain HTTP port. unredirected-pod is selected too, but has no entry: a connection from it
+# has no destination.
 apiVersion: v1
 kind: Namespace
 metadata: {name: it}
@@ -39,10 +37,6 @@ spec:
   mode: enforce
   http:
     default: {llm: allow, mcp: allow, other: allow}
-    decrypt:
-      exactHosts: [api.anthropic.com, api.openai.com]
-      # Names under this pattern join only after a sighting (run.sh posts them).
-      hostPatterns: ["*.learned.example.com"]
 ---
 apiVersion: kubescape.io/v1alpha1
 kind: SandboxPolicy
@@ -53,4 +47,3 @@ spec:
   mode: enforce
   http:
     default: {llm: allow, mcp: allow, other: allow}
-    decrypt: {exactHosts: [api.openai.com]}

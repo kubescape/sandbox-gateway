@@ -55,7 +55,7 @@ done
 "${KUBECTL[@]}" apply -f $SPIKE/base.yaml
 "${K[@]}" wait --for=jsonpath='{.status.phase}'=Succeeded pod/pinmaps --timeout 120s
 
-# The shipped bootstrap plus the upstream cluster the node controller routes decrypted requests to.
+# The shipped bootstrap plus the upstream cluster the node controller routes decrypted TLS requests to (--tls-cluster).
 {
   cat deploy/envoy/envoy.yaml
   cat <<'YAML'

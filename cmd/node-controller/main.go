@@ -56,6 +56,7 @@ func main() {
 	healthPort := flag.Uint("health-port", 18444, "port of the health listener node-agent probes")
 	filterTimeout := flag.Duration("listener-filter-timeout", time.Second, "how long the redirect listener waits for a client's first bytes before it goes to the L4 chain")
 	tlsTimeout := flag.Duration("tls-connect-timeout", 5*time.Second, "bound on a downstream TLS handshake, the wait for its leaf included")
+	tlsCluster := flag.String("tls-cluster", "orig_dst_tls", "bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock")
 	rootCert := flag.String("ca-cert", "", "root certificate (PEM) the stand-in intermediate is signed by; empty creates one in memory")
 	rootKey := flag.String("ca-key", "", "key of -ca-cert (PEM)")
 	genRoot := flag.Bool("gen-ca", false, "create the -ca-cert and -ca-key files if they do not exist (test stacks)")
@@ -117,6 +118,7 @@ func main() {
 		Config: xds.Config{
 			Port: uint32(*port), HealthPort: uint32(*healthPort),
 			ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
+			TLSCluster: *tlsCluster,
 		},
 	}
 	go ctrl.Run(ctx)

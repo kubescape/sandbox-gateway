@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Writes generated/envoy.yaml: deploy/envoy/envoy.yaml plus a cluster for the mock
 # provider, over plain HTTP. Nothing else changes, so the integration run uses the shipped
-# bootstrap; the node controller is told to route decrypted requests to that cluster
-# (--decrypt-cluster), and the listeners are the ones it serves.
+# bootstrap; the node controller is told to route decrypted TLS requests to that cluster
+# (--tls-cluster), and the listeners are the ones it serves.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p generated
