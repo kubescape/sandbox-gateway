@@ -288,12 +288,6 @@ func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryServ
 	}
 }
 
-func (st *stream) send(resp *discoveryv3.DeltaDiscoveryResponse) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.sendLocked(resp)
-}
-
 func (st *stream) sendLocked(resp *discoveryv3.DeltaDiscoveryResponse) error {
 	if st.closed {
 		return nil
@@ -440,7 +434,10 @@ func (st *stream) adopt(names []string, held map[string]string) {
 	var refused []string
 	var why error
 	for _, name := range names {
-		leaf, err := st.s.minter.Adopt(name)
+		if st.ctx.Err() != nil {
+			return // the stream is gone; nothing to adopt for
+		}
+		leaf, err := st.s.minter.Adopt(st.ctx, name)
 		switch {
 		case errors.Is(err, ca.ErrNoIntermediate):
 			// Envoy's copy keeps serving; Maintain adopts it once there is
@@ -519,22 +516,33 @@ func (st *stream) sendLeaves(leaves []named, renewal bool) {
 
 // remove tells Envoy the names are gone.
 func (st *stream) remove(names []string) {
-	st.mu.Lock()
-	var held []string
-	for _, n := range names {
-		if _, ok := st.leaves[n]; ok {
-			held = append(held, n)
-			delete(st.leaves, n)
+	for i := 0; i < len(names); i += maxPerResponse {
+		// Under one lock with the send, so a fresh leaf for one of these names
+		// goes out either before the removal or after it, never in between.
+		st.mu.Lock()
+		var held []string
+		for _, n := range names[i:min(i+maxPerResponse, len(names))] {
+			if _, ok := st.leaves[n]; ok {
+				held = append(held, n)
+				delete(st.leaves, n)
+			}
 		}
-	}
-	st.mu.Unlock()
-	for i := 0; i < len(held); i += maxPerResponse {
-		chunk := held[i:min(i+maxPerResponse, len(held))]
-		if st.send(&discoveryv3.DeltaDiscoveryResponse{TypeUrl: SecretTypeURL, RemovedResources: chunk}) != nil {
+		if onRemove != nil {
+			onRemove(st, held)
+		}
+		var err error
+		if len(held) > 0 {
+			err = st.sendLocked(&discoveryv3.DeltaDiscoveryResponse{TypeUrl: SecretTypeURL, RemovedResources: held})
+		}
+		st.mu.Unlock()
+		if err != nil {
 			return
 		}
 	}
 }
+
+// onRemove, set only by tests, runs inside remove's lock before the send.
+var onRemove func(st *stream, names []string)
 
 // renew pushes every leaf whose version moved on since it was sent. A name
 // held from before a reconnect and not cached yet is adopted here.
@@ -554,9 +562,12 @@ func (st *stream) renew() {
 	var refused []string
 	var why error
 	for _, name := range names {
+		if st.ctx.Err() != nil {
+			return
+		}
 		leaf, ok, err := st.s.minter.Current(name)
 		if !ok {
-			leaf, err = st.s.minter.Adopt(name)
+			leaf, err = st.s.minter.Adopt(st.ctx, name)
 			if err != nil && !errors.Is(err, ca.ErrNoIntermediate) {
 				refused, why = append(refused, name), err
 				continue

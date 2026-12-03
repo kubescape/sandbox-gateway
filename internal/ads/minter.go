@@ -189,8 +189,8 @@ func (m *Minter) Get(ctx context.Context, name string) (ca.Leaf, error) {
 
 // Adopt is Get without the rate limit, for names Envoy already holds when it
 // reconnects: they were admitted once.
-func (m *Minter) Adopt(name string) (ca.Leaf, error) {
-	return m.get(context.Background(), name, false)
+func (m *Minter) Adopt(ctx context.Context, name string) (ca.Leaf, error) {
+	return m.get(ctx, name, false)
 }
 
 func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, error) {
@@ -199,11 +199,18 @@ func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, e
 		return ca.Leaf{}, ErrRefusedName
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return ca.Leaf{}, err
+		}
 		m.mu.Lock()
 		if _, ok := m.names[name]; ok {
 			m.names[name] = m.cfg.Now()
 			m.mu.Unlock()
-			return m.leaves.Leaf(name)
+			leaf, err := m.leaves.Leaf(name)
+			if m.stillCached(name) {
+				return leaf, err
+			}
+			continue // released while it was read: ask again, as a new name
 		}
 		if wait, ok := m.pending[name]; ok {
 			// Another request is minting the same name; share its answer.
@@ -280,7 +287,35 @@ func (m *Minter) Current(name string) (leaf ca.Leaf, ok bool, err error) {
 		return ca.Leaf{}, false, nil
 	}
 	leaf, err = m.leaves.Leaf(name)
+	if !m.stillCached(name) {
+		return ca.Leaf{}, false, nil
+	}
 	return leaf, true, err
+}
+
+// stillCached reports whether name is still cached after a Leaf call made
+// outside the lock. If Sweep released it meanwhile, that call may have minted
+// the leaf again; it is dropped unless another spelling or mint still needs it.
+func (m *Minter) stillCached(name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.names[name]; ok {
+		return true
+	}
+	lc := strings.ToLower(name)
+	if m.lower[lc] == 0 && !m.pendingSpellingLocked(lc) {
+		m.leaves.Forget(name)
+	}
+	return false
+}
+
+func (m *Minter) pendingSpellingLocked(lc string) bool {
+	for n := range m.pending {
+		if strings.ToLower(n) == lc {
+			return true
+		}
+	}
+	return false
 }
 
 // Touch marks a cached name as in use, so it is not released as idle.

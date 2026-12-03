@@ -255,10 +255,10 @@ func TestAdoptSkipsTheRateLimitButNotTheCap(t *testing.T) {
 	if _, err := m.Get(context.Background(), "b.example.com"); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("err = %v", err)
 	}
-	if _, err := m.Adopt("b.example.com"); err != nil {
+	if _, err := m.Adopt(context.Background(), "b.example.com"); err != nil {
 		t.Fatalf("a held name is adopted without a token: %v", err)
 	}
-	if _, err := m.Adopt("c.example.com"); !errors.Is(err, ErrOverCap) {
+	if _, err := m.Adopt(context.Background(), "c.example.com"); !errors.Is(err, ErrOverCap) {
 		t.Fatalf("adopting past the cap: err = %v", err)
 	}
 }
@@ -340,7 +340,7 @@ func TestNamesAdoptedTogetherAreNotAllReleasedInOneSweep(t *testing.T) {
 		clk := newClock()
 		m, _ := newTestMinter(t, clk, MinterConfig{Cap: 2000, IdleAfter: 20 * time.Minute, IdleJitter: jitter})
 		for i := 0; i < 1000; i++ {
-			if _, err := m.Adopt(fmt.Sprintf("n%04d.example.com", i)); err != nil {
+			if _, err := m.Adopt(context.Background(), fmt.Sprintf("n%04d.example.com", i)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -417,7 +417,7 @@ func TestTheReleasedSetIsBoundedByTheCap(t *testing.T) {
 	m, _ := newTestMinter(t, clk, MinterConfig{Cap: 3, IdleAfter: time.Minute})
 	for i := 0; i < 3; i++ {
 		for j := 0; j < 3; j++ {
-			if _, err := m.Adopt(fmt.Sprintf("r%d-%d.example.com", i, j)); err != nil {
+			if _, err := m.Adopt(context.Background(), fmt.Sprintf("r%d-%d.example.com", i, j)); err != nil {
 				t.Fatal(err)
 			}
 		}
