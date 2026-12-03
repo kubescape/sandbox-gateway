@@ -40,6 +40,9 @@ func newRig(t *testing.T, cfg MinterConfig) *rig {
 	if cfg.Rate == 0 {
 		cfg.Rate = -1
 	}
+	if cfg.IdleJitter == 0 {
+		cfg.IdleJitter = -1
+	}
 	m := NewMinter(a, cfg)
 	srv := New(m, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	lis := bufconn.Listen(1 << 20)
@@ -522,6 +525,24 @@ func TestAReconnectHoldingEveryCurrentListenerCountsAsAccepted(t *testing.T) {
 	if _, acked, _, _ := r3.srv.Version(); acked != "" {
 		t.Fatalf("acked %q before any ACK", acked)
 	}
+}
+
+func TestConnectedOnlyWhileAStreamIsOpen(t *testing.T) {
+	r := newRig(t, MinterConfig{})
+	if r.srv.Connected() {
+		t.Fatal("connected with no stream")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	st, err := r.client.DeltaAggregatedResources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: ListenerTypeURL}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, r.srv.Connected)
+	cancel()
+	waitFor(t, func() bool { return !r.srv.Connected() })
 }
 
 func waitFor(t *testing.T, cond func() bool) {

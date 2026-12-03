@@ -152,7 +152,7 @@ out=$(raw client --hello --sni "ok-$RANDOM.example.org")
 echo "sni=ok: $out"
 echo "$out" | grep -q '^serverhello '
 ncstats | grep -Eo '"RefusedName":[0-9]+' | tee generated/refused-name.txt
-grep -Eq '"RefusedName":[3-9]' generated/refused-name.txt
+grep -Eq '"RefusedName":([3-9]|[1-9][0-9]+)' generated/refused-name.txt
 
 echo "--- a handshake whose leaf never comes ends at transport_socket_connect_timeout (3s)"
 "${COMPOSE[@]}" pause node-controller >/dev/null

@@ -125,6 +125,9 @@ func (s *Server) SetListeners(listeners ...*listenerv3.Listener) (bool, error) {
 	return true, nil
 }
 
+// Connected reports whether at least one Envoy has an ADS stream open.
+func (s *Server) Connected() bool { return s.Stats.Streams.Load() > 0 }
+
 // Version returns the listener version set last, the last one an Envoy
 // accepted, and the last one refused with its reason.
 func (s *Server) Version() (current, acked, rejected, reason string) {
@@ -150,11 +153,14 @@ func (s *Server) Run(ctx context.Context, replaced func() <-chan struct{}) {
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
-	for {
-		var r <-chan struct{}
-		if replaced != nil {
-			r = replaced()
+	next := func() <-chan struct{} {
+		if replaced == nil {
+			return nil
 		}
+		return replaced()
+	}
+	r := next()
+	for {
 		select {
 		case <-ctx.Done():
 			return
@@ -162,6 +168,8 @@ func (s *Server) Run(ctx context.Context, replaced func() <-chan struct{}) {
 		case <-s.kick:
 		case <-r:
 		}
+		// Taken before Maintain, so a replace during it runs Maintain again.
+		r = next()
 		s.Maintain()
 	}
 }

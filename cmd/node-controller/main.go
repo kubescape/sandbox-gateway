@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -123,14 +122,13 @@ func main() {
 	}
 	go ctrl.Run(ctx)
 
-	var serving atomic.Bool
 	// The node's status object, for the backend.
 	if client != nil {
 		status := &nodestatus.Writer{
 			Client: client, Node: *node, Log: log,
 			Sources: nodestatus.Sources{
 				Envoy: admin.ServerInfo, Stats: admin.Stats, Processor: nodestatus.ProbeProcessor(*processorHealth),
-				NodeController: serving.Load, Names: minter.Counts, Certs: authority.State,
+				NodeController: server.Connected, Names: minter.Counts, Certs: authority.State,
 			},
 		}
 		go status.Run(ctx)
@@ -187,7 +185,6 @@ func main() {
 	}()
 	log.Info("node controller listening", "ads", *listen, "gateway_socket", *gatewaySock, "node", *node,
 		"name_cap", *nameCap, "mint_rate", *mintRate, "mint_max_delay", *mintMaxDelay, "idle_after", *idleAfter)
-	serving.Store(true)
 	if err := g.Serve(lis); err != nil {
 		fatal(log, "serve", err)
 	}

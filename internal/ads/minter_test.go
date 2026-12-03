@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -72,6 +73,9 @@ func newTestMinter(t *testing.T, clk *clock, cfg MinterConfig) (*Minter, *ca.Aut
 	cfg.Now, cfg.Sleep = clk.now, clk.sleep
 	if cfg.Rate == 0 {
 		cfg.Rate = -1
+	}
+	if cfg.IdleJitter == 0 {
+		cfg.IdleJitter = -1 // exact deadlines, unless a test asks
 	}
 	return NewMinter(a, cfg), a
 }
@@ -328,5 +332,99 @@ func TestTwoSpellingsShareALeafUntilBothAreReleased(t *testing.T) {
 	m.Sweep()
 	if len(a.Held()) != 0 {
 		t.Fatalf("held = %v", a.Held())
+	}
+}
+
+func TestNamesAdoptedTogetherAreNotAllReleasedInOneSweep(t *testing.T) {
+	sweepAt := func(jitter float64) (first, total int) {
+		clk := newClock()
+		m, _ := newTestMinter(t, clk, MinterConfig{Cap: 2000, IdleAfter: 20 * time.Minute, IdleJitter: jitter})
+		for i := 0; i < 1000; i++ {
+			if _, err := m.Adopt(fmt.Sprintf("n%04d.example.com", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		clk.add(20 * time.Minute)
+		first = len(m.Sweep())
+		clk.add(5 * time.Minute)
+		return first, first + len(m.Sweep())
+	}
+	first, total := sweepAt(0.25)
+	if first == 0 || first > 700 || total != 1000 {
+		t.Fatalf("with jitter: %d released at the nominal deadline, %d by +25%%", first, total)
+	}
+	// Negative control: without jitter all 1000 go in one sweep.
+	if first, _ := sweepAt(-1); first != 1000 {
+		t.Fatalf("without jitter: %d released at once", first)
+	}
+}
+
+func TestTheIdleDeadlineIsStablePerName(t *testing.T) {
+	m, _ := newTestMinter(t, newClock(), MinterConfig{IdleAfter: 20 * time.Minute, IdleJitter: 0.25})
+	d := m.idleDeadline("api.example.com")
+	if d != m.idleDeadline("api.example.com") || d < 15*time.Minute || d > 25*time.Minute {
+		t.Fatalf("deadline %v", d)
+	}
+}
+
+func TestANameReleasedAsIdleComesBackWithoutAToken(t *testing.T) {
+	clk := newClock()
+	m, _ := newTestMinter(t, clk, MinterConfig{Rate: 1, Burst: 1, MaxDelay: time.Millisecond, IdleAfter: 10 * time.Minute})
+	ctx := context.Background()
+	if _, err := m.Get(ctx, "a.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	clk.add(10 * time.Minute)
+	if gone := m.Sweep(); !slices.Equal(gone, []string{"a.example.com"}) {
+		t.Fatalf("swept %v", gone)
+	}
+	// Spend the one token, so the bucket is empty.
+	if _, err := m.Get(ctx, "b.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Get(ctx, "a.example.com"); err != nil {
+		t.Fatalf("a released name was rate limited: %v", err)
+	}
+	if c := m.Counts(); c.Readmitted != 1 {
+		t.Fatalf("counts = %+v", c)
+	}
+	// Negative control: a name never admitted takes a token, and there is none.
+	if _, err := m.Get(ctx, "c.example.com"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("a new name: err = %v", err)
+	}
+}
+
+func TestAReleaseOlderThanTheWindowTakesATokenAgain(t *testing.T) {
+	clk := newClock()
+	m, _ := newTestMinter(t, clk, MinterConfig{Rate: 1, Burst: 1, MaxDelay: time.Millisecond, IdleAfter: time.Minute, ReadmitWithin: time.Hour})
+	ctx := context.Background()
+	if _, err := m.Get(ctx, "a.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	clk.add(time.Minute)
+	m.Sweep()
+	clk.add(2 * time.Hour)
+	if _, err := m.Get(ctx, "b.example.com"); err != nil { // the refilled token
+		t.Fatal(err)
+	}
+	if _, err := m.Get(ctx, "a.example.com"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("released two hours ago: err = %v", err)
+	}
+}
+
+func TestTheReleasedSetIsBoundedByTheCap(t *testing.T) {
+	clk := newClock()
+	m, _ := newTestMinter(t, clk, MinterConfig{Cap: 3, IdleAfter: time.Minute})
+	for i := 0; i < 3; i++ {
+		for j := 0; j < 3; j++ {
+			if _, err := m.Adopt(fmt.Sprintf("r%d-%d.example.com", i, j)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		clk.add(time.Minute)
+		m.Sweep()
+	}
+	if len(m.released) != 3 || len(m.releaseOrder) != 3 {
+		t.Fatalf("released set holds %d (%d ordered), cap 3", len(m.released), len(m.releaseOrder))
 	}
 }

@@ -120,7 +120,7 @@ Overload settings are not configured yet. Envoy's global request shedding also a
 - **Cap.** At most 5000 names are cached (`-name-cap`), new names in flight included. A new name past the cap is refused and counted in `refusedOverCap`; cached names keep working.
 - **Global mint rate limit.** New names take a token from one node-wide bucket: 100 per second (`-mint-rate`), burst 50 (`-mint-burst`). A name that finds no token waits for one, up to 1.5 s (`-mint-max-delay`). One whose wait would be longer is refused at once, without waiting first. Both the delayed and the refused names count in `mintRateLimited`. Cached names, renewals and adopted names never take a token. The ask is one SNI with no pod, so the limit cannot be per pod: one pod can use up the node's budget, and new names then fail their handshake for every pod on the node while cached names keep working.
 - **One mint per name.** Concurrent asks for the same new name share one mint.
-- **Idle release.** A name not asked for or touched (`Minter.Touch`) for 20 minutes (`-idle-after`) is released with `removed_resources` on every stream that holds it, and its leaf is dropped. Connections already open keep working, since each socket keeps its own TLS context. A released name asked for again is minted again, through the rate limit. Envoy asks for a name once and never again while it holds it, so with no usage signal a busy name is also released after the idle time and costs one fresh mint the next handshake.
+- **Idle release.** A name not asked for or touched (`Minter.Touch`) for 20 minutes (`-idle-after`) is released with `removed_resources` on every stream that holds it, and its leaf is dropped. Connections already open keep working, since each socket keeps its own TLS context. Each name's deadline is moved by up to 25% either way, fixed per name by a hash, so names admitted together (a reconnect adopting thousands at once) are released over a spread of sweeps, not in one. A name released as idle within the last 24 hours is minted again without a rate-limit token, like an adopted name; the set of such names holds at most the cap, oldest dropped first. A name released longer ago takes a token. Envoy asks for a name once and never again while it holds it, so with no usage signal a busy name is also released after the idle time and costs one fresh mint the next handshake.
 
 ## Certificates
 
@@ -141,7 +141,7 @@ Until the operator issues node intermediates, `ca.SelfSigned` stands in: the pro
 |---|---|
 | `envoy.up`, `envoy.version` | Envoy's admin socket (`/server_info`); down when it does not answer or is not live |
 | `processor.up`, `processor.evaluator` | the processor's health path; `unavailable` unless it answers 200 and says `available` |
-| `nodeController.up` | true once the ADS server is serving |
+| `nodeController.up` | true while at least one Envoy has an ADS stream open |
 | `overloaded` | true when any of Envoy's `overload.*.active` gauges is set |
 | `names.cached`, `names.minted`, `names.cap` | the minter: names cached now, new names minted since start, the cap |
 | `mintRateLimited` | new names the rate limit delayed or refused since start |
@@ -212,7 +212,8 @@ Pods the view leaves out:
 | Every ask is answered | eleven names at once under a cap of 3 and a rate limit: each gets a leaf or a refusal; the no-SNI default, a `.invalid` name and an IP literal are refused. Negative control: with a leaf source that never returns, the same collector reports silence |
 | The rate limit delays, then refuses | with one token left, one name gets its leaf after the wait and the next is refused at once, without waiting. Negative control: with no limit all three are minted at once |
 | The cap refuses and counts | a name past the cap is refused and counted, and refused again when asked again; cached names keep working. Negative control: once a name goes idle the slot frees and the new name is minted |
-| Idle release | an idle name goes out in `removed_resources`, a touched one stays, and a released name asked again gets a new leaf |
+| Idle release | an idle name goes out in `removed_resources`, a touched one stays, and a released name asked again gets a new leaf. 1,000 names adopted together are not all released in the nominal sweep (negative control: with no jitter they are); a released name comes back without a token while a new name is refused (negative control), and one released past the window takes a token |
+| `nodeController.up` | true only while a stream is open |
 | Renewal | nothing is pushed before half the leaf's life; past it the new leaf is pushed with a later expiry |
 | A new intermediate | every cached leaf is pushed again |
 | Reconnects | held names are adopted without the rate limit; a held name whose version is current is not sent again but is still renewed |

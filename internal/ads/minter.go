@@ -3,6 +3,7 @@ package ads
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"net/netip"
 	"sort"
 	"strings"
@@ -47,7 +48,14 @@ type MinterConfig struct {
 	// IdleAfter releases a name not asked for or touched for this long.
 	// Default 20m; < 0 never releases.
 	IdleAfter time.Duration
-	Now       func() time.Time
+	// IdleJitter spreads each name's idle deadline by up to this fraction
+	// either way, the same for a name every time, so names admitted together
+	// do not all go in one sweep. Default 0.25; < 0 turns it off.
+	IdleJitter float64
+	// ReadmitWithin lets a name released as idle this long ago come back
+	// without a rate-limit token. Default 24h.
+	ReadmitWithin time.Duration
+	Now           func() time.Time
 	// Sleep waits d or until ctx ends. Tests replace it.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
@@ -67,6 +75,12 @@ func (c MinterConfig) withDefaults() MinterConfig {
 	}
 	if c.IdleAfter == 0 {
 		c.IdleAfter = 20 * time.Minute
+	}
+	if c.IdleJitter == 0 {
+		c.IdleJitter = 0.25
+	}
+	if c.ReadmitWithin <= 0 {
+		c.ReadmitWithin = 24 * time.Hour
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -101,6 +115,8 @@ type Counts struct {
 	// IP literals, not a hostname).
 	RefusedName int64
 	Released    int64
+	// Readmitted counts released names minted again without a token.
+	Readmitted int64
 }
 
 // Minter decides which names get a leaf. It holds the node's set of cached
@@ -115,8 +131,11 @@ type Minter struct {
 	lower    map[string]int       // lower-cased name -> cached names that map to it
 	pending  map[string]chan struct{}
 	inFlight int // new names holding a cap slot while they wait or mint
+	// released holds names released as idle, oldest first, at most Cap.
+	released     map[string]time.Time
+	releaseOrder []string
 
-	minted, rateLimited, refusedRate, refusedOverCap, refusedName, released atomic.Int64
+	minted, rateLimited, refusedRate, refusedOverCap, refusedName, releasedN, readmitted atomic.Int64
 }
 
 // NewMinter returns a minter over leaves.
@@ -124,10 +143,11 @@ func NewMinter(leaves Leaves, cfg MinterConfig) *Minter {
 	cfg = cfg.withDefaults()
 	return &Minter{
 		leaves: leaves, cfg: cfg,
-		lim:     newLimiter(cfg.Rate, cfg.Burst, cfg.MaxDelay, cfg.Now()),
-		names:   map[string]time.Time{},
-		lower:   map[string]int{},
-		pending: map[string]chan struct{}{},
+		lim:      newLimiter(cfg.Rate, cfg.Burst, cfg.MaxDelay, cfg.Now()),
+		names:    map[string]time.Time{},
+		lower:    map[string]int{},
+		pending:  map[string]chan struct{}{},
+		released: map[string]time.Time{},
 	}
 }
 
@@ -199,6 +219,11 @@ func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, e
 			m.mu.Unlock()
 			m.refusedOverCap.Add(1)
 			return ca.Leaf{}, ErrOverCap
+		}
+		if limited && m.recentlyReleasedLocked(name) {
+			// Admitted once and released only for idleness: no new token.
+			limited = false
+			m.readmitted.Add(1)
 		}
 		done := make(chan struct{})
 		m.pending[name] = done
@@ -276,9 +301,10 @@ func (m *Minter) Sweep() []string {
 	m.mu.Lock()
 	var gone []string
 	for name, used := range m.names {
-		if now.Sub(used) >= m.cfg.IdleAfter {
+		if now.Sub(used) >= m.idleDeadline(name) {
 			gone = append(gone, name)
 			m.releaseLocked(name)
+			m.rememberLocked(name, now)
 		}
 	}
 	m.mu.Unlock()
@@ -286,9 +312,51 @@ func (m *Minter) Sweep() []string {
 	return gone
 }
 
+// idleDeadline is IdleAfter moved by up to IdleJitter either way, fixed per
+// name by a hash.
+func (m *Minter) idleDeadline(name string) time.Duration {
+	if m.cfg.IdleJitter <= 0 {
+		return m.cfg.IdleAfter
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(name))
+	frac := float64(h.Sum64()%10001) / 10000 // 0..1
+	return time.Duration(float64(m.cfg.IdleAfter) * (1 + m.cfg.IdleJitter*(2*frac-1)))
+}
+
+// rememberLocked records a name released as idle, dropping the oldest past Cap.
+func (m *Minter) rememberLocked(name string, at time.Time) {
+	if _, ok := m.released[name]; !ok {
+		m.releaseOrder = append(m.releaseOrder, name)
+	}
+	m.released[name] = at
+	for len(m.releaseOrder) > m.cfg.Cap {
+		old := m.releaseOrder[0]
+		m.releaseOrder = m.releaseOrder[1:]
+		delete(m.released, old)
+	}
+}
+
+// recentlyReleasedLocked reports and forgets a name released as idle within
+// ReadmitWithin.
+func (m *Minter) recentlyReleasedLocked(name string) bool {
+	at, ok := m.released[name]
+	if !ok {
+		return false
+	}
+	delete(m.released, name)
+	for i, n := range m.releaseOrder {
+		if n == name {
+			m.releaseOrder = append(m.releaseOrder[:i], m.releaseOrder[i+1:]...)
+			break
+		}
+	}
+	return m.cfg.Now().Sub(at) < m.cfg.ReadmitWithin
+}
+
 func (m *Minter) releaseLocked(name string) {
 	delete(m.names, name)
-	m.released.Add(1)
+	m.releasedN.Add(1)
 	lc := strings.ToLower(name)
 	if m.lower[lc]--; m.lower[lc] <= 0 {
 		delete(m.lower, lc)
@@ -317,6 +385,6 @@ func (m *Minter) Counts() Counts {
 		Cached: cached, Cap: m.cfg.Cap, Minted: m.minted.Load(),
 		RateLimited: m.rateLimited.Load(), RefusedRate: m.refusedRate.Load(),
 		RefusedOverCap: m.refusedOverCap.Load(), RefusedName: m.refusedName.Load(),
-		Released: m.released.Load(),
+		Released: m.releasedN.Load(), Readmitted: m.readmitted.Load(),
 	}
 }
