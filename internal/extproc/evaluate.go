@@ -156,6 +156,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,
 		Host: t.rec.Authority, Method: t.rec.Method, Path: t.rec.Path,
 		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel,
+		HostUnverified: t.rec.HostUnverified,
 	}
 	ev := s.cfg.Evaluator
 	v, err := run(s.calls, t.ctx, s.budget(), func(ctx context.Context) plugin.Verdict {
@@ -182,7 +183,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 // and runs the decision table before any body is read. With no policy source
 // it says to evaluate, and nothing else.
 func (s *Server) policyStage(t *txn) outcome {
-	t.in = input{HasEvaluator: s.cfg.Evaluator != nil, Sections: 1, HostInDecryptList: true}
+	t.in = input{HasEvaluator: s.cfg.Evaluator != nil, Sections: 1}
 	if t.rec.Identity != nil {
 		t.in.Posture = t.rec.Identity.Posture
 	}
@@ -198,7 +199,6 @@ func (s *Server) policyStage(t *txn) outcome {
 	t.sections = sections
 	t.in.Sections, t.in.Unresolved = len(sections), unresolved
 	t.in.Stale = s.cfg.Stale.Observe(cgroup, t.lookupFailingSince, s.cfg.Policies.LostSince(), unresolved > 0)
-	t.in.HostInDecryptList = inDecryptList(sections, t.rec.Authority)
 	o := decide(t.in)
 	t.rec.Degraded = o.Degraded
 	return o
@@ -302,6 +302,9 @@ func (s *Server) auditMeta(t *txn) *structpb.Struct {
 	fields["provider"], fields["model"] = t.rec.Provider, t.rec.Model
 	if t.rec.ModelUnreadable {
 		fields["model_unreadable"] = true
+	}
+	if t.rec.HostUnverified {
+		fields["host_unverified"] = true
 	}
 	fields["would_deny"], fields["degraded"] = t.rec.WouldDeny, t.rec.Degraded
 	if v := t.rec.Verdict; v != nil {

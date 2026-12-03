@@ -23,15 +23,16 @@ services:
     group_add: ["101"]
     environment:
       SANDBOX_GATEWAY_SOCKET_GID: "101"
-    # No API server here: the node (two pods and their policy objects) is node.yaml.
-    # Decrypted requests go to the mock provider's cluster, not to the real hosts.
+    # No API server here: the node (its pods and their policy objects) is node.yaml.
+    # Decrypted TLS requests go to the mock provider's cluster, not to the real hosts.
     command: ["--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
               "--node-name", "it-node", "--view-file", "/etc/it/node.yaml",
-              "--decrypt-cluster", "mock_anthropic",
-              # Small and fast on purpose, so run.sh can watch the rules work: a cap of
-              # three names (two exact hosts and one learned), and leaves that live 40
-              # seconds, so they are renewed several times during the run.
-              "--name-cap", "3", "--leaf-ttl", "40s", "--renew-every", "5s",
+              "--tls-cluster", "mock_anthropic",
+              # Small and fast on purpose, so run.sh can watch the rules work: leaves that
+              # live 40 seconds, so they are renewed during the run, a short handshake
+              # bound for the hung case, and a cap the last check fills.
+              "--name-cap", "24", "--leaf-ttl", "40s", "--renew-every", "5s",
+              "--tls-connect-timeout", "3s",
               "--debug-addr", "0.0.0.0:9101"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
@@ -48,7 +49,7 @@ services:
     # PROCESSOR_MODE=--reject-all empties the stub table; run.sh sets it for one check.
     # --evaluator: a test evaluator that denies the model "denied-model" (run.sh checks it).
     # --policies: the policy objects come from policies.yaml, not an API server.
-    # The SDK run sets IT_POLICIES to a file that decrypts both hosts, and
+    # The SDK run sets IT_POLICIES to its own policy file, and
     # PROCESSOR_EDIT=--remove-first-tool to remove the first tool call of each response.
     command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock",
               "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
@@ -67,9 +68,9 @@ services:
   mock-anthropic:
     build: { context: ../.., dockerfile: test/Dockerfile }
     image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
-    # --tls-listen :443 at a fixed address: this is the "original destination" the test's
-    # connection table records for both pods. A passthrough connection must land here, on
-    # a leaf that is not the gateway's (CN mock-internal), whatever SNI the client sent.
+    # A fixed address: the "original destination" the test's connection table records,
+    # :443 (TLS) for it-pod and :8080 (plain HTTP) for other-pod. Plain HTTP and L4
+    # connections must land here.
     command: ["mock-anthropic", "--listen", ":8080", "--tls-listen", ":443"]
     networks:
       default:
@@ -87,7 +88,7 @@ services:
     cgroup: host
     network_mode: none
     command: ["--pin", "/sys/fs/bpf/${IT_PROJECT:-sandbox-gateway-it}",
-              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:443"]
+              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080"]
     volumes:
     - /sys/fs/cgroup:/sys/fs/cgroup
     - /sys/fs/bpf:/sys/fs/bpf
@@ -116,9 +117,8 @@ services:
     volumes:
     - envoy-admin:/run/sandbox-gateway
 
-  # Reaches the two unix sockets a pod on the node cannot: the node controller's gateway
-  # socket (to post a DNS sighting, as node-agent would) and Envoy's admin socket (to read
-  # listener stats). Envoy's user and group, which both sockets are open to.
+  # Reaches Envoy's admin socket, which a pod on the node cannot (to read listener stats).
+  # Envoy's user and group, which the socket is open to.
   sock-probe:
     image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
     profiles: [tools]

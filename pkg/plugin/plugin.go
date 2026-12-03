@@ -54,6 +54,9 @@ type Request struct {
 	Model              string
 	HasModel           bool
 	Degraded           bool
+	// HostUnverified: the gateway could not tie Host to the connection. Such a
+	// host never satisfies an allow or an exception; a deny still matches.
+	HostUnverified bool
 }
 
 // Verdict is the evaluator's decision for one request.

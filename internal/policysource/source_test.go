@@ -44,7 +44,7 @@ func (c *clock) set(t time.Time) {
 
 func newClock() *clock { return &clock{t: time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)} }
 
-// policy builds one object of either kind. host goes into decrypt.exactHosts.
+// policy builds one object of either kind, with one rule whose target is host.
 func policy(cluster bool, name, uid string, generation int64, mode, host string) *unstructured.Unstructured {
 	kind := "SandboxPolicy"
 	if cluster {
@@ -58,7 +58,7 @@ func policy(cluster bool, name, uid string, generation int64, mode, host string)
 			"mode": mode,
 			"http": map[string]any{
 				"default": map[string]any{"llm": "allow", "mcp": "allow", "other": "allow"},
-				"decrypt": map[string]any{"exactHosts": []any{host}},
+				"rules":   []any{map[string]any{"name": "r/http-host", "target": map[string]any{"host": []any{host}}, "action": "deny"}},
 			},
 		},
 	}}
@@ -112,10 +112,17 @@ func TestResolveExactlyNamedObjects(t *testing.T) {
 	}
 	for i, want := range []struct{ uid, mode, host string }{{"uid-a", "enforce", "a.example.com"}, {"uid-b", "audit", "b.example.com"}} {
 		sec := sections[i]
-		if sec.Ref.UID != want.uid || sec.Mode != want.mode || sec.HTTP.Decrypt == nil || sec.HTTP.Decrypt.ExactHosts[0] != want.host {
+		if sec.Ref.UID != want.uid || sec.Mode != want.mode || hostOf(sec) != want.host {
 			t.Fatalf("section %d = %+v", i, sec)
 		}
 	}
+}
+
+func hostOf(sec plugin.PolicySection) string {
+	if len(sec.HTTP.Rules) == 0 || len(sec.HTTP.Rules[0].Target.Host) == 0 {
+		return ""
+	}
+	return sec.HTTP.Rules[0].Target.Host[0]
 }
 
 func TestOutdatedGeneration(t *testing.T) {
@@ -149,7 +156,7 @@ func TestObjectWithoutHTTPSection(t *testing.T) {
 	unstructured.RemoveNestedField(u.Object, "spec", "http")
 	s := start(t, newClient(u), newClock())
 	sections, _, missing := s.Resolve([]plugin.PolicyRef{{UID: "uid-a", Generation: 1}})
-	if missing != 0 || len(sections) != 1 || sections[0].HTTP.Decrypt != nil || len(sections[0].HTTP.Rules) != 0 {
+	if missing != 0 || len(sections) != 1 || len(sections[0].HTTP.Rules) != 0 {
 		t.Fatalf("sections = %+v", sections)
 	}
 }
@@ -235,7 +242,7 @@ spec:
   mode: enforce
   http:
     default: {llm: allow, mcp: allow, other: allow}
-    decrypt: {exactHosts: [api.anthropic.com]}
+    rules: [{name: r/http-host, target: {host: [api.anthropic.com]}, action: deny}]
 ---
 apiVersion: kubescape.io/v1alpha1
 kind: ClusterSandboxPolicy
@@ -250,7 +257,7 @@ spec: {mode: audit}
 		t.Fatal(err)
 	}
 	sections, outdated, missing := s.Resolve(s.Refs())
-	if len(sections) != 2 || outdated+missing != 0 || sections[0].HTTP.Decrypt.ExactHosts[0] != "api.anthropic.com" || sections[1].Mode != "audit" {
+	if len(sections) != 2 || outdated+missing != 0 || hostOf(sections[0]) != "api.anthropic.com" || sections[1].Mode != "audit" {
 		t.Fatalf("sections = %+v", sections)
 	}
 	if !s.Synced() || !s.LostSince().IsZero() {
@@ -353,9 +360,9 @@ func TestSectionsAreCopies(t *testing.T) {
 	s := start(t, newClient(policy(false, "a", "uid-a", 1, "enforce", "a.example.com")), newClock())
 	refs := []plugin.PolicyRef{{UID: "uid-a", Generation: 1}}
 	first, _, _ := s.Resolve(refs)
-	first[0].HTTP.Decrypt.ExactHosts[0] = "changed.example.com"
+	first[0].HTTP.Rules[0].Target.Host[0] = "changed.example.com"
 	second, _, _ := s.Resolve(refs)
-	if second[0].HTTP.Decrypt.ExactHosts[0] != "a.example.com" {
+	if hostOf(second[0]) != "a.example.com" {
 		t.Fatal("a change to one resolve's sections showed up in the next")
 	}
 }

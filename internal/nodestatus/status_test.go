@@ -3,7 +3,6 @@ package nodestatus
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -22,9 +21,9 @@ import (
 	"k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/kubescape/sandbox-gateway/internal/ads"
 	"github.com/kubescape/sandbox-gateway/internal/ca"
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 )
 
 type world struct {
@@ -32,8 +31,8 @@ type world struct {
 	envoyErr  error
 	overload  map[string]int64
 	processor Processor
-	counts    hostset.Counts
-	rejected  []string
+	counts    ads.Counts
+	ctrlUp    bool
 	certs     ca.State
 	now       time.Time
 }
@@ -43,8 +42,8 @@ func newWorld() *world {
 		envoy:     envoyadmin.Info{Version: "1.40.2", Live: true},
 		overload:  map[string]int64{"overload.envoy.overload_actions.shrink_heap.active": 0},
 		processor: Processor{Up: true, Evaluator: "available", DegradedDecisions: 3},
-		counts:    hostset.Counts{Exact: 12, Learned: 3, Cap: 256, OverCap: 2, Evictions: 7},
-		rejected:  []string{"*.amazonaws.com"},
+		counts:    ads.Counts{Cached: 12, Minted: 40, Cap: 5000, RateLimited: 4, RefusedRate: 1, RefusedOverCap: 2},
+		ctrlUp:    true,
 		certs:     ca.State{CanDecrypt: true, ValidUntil: time.Date(2026, 11, 24, 15, 30, 0, 0, time.UTC)},
 		now:       time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC),
 	}
@@ -66,12 +65,12 @@ func writer(wd *world, objs ...runtime.Object) (*Writer, *fake.FakeDynamicClient
 		Client: client, Node: "node-a", Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now: func() time.Time { return wd.now },
 		Sources: Sources{
-			Envoy:     func(context.Context) (envoyadmin.Info, error) { return wd.envoy, wd.envoyErr },
-			Stats:     func(context.Context, string) (map[string]int64, error) { return wd.overload, nil },
-			Processor: func(context.Context) Processor { return wd.processor },
-			Hosts:     func() hostset.Counts { return wd.counts },
-			Rejected:  func() []string { return wd.rejected },
-			Certs:     func() ca.State { return wd.certs },
+			Envoy:          func(context.Context) (envoyadmin.Info, error) { return wd.envoy, wd.envoyErr },
+			Stats:          func(context.Context, string) (map[string]int64, error) { return wd.overload, nil },
+			Processor:      func(context.Context) Processor { return wd.processor },
+			Names:          func() ads.Counts { return wd.counts },
+			NodeController: func() bool { return wd.ctrlUp },
+			Certs:          func() ca.State { return wd.certs },
 		},
 	}, client
 }
@@ -111,16 +110,16 @@ func TestCreatesTheObjectOwnedByTheNodeAndWritesEveryField(t *testing.T) {
 	}
 	until := metav1.NewTime(wd.certs.ValidUntil)
 	want := v1alpha1.GatewayNodeStatus{
-		Envoy:                v1alpha1.GatewayEnvoyStatus{Up: true, Version: "1.40.2"},
-		Processor:            v1alpha1.GatewayProcessorStatus{Up: true, Evaluator: v1alpha1.GatewayEvaluatorAvailable},
-		Overloaded:           false,
-		Hosts:                v1alpha1.GatewayHostCounts{Exact: 12, Learned: 3, Cap: 256},
-		RejectedPatterns:     []string{"*.amazonaws.com"},
-		PassedThroughOverCap: 2,
-		Evictions:            7,
-		DegradedDecisions:    3,
-		DecryptValidUntil:    &until,
-		ObservedAt:           metav1.NewTime(wd.now),
+		Envoy:             v1alpha1.GatewayEnvoyStatus{Up: true, Version: "1.40.2"},
+		Processor:         v1alpha1.GatewayProcessorStatus{Up: true, Evaluator: v1alpha1.GatewayEvaluatorAvailable},
+		NodeController:    v1alpha1.GatewayComponentStatus{Up: true},
+		Overloaded:        false,
+		Names:             v1alpha1.GatewayNameCounts{Cached: 12, Minted: 40, Cap: 5000},
+		MintRateLimited:   4,
+		RefusedOverCap:    2,
+		DegradedDecisions: 3,
+		DecryptValidUntil: &until,
+		ObservedAt:        metav1.NewTime(wd.now),
 	}
 	// Times come back in the local zone; compare them as instants.
 	if st.DecryptValidUntil == nil || !st.DecryptValidUntil.Time.Equal(wd.certs.ValidUntil) || !st.ObservedAt.Time.Equal(wd.now) {
@@ -135,7 +134,7 @@ func TestCreatesTheObjectOwnedByTheNodeAndWritesEveryField(t *testing.T) {
 	}
 	// False and zero are facts about the node: they are written, not left out.
 	status, _, _ := unstructured.NestedMap(obj.Object, "status")
-	for _, key := range []string{"envoy", "processor", "overloaded", "hosts", "passedThroughOverCap", "evictions", "degradedDecisions", "observedAt"} {
+	for _, key := range []string{"envoy", "processor", "nodeController", "overloaded", "names", "mintRateLimited", "refusedOverCap", "degradedDecisions", "observedAt"} {
 		if _, ok := status[key]; !ok {
 			t.Errorf("status.%s is missing", key)
 		}
@@ -230,15 +229,14 @@ func TestEvaluatorIsUnavailableUnlessTheProcessorSaysAvailable(t *testing.T) {
 	}
 }
 
-func TestRejectedPatternsAreCapped(t *testing.T) {
+func TestNoIntermediateLeavesDecryptValidUntilOut(t *testing.T) {
 	wd := newWorld()
-	wd.rejected = nil
-	for i := 0; i < 100; i++ {
-		wd.rejected = append(wd.rejected, fmt.Sprintf("*.r%03d.example", i))
-	}
+	wd.certs = ca.State{}
+	wd.ctrlUp = false
 	w, _ := writer(wd)
-	if st := w.Build(context.Background()); len(st.RejectedPatterns) != v1alpha1.MaxStatusRejectedPatterns {
-		t.Fatalf("%d rejected patterns, the cap is %d", len(st.RejectedPatterns), v1alpha1.MaxStatusRejectedPatterns)
+	st := w.Build(context.Background())
+	if st.DecryptValidUntil != nil || st.NodeController.Up {
+		t.Fatalf("decryptValidUntil = %v, nodeController = %+v", st.DecryptValidUntil, st.NodeController)
 	}
 }
 
@@ -265,7 +263,7 @@ func TestWriteCadence(t *testing.T) {
 		t.Fatal("after 30s the status is written again, so observedAt stays fresh")
 	}
 	// A change is written at once, but not within 5s of the last write.
-	wd.counts.Learned++
+	wd.counts.Cached++
 	wd.now = wd.now.Add(2 * time.Second)
 	if tick() {
 		t.Fatal("under 5s since the last write")

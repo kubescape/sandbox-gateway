@@ -7,66 +7,77 @@ scope: repo
 
 # Node controller
 
-The node controller is the gateway's control process on one node. It decides which hostnames Envoy decrypts there and for which pods, serves Envoy its listeners and certificates, and holds the node's intermediate CA. The program is `cmd/node-controller`; the loop is `internal/controller`.
+The node controller is the gateway's control process on one node. It serves Envoy its listeners and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`.
 
 The plan for what is not built yet (overload settings) is `docs/superpowers/plans/2026-11-24-node-controller.md`.
 
 ## What runs where
 
-Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds only the clusters and the admin socket. The listeners come from the node controller, because the decrypted names and the pods allowed to reach each one keep changing.
+Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds the clusters, the ADS config, the stats and memory settings and the admin socket. The listeners and the leaves come from the node controller.
 
 | Socket | Served by | Used by | For |
 |---|---|---|---|
-| `/run/kubescape-sandbox/xds.sock` | node controller (gRPC) | Envoy | listeners (LDS) and leaf certificates (SDS) |
-| `/run/kubescape-sandbox/gateway.sock` | node controller (HTTP) | node-agent, Envoy | `POST /v1/sightings`; `GET /healthz/certs` for the health listener |
+| `/run/kubescape-sandbox/xds.sock` | node controller (gRPC) | Envoy | delta ADS: listeners and leaf certificates on one stream |
+| `/run/kubescape-sandbox/gateway.sock` | node controller (HTTP) | Envoy | `GET /healthz/certs` for the health listener |
 | `/run/kubescape-sandbox/processor-health.sock` | processor (HTTP) | Envoy | `GET /healthz/processor` for the health listener |
 | `/run/kubescape-sandbox/extproc.sock` | processor | Envoy | `ext_proc` |
-| `/run/sandbox-gateway/envoy-admin.sock` | Envoy | node controller | stats: open connections per hostname |
+| `/run/sandbox-gateway/envoy-admin.sock` | Envoy | node controller | server info and overload gauges for the node status |
 
 Envoy's admin interface has no authentication and can stop Envoy. On the host network a loopback port is open to every process on the node, so admin is a unix socket (mode 0660, the node controller is in Envoy's group). Its directory, `/run/sandbox-gateway`, is private to the gateway pod. It is not `/run/kubescape-sandbox`, which node-agent mounts too.
 
 Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0s`). An Envoy that starts while the node controller is down serves nothing until the node controller answers; it never comes up looking healthy with no redirect listener.
 
+## Envoy bootstrap
+
+- `ads_config` is `DELTA_GRPC` to the `xds` cluster, and `lds_config` is `ads: {}`. Listeners and secrets share the one stream. With a per-secret `api_config_source` Envoy opened one gRPC stream per secret, capped by the cluster's `max_requests`, and new names hung at 1,023.
+- `node.id` and `node.cluster` are set. Without them Envoy 1.40.2 passes `--mode validate` and then aborts on the first handshake.
+- A `stats_matcher` excludes `^sds\..*` and `.*on_demand_secret\.ssl\.certificate\..*`. Per-name stats cost about 9 KiB a name and nothing reads them. The certificate time on the health listener comes from the node controller, not from Envoy stats.
+- `memory_allocator_manager` releases up to 100 MiB of freed memory a second. tcmalloc keeps freed pages otherwise, so memory freed by released names would stay in the pod's RSS.
+- Clusters: `orig_dst_tls` (`ORIGINAL_DST`, upstream TLS against the system bundle, `auto_sni` and `auto_san_validation`), `orig_dst` (`ORIGINAL_DST`, plain), `xds`, `ext_proc`, `processor_health`, `node_controller`. There is no dynamic forward proxy: the upstream is always the original destination, never one picked from the `Host` or the SNI.
+
+`internal/xds/bootstrap_test.go` parses and validates the file and checks these settings and that every cluster a chain names exists.
+
 ## The redirect listener
 
-`internal/xds` builds the listener `egress_tls` on port 18443 (`-listener-port`). It has:
+`internal/xds` builds the listener `egress` on port 18443 (`-listener-port`). Its listener filters are `original_dst`, `tls_inspector` and `http_inspector`. They wait up to 1 s (`-listener-filter-timeout`) for the client's first bytes; with `continue_on_listener_filters_timeout` a client that sends nothing in time goes on to the L4 chain with no bytes lost. Server-first protocols pay that wait on every connection until the Rust listener filter replaces the two inspectors.
 
-- one filter chain per name in the host set, `decrypt/<name>`, rendered from `internal/xds/templates/decrypt_chain.yaml`. There is never a wildcard chain;
-- one `passthrough` chain (`passthrough_chain.yaml`);
-- a matcher (`filter_chain_matcher`) that picks the chain from the connection's source address and then its SNI.
+It has three chains, rendered from `internal/xds/templates/`:
 
-| Connection | Chain |
-|---|---|
-| from a pod, SNI is a name that pod is decrypted for | that name's decrypt chain |
-| from a pod, any other SNI, or none | `passthrough` |
-| from an address that is no selected pod's on this node | none: Envoy resets it |
+| Chain | Gets | Then |
+|---|---|---|
+| `tls` (`tls_chain.yaml`) | every TLS ClientHello, whatever its SNI | TLS terminated with a leaf for the SNI, `ext_proc`, TLS to the original destination (`orig_dst_tls`) |
+| `http` (`http_chain.yaml`) | an HTTP/1 request line or the HTTP/2 preface, on any port | `ext_proc`, the original destination (`orig_dst`) |
+| `l4` (`l4_chain.yaml`) | everything else, and nothing before the timeout | `tcp_proxy` to the original destination (`orig_dst`) |
 
-A pod is "selected" when a policy object with an `http` section applies to it (see "Node view"). Pod addresses are in the matcher and never in a chain. Envoy applies a matcher change in place and drains nothing. A change to a chain replaces the chain and cuts the streams on it at the drain time, so chains only ever get added or removed.
+A matcher (`filter_chain_matcher`) picks the chain. The first level is the source address: only a pod on this node that a policy object with an `http` section selects (see "Node view") reaches a chain; any other source gets none and is reset. Under it, transport protocol `tls` goes to `tls`; otherwise application protocol `'http/1.1'`, `'http/1.0'` or `'h2c'` goes to `http`; anything else to `l4`. Pod addresses are in the matcher and never in a chain, so pods coming and going change the matcher in place and drain nothing. The chains change only with a listener-wide setting, which means a restart.
 
-### Passthrough
+The TLS chain:
 
-A passthrough connection goes where the pod was connecting to, and nowhere else. The SNI is the workload's to choose, so it never picks the destination: forwarding by it would let a pod reach any host through the gateway.
+- picks its certificate with `on_demand_secret` and the `sni` mapper, over the ADS stream. A ClientHello with no SNI asks for the mapper's `default_value`, `no-sni.refused.invalid`, which the node controller always refuses, so that handshake fails at once;
+- has `transport_socket_connect_timeout` (5 s, `-tls-connect-timeout`). Envoy has no other bound on a handshake waiting for its leaf: `initial_fetch_timeout` only warns;
+- turns off both session-resumption modes, which on-demand secrets need;
+- re-originates TLS with `auto_sni`, which takes the name from the `Host`, and sends no SNI for an IP `Host`. The upstream certificate is checked against the same name, or the IP by exact match.
 
-Envoy does not know that destination by itself. The redirect rewrites the address at connect time, so there is no NAT entry for the kernel to answer `SO_ORIGINAL_DST` from. The pieces:
+Both HTTP chains share one connection manager (`hcm.yaml`):
+
+- `ext_proc` in `FULL_DUPLEX_STREAMED` mode with `failure_mode_allow: false`, passing `source.address`, `destination.address`, `connection.requested_server_name` and `request.protocol`;
+- one virtual host for every `Host`; policy runs on the `Host` in the processor;
+- `accept-encoding: identity` on the upstream request, after `ext_proc`, and `alt-svc` removed from responses;
+- the remote address from the socket (`use_remote_address`, `skip_xff_append`), and WebSocket upgrades allowed.
+
+The listener never parses PROXY protocol: the pod writes the first bytes of the connection, and the pod's identity is keyed on the remote address.
+
+### The original destination
+
+Every chain forwards where the pod was connecting to, and nowhere else. Envoy does not know that destination by itself. The redirect rewrites the address at connect time, so there is no NAT entry for the kernel to answer `SO_ORIGINAL_DST` from. The pieces:
 
 1. A `cgroup/getsockopt` BPF program answers `getsockopt(SOL_IP, SO_ORIGINAL_DST)` for sockets on the listener's port. It looks the socket's peer address and port up in `conns` and returns the original destination recorded there.
 2. The listener's first filter is Envoy's stock `original_dst`, which asks that question and restores the address on the connection. It does not hand the connection to another listener.
-3. The passthrough chain is a `tcp_proxy` to the `orig_dst` cluster (type `ORIGINAL_DST`), which connects to the restored address.
+3. The chains route to the `ORIGINAL_DST` clusters, which connect to the restored address.
 
 A connection with no `conns` entry gets no answer, so nothing is restored. The cluster refuses such a connection and Envoy resets it; it cannot loop back into the listener.
 
-The program has to be loaded by whatever owns `conns`, which is the redirect loader. This repo carries a copy for the integration test only: `test/origdst/` (the C source, a loader that also fills `conns`, and its image). The listener is IPv4, so only `SOL_IP` is handled.
-
-A decrypt chain:
-
-- terminates TLS with the name's leaf, a plain SDS secret named after the host. Session resumption is off. The SDS config has `initial_fetch_timeout: 0s`: a chain whose leaf has not arrived does not go live, and the name keeps passing through until it does;
-- runs `ext_proc` in `FULL_DUPLEX_STREAMED` mode with `failure_mode_allow: false`, passing `source.address`;
-- routes only its own name. The virtual host's domains are the name and `name:443`; a `Host` that differs from the SNI gets a 404. The dynamic forward proxy resolves the `Host`, so this also pins the upstream to the chain's name, and the upstream certificate is checked against it;
-- sets `accept-encoding: identity` on the upstream request, after `ext_proc`, and removes `alt-svc` from responses;
-- takes the remote address from the socket (`use_remote_address`, `skip_xff_append`) and allows WebSocket upgrades;
-- has its own stat prefix, `egress_<name with dots as underscores>`.
-
-The listener never parses PROXY protocol: the pod writes the first bytes of the connection, and the pod's identity is keyed on the remote address.
+The program has to be loaded by whatever owns `conns`, which is the redirect loader. This repo carries a copy for the integration test only: `test/origdst/`. The listener is IPv4, so only `SOL_IP` is handled.
 
 ## The health listener
 
@@ -80,63 +91,47 @@ node-agent probes the gateway to decide whether to keep redirecting. `internal/x
 
 Any other path is a 404. A process that is down gives a 503 on its own path only. The two routed paths time out at 300 ms, under the probe's own 400 ms.
 
-`/healthz/certs` answers 200 whenever the node controller is up. The body says whether the node can decrypt: `canDecrypt` is false with no intermediate, or when the one held has less than one leaf lifetime left. `decryptValidUntil` is left out when there is no intermediate.
+`/healthz/certs` answers 200 whenever the node controller is up. The body says whether the node can decrypt: `canDecrypt` is false with no intermediate, or when the one held has less than one leaf lifetime left. `decryptValidUntil` is the earliest expiry among the intermediate and the leaves the node controller holds, and is left out when there is no intermediate.
 
-The listener takes connections from this node only. Its matcher lists the address of every pod on the node (node-agent is one of them), the node's own interface addresses and `127.0.0.1`; any other source gets no chain and is reset. On EKS pod addresses come from the VPC and a node has no pod range of its own, so the list is built from the pods and kept current by the same in-place matcher updates as the redirect listener.
+The listener takes connections from this node only. Its matcher lists the address of every pod on the node (node-agent is one of them), the node's own interface addresses and `127.0.0.1`; any other source gets no chain and is reset.
 
-Both listeners arrive in one LDS response. An Envoy that starts while the node controller is down opens neither: the probe gets a refused connection, not a healthy answer with no redirect listener behind it.
+Both listeners arrive in one ADS response. An Envoy that starts while the node controller is down opens neither: the probe gets a refused connection, not a healthy answer with no redirect listener behind it.
 
 Overload settings are not configured yet. Envoy's global request shedding also answers 503 on this listener, which would make a loaded gateway look dead; the plan's open item 2 has the measurement and the options.
 
 ## Reconcile
 
-`internal/controller` rebuilds the listener when the node view changes, when a sighting arrives, when the intermediate is replaced, and every 5 seconds. One run:
+`internal/controller` rebuilds both listeners when the node view changes and every 30 seconds, and hands them to the ADS server, which pushes only the listeners that changed. Nothing is built before the node view has synced: a listener from half a view would reset pods it does not know yet. Certificates are not part of the loop.
 
-1. The first run only: reads the decrypt chains Envoy already holds (`/config_dump?resource=dynamic_listeners`) and adopts them into the host set (see "Restarts").
-2. Reads whether Envoy has accepted the last listener sent. This comes before the counts, on purpose.
-3. Reads `http.egress_*.downstream_cx_active` and `listener_manager.total_listeners_warming` from Envoy's admin socket. When Envoy cannot be asked, every name counts as busy.
-4. If Envoy had accepted the last listener before step 3, and no listener update is warming, sweeps the retired names that are idle (see "Names with open connections"). Counts read before the acknowledgement may predate the listener that unmapped a name, so they never let a chain go.
-5. Applies the node view to the host set. Room for waiting names is made here, on the counts just read.
-6. Mints a leaf for every name in the set. A name whose leaf cannot be minted gets no chain. With no intermediate there are no decrypt chains and everything passes through.
-7. Computes each pod's names, builds the listener and hands it to the LDS server, which pushes only when it differs from the last one.
+## ADS
 
-Nothing is built before the node view has synced: a listener from half a view would drop chains in use.
+`internal/ads.Server` serves the delta Aggregated Discovery Service; the state-of-the-world transport is refused.
 
-### Restarts
+- **Listeners.** Each listener has a version, the hash of its encoding. A stream gets the listeners whose version differs from what it holds and `removed_resources` for any it holds that are gone. A reconnecting Envoy sends the versions it holds in `initial_resource_versions`, so nothing it already has is sent again; when it already holds every current listener, that counts as accepted, since no ACK will come. ACKs and NACKs are tracked by nonce; a NACK is logged with its reason and Envoy keeps the last listeners it accepted.
+- **Secrets.** Every name Envoy asks for gets an answer: a leaf, or the name in `removed_resources`, which fails that handshake at once. A refusal is not cached by Envoy; it asks again on the next connection. A stream that ends while a name waits has no one left to answer.
+- **Reconnects.** Names Envoy held on the old stream arrive in `initial_resource_versions`. They are adopted without the rate limit, since they were admitted once. A name whose version is current is not sent again. One held from before a node controller restart is minted again and pushed. Names Envoy was still waiting for are asked again in the subscribe list and go through the normal path. Adoption stops as soon as the stream closes.
+- **Maintenance.** Every minute (`-renew-every`), and at once when the intermediate is replaced, idle names are released and every leaf whose version moved on since it was sent is pushed on each stream. A release is sent under the same lock as the stream's record of what it holds, so a fresh leaf for that name goes out before it or after it, never in between. If a name is released while its leaf is being read or renewed, a leaf minted in that gap is dropped again, so the authority holds only cached names.
 
-Envoy and the node controller are separate containers, so the node controller can restart while Envoy keeps running with the listener it was given. A new process starts with an empty host set: it has not seen the sightings the old one learned names from. Publishing from that set would drop those chains and cut the streams on them.
+## Minting
 
-So before its first publish, the node controller asks Envoy which decrypt chains it holds, in any state (active, warming, draining), and adopts them. An adopted name still wanted as an exact host, or still covered by a pattern, is back in the set as before. Any other adopted name is retired: it keeps its chain, maps to no pod, and leaves at a sweep once it is idle. Adopted names count against the cap.
+`internal/ads.Minter` decides which names get a leaf.
 
-Until Envoy's admin socket answers, nothing is published. On a fresh pod Envoy's admin starts before Envoy asks for listeners, so this costs at most one reconcile interval.
-
-Envoy also reconnects its SDS streams as soon as the new process's socket is up, and asks again for the secrets of the chains it holds. The SDS server holds every request until the first listener is published (`sds.Server.Ready`, closed by `Controller.Published`). Answering earlier would refuse names the host set has not adopted yet, and a refused name goes back to Envoy in `removed_resources`, which strips a live chain of its certificate.
-
-LDS is state of the world over one gRPC stream. A listener Envoy rejects (NACK) is logged and counted, and Envoy keeps the last one it accepted. The stream reads the listeners, their version and the signal for the next change together, and sends any version it has not sent before it waits again, so an update that lands mid-send is not lost.
+- **Any SNI.** A name is minted if it is a hostname outside the reserved `.invalid` domain. That keeps the no-SNI default and the synthetic namespace the listener filter will use (`*.nosni.invalid`) out of reach of the SNI path. An IP literal sent as SNI is refused: leaves with an IP SAN come only from the SNI-less path. (`ca.Authority` mints an IP SAN for an IP name, for that path.) A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
+- **Cap.** At most 5000 names are cached (`-name-cap`), new names in flight included. A new name past the cap is refused and counted in `refusedOverCap`; cached names keep working.
+- **Global mint rate limit.** New names take a token from one node-wide bucket: 100 per second (`-mint-rate`), burst 50 (`-mint-burst`). A name that finds no token waits for one, up to 1.5 s (`-mint-max-delay`). One whose wait would be longer is refused at once, without waiting first. Both the delayed and the refused names count in `mintRateLimited`. Cached names, renewals and adopted names never take a token. The ask is one SNI with no pod, so the limit cannot be per pod: one pod can use up the node's budget, and new names then fail their handshake for every pod on the node while cached names keep working.
+- **One mint per name.** Concurrent asks for the same new name share one mint.
+- **Idle release.** A name not asked for or touched (`Minter.Touch`) for 20 minutes (`-idle-after`) is released with `removed_resources` on every stream that holds it, and its leaf is dropped. Connections already open keep working, since each socket keeps its own TLS context. Each name's deadline is moved by up to 25% either way, fixed per name by a hash, so names admitted together (a reconnect adopting thousands at once) are released over a spread of sweeps, not in one. A name released as idle within the last 24 hours is minted again without a rate-limit token, like an adopted name; the set of such names holds at most the cap, oldest dropped first. A name released longer ago takes a token. Envoy asks for a name once and never again while it holds it, so with no usage signal a busy name is also released after the idle time and costs one fresh mint the next handshake.
 
 ## Certificates
 
 `internal/ca.Authority` holds the node's intermediate and the leaves signed with it. The intermediate's key stays in the process's memory.
 
-- A leaf lives one hour (`-leaf-ttl`) and is re-minted once it is past half of that. The SDS server checks each stream's names every minute (`-renew-every`) and pushes a leaf that changed. Envoy never asks again on its own.
+- A leaf lives one hour (`-leaf-ttl`) and is re-minted once it is past half of that. The maintenance pass asks for each cached leaf every minute and pushes the ones that changed, so a leaf is renewed well before it expires. Envoy never asks again on its own.
 - A leaf's chain is the leaf and the intermediate. Pods trust the root.
-- A leaf is minted only for a name in the host set (`sds.Gated`).
-- Replacing the intermediate drops every leaf. The next reconcile mints them again and the SDS server pushes them at once.
-- `Authority.State` reports `CanDecrypt` (false when there is no intermediate, or the one held has less than one leaf lifetime left), `ValidUntil` (the earliest expiry among the leaves held and the intermediate) and the root's SHA-256 fingerprint.
+- Replacing the intermediate drops every leaf. The maintenance pass that the replacement triggers mints them again and pushes them at once.
+- `Authority.State` reports `CanDecrypt` (false when there is no intermediate, or the one held has less than one leaf lifetime left), `ValidUntil` (the earliest expiry among the leaves held and the intermediate) and the root's SHA-256 fingerprint. The leaves held are exactly the cached names.
 
 Until the operator issues node intermediates, `ca.SelfSigned` stands in: the process signs its own intermediate (24 hours, `-intermediate-ttl`, replaced at half) from a root it creates in memory. `-ca-cert`, `-ca-key` and `-gen-ca` put that root on disk, for test stacks whose client has to trust it.
-
-## Sightings
-
-node-agent posts a hostname it saw in a workload's DNS answers:
-
-```
-POST /v1/sightings   on /run/kubescape-sandbox/gateway.sock
-{"name": "myres.openai.azure.com", "addresses": ["20.0.0.1"], "bindingIds": [7]}
-200 {"changed": true}
-```
-
-The name joins the host set when a valid pattern on the node covers it. `addresses` and `bindingIds` are accepted and not used: node-agent keeps the address set, and a learned name reaches a pod when one of that pod's own patterns covers it. A body over 64 KiB is refused.
 
 ## Node status
 
@@ -146,13 +141,13 @@ The name joins the host set when a valid pattern on the node covers it. `address
 |---|---|
 | `envoy.up`, `envoy.version` | Envoy's admin socket (`/server_info`); down when it does not answer or is not live |
 | `processor.up`, `processor.evaluator` | the processor's health path; `unavailable` unless it answers 200 and says `available` |
+| `nodeController.up` | true while at least one Envoy has an ADS stream open |
 | `overloaded` | true when any of Envoy's `overload.*.active` gauges is set |
-| `hosts.exact`, `hosts.learned`, `hosts.cap` | the host set |
-| `rejectedPatterns` | the host set's refused entries, at most 64 |
-| `passedThroughOverCap` | names wanted now and left out by the cap |
-| `evictions` | learned names evicted since the node controller started |
+| `names.cached`, `names.minted`, `names.cap` | the minter: names cached now, new names minted since start, the cap |
+| `mintRateLimited` | new names the rate limit delayed or refused since start |
+| `refusedOverCap` | new names refused over the cap since start |
 | `degradedDecisions` | the processor's count; while the processor is down, the last one it reported |
-| `decryptValidUntil` | the authority; absent with no intermediate |
+| `decryptValidUntil` | the node controller's own certificate state (`Authority.State`), not Envoy's stats; absent with no intermediate |
 
 The object is written when it changes and at least every 30 seconds, never more often than every 5.
 
@@ -166,106 +161,82 @@ With `-view-file` there is no API server and no status object is written.
 
 | Flag | Default | |
 |---|---|---|
-| `-listen` | `unix:///run/kubescape-sandbox/xds.sock` | LDS and SDS |
-| `-gateway-socket` | `unix:///run/kubescape-sandbox/gateway.sock` | sightings |
+| `-listen` | `unix:///run/kubescape-sandbox/xds.sock` | the ADS server |
+| `-gateway-socket` | `unix:///run/kubescape-sandbox/gateway.sock` | the certificate health path |
 | `-envoy-admin` | `/run/sandbox-gateway/envoy-admin.sock` | Envoy's admin socket |
 | `-node-name` | `$NODE_NAME` | the node whose pods are watched |
-| `-name-cap` | 256 | names with a certificate and a chain |
+| `-name-cap` | 5000 | names with a cached leaf |
+| `-mint-rate`, `-mint-burst`, `-mint-max-delay` | 100, 50, 1.5s | the global mint rate limit; a negative rate turns it off |
+| `-idle-after` | 20m | idle release; negative never releases |
 | `-leaf-ttl`, `-renew-every` | 1h, 1m | leaves |
 | `-intermediate-ttl` | 24h | the stand-in intermediate |
 | `-listener-port`, `-health-port` | 18443, 18444 | the redirect and health listeners |
-| `-decrypt-cluster`, `-passthrough-cluster` | `dfp`, `orig_dst` | bootstrap clusters the chains route to |
+| `-listener-filter-timeout` | 1s | wait for a client's first bytes before L4 |
+| `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS chain |
+| `-tls-cluster` | `orig_dst_tls` | the bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock |
 | `-processor-health-socket` | `/run/kubescape-sandbox/processor-health.sock` | read for the node status |
 | `-view-file` | | pods and policy objects from a YAML file, for test stacks; no status object is written |
 | `-debug-addr` | off | `/stats` and `/debug/vars`, no authentication |
 
 Sockets are created with mode 0660. `SANDBOX_GATEWAY_SOCKET_GID` sets their group, so Envoy can connect.
 
-## Host set
-
-`internal/hostset.NodeSet` is the set of names that get a certificate and a filter chain on the node.
-
-Policy objects give two lists. An exact host is in the set as soon as an object on the node asks for it. A host pattern never reaches Envoy as a pattern: a name under it joins only after node-agent has seen it in a workload's DNS answers (`Observe`). The SNI a client sends is never enough to join.
-
-### The cap
-
-One cap covers every name, exact and learned together (default 256). It bounds how many certificates the node mints whatever the policies say.
-
-- An exact host takes a free slot. With none free, the learned name seen longest ago that has no open connections is retired for it, and the host joins once that name has been swept.
-- A sighted name does the same. node-agent posts a sighting once, so the set remembers a name that is waiting. A sighting never evicts by itself: which name is idle is decided only in a reconcile, right after the connection counts are read, because a sighting can arrive seconds after the last reading.
-- While a name waits, and when the set is full of exact hosts or busy names, its traffic passes through undecrypted and it is counted in `Counts().OverCap`.
-- Names already in the set keep their place. A new exact host that sorts earlier does not displace one that has a chain.
-
-### Names with open connections
-
-Removing a chain cuts the streams on it, so a name with open connections is never removed, and no name leaves in one step. A name no object wants any more, or a learned name evicted to make room, is first retired: it keeps its chain, its certificate and its slot, and no pod's list contains it, so no new connection is decrypted for it. `Sweep` removes a retired name once it is idle. The reconcile loop sweeps only after Envoy has accepted the listener that stopped mapping pods to the name. From that point no new connection can reach the chain, so a count of zero stays zero.
-
-### Pattern width
-
-Every `hostPatterns` entry goes through `CheckWidth` before anything is learned under it. A pattern passes when at most one label carries `*`, its last two labels are literal, and a letter or digit stands outside the last two labels. `*.openai.azure.com` and `bedrock-runtime.*.amazonaws.com` pass; `*.amazonaws.com` does not. The rule reads the pattern alone, with no public-suffix list, so `*.foo.co.uk` passes.
-
-The policy compiler applies the same rule, and the test vectors in `internal/hostset/testdata/host_pattern_vectors.json` are shared with it. The node checks again because an object can be written by hand.
-
-A pattern that fails learns nothing, and `RejectedPatterns` lists it. An exact host that is not a plain hostname is listed there too.
-
-### Per pod
-
-The set is node-wide. Who is decrypted for a name is decided per pod. `NamesFor` takes the lists of the policy objects that select one pod and returns:
-
-- its exact hosts that are in the set,
-- the names node-agent has sighted that one of its own patterns covers,
-- minus its `passthrough` entries. An entry with `*` is a pattern, any other is an exact name.
-
-Whether a name was sighted is kept apart from how its slot is counted. A sighted name that another pod's policy then lists as an exact host is counted as exact, and stays decrypted for the pod whose pattern covers it. This holds also when the name was still waiting for a slot when a policy listed it, and when it was a retired exact host sighted again. A waiting name that a policy lists as exact while the set is full waits once, as an exact host: it is counted once over the cap and makes room for one name. A name a pattern covers but node-agent never sighted is decrypted only for the pods that list it as exact, and does not turn into a learned name when they stop.
-
-A name has one slot at most: a waiting name that is admitted as an exact host stops waiting.
-
-So a pod is never decrypted for a host that only another pod's policy names, even when both hosts share an address.
-
 ## Node view
 
-`internal/nodeview` is where the per-pod lists come from. It watches four resources and needs `list` and `watch` on each:
+`internal/nodeview` says which pods reach the redirect listener. It watches four resources and needs `list` and `watch` on each:
 
 | Resource | Why |
 |---|---|
 | `pods`, with the field selector `spec.nodeName` | the pods on this node, their labels and addresses |
 | `namespaces` | a `ClusterSandboxPolicy` selects namespaces by label |
-| `sandboxpolicies`, `clustersandboxpolicies` (`kubescape.io`) | selectors and the `http.decrypt` lists |
+| `sandboxpolicies`, `clustersandboxpolicies` (`kubescape.io`) | selectors |
 
-A policy object applies to a pod when its selector matches the pod, it has an `http` section, and `spec.mode` is not `off`. A `SandboxPolicy` selects pods in its own namespace. A `ClusterSandboxPolicy` also needs its namespace selector to match the pod's namespace; the empty selector matches every namespace, and an object with no namespace selector selects nothing. When several objects apply to one pod, their exact hosts, patterns and passthrough entries are each merged as a union.
+A policy object applies to a pod when its selector matches the pod, it has an `http` section, and `spec.mode` is not `off`. A `SandboxPolicy` selects pods in its own namespace. A `ClusterSandboxPolicy` also needs its namespace selector to match the pod's namespace; the empty selector matches every namespace, and an object with no namespace selector selects nothing.
 
 The view does not check whether node-agent has bound the pod. An unbound pod is never redirected, so its entry is not used.
 
 Pods the view leaves out:
 
 - a pod on another node, a pod with no address yet, and a pod that has finished (its address may already belong to another pod);
-- a pod on the host network. Its connections carry the node's address, which every host process shares, so it is never matched for decryption.
+- a pod on the host network. Its connections carry the node's address, which every host process shares, so it never reaches the redirect listener.
 
 `Snapshot.OnNode` lists the address of every pod on the node, selected or not. The health listener uses it to accept on-node sources only.
 
 `LoadStatic` builds the same view from a YAML file of `Pod`, `Namespace` and policy objects, for test programs with no API server.
 
-## What the integration test covers
+## What the tests cover
 
-`test/integration/run.sh` runs the node controller image, Envoy at the pinned version, a test build of the processor and a mock provider. There is no API server and no redirect: the node is `test/integration/node.yaml`, and `test/origdst` supplies each connection's original destination. The node controller runs with a cap of three names and 40-second leaves so the rules show within one run.
+`internal/ads` runs the ADS server over a real gRPC transport (bufconn), with `-race` in CI:
 
 | Rule | Check |
 |---|---|
-| A pod is decrypted only for its own names | a second pod is passed through for a host only the first pod's policy names, and for a learned name its policy has no pattern for |
-| Unknown sources get nothing | a client address that is no pod's is reset, on both listeners |
-| Passthrough goes to the original destination | a passthrough connection lands on the recorded address whatever SNI it sent; one with no record is reset |
-| The SNI alone mints nothing | 1,500 handshakes with made-up names leave the leaves, the names and the listener unchanged, and Envoy's allocated memory within 32 MiB |
-| Adding a chain drains nothing | a connection held open across a sighting still answers; Envoy reports an in-place update |
-| A busy chain is kept | with the cap full and a connection on the only learned name, a new sighting waits and is counted over the cap |
-| An idle chain is removed | once the connection ends, the learned name is evicted, the waiting one joins, and the evicted name is passed through again |
-| A restart keeps Envoy's chains | a node-controller-only restart with a connection open on a learned chain: the chain is adopted, no chain starts draining, the connection still answers, and the name is still decrypted for its pod |
+| Every ask is answered | eleven names at once under a cap of 3 and a rate limit: each gets a leaf or a refusal; the no-SNI default, a `.invalid` name and an IP literal are refused. Negative control: with a leaf source that never returns, the same collector reports silence |
+| The rate limit delays, then refuses | with one token left, one name gets its leaf after the wait and the next is refused at once, without waiting. Negative control: with no limit all three are minted at once |
+| The cap refuses and counts | a name past the cap is refused and counted, and refused again when asked again; cached names keep working. Negative control: once a name goes idle the slot frees and the new name is minted |
+| Idle release | an idle name goes out in `removed_resources`, a touched one stays, and a released name asked again gets a new leaf. 1,000 names adopted together are not all released in the nominal sweep (negative control: with no jitter they are); a released name comes back without a token while a new name is refused (negative control), and one released past the window takes a token |
+| `nodeController.up` | true only while a stream is open |
+| Renewal | nothing is pushed before half the leaf's life; past it the new leaf is pushed with a later expiry |
+| A new intermediate | every cached leaf is pushed again |
+| Reconnects | held names are adopted without the rate limit; a held name whose version is current is not sent again but is still renewed |
+| Listeners | nothing before the first set; deltas with `removed_resources`; ACK and NACK tracked; a reconnecting Envoy gets only what it lacks |
+
+`test/integration/run.sh` (CI job "Integration (Envoy v1.40.2)") runs the node controller image, Envoy at the pinned version, a test build of the processor and a mock provider. There is no API server and no redirect: the node is `test/integration/node.yaml`, and `test/origdst` supplies each connection's original destination (the mock's TLS port for one client, its plain HTTP port for another). Decrypted TLS requests go to the mock's cluster (`-tls-cluster`). Leaves live 40 seconds, the handshake bound is 3 seconds and the cap is 24, so the rules show within one run. `test/rawconn` sends a hand-built ClientHello with any SNI, since Go's TLS client never sends an IP literal.
+
+| Rule | Check |
+|---|---|
+| Any SNI is decrypted | a call to a random `*.example.org` name verifies against the gateway root only, completes, and the minted count grows |
+| Refusals fail fast | a `.invalid` name, an IP-literal SNI and a ClientHello with no SNI each fail the handshake in under 1.5 s and are counted. Negative control: the same probe with a plain name gets a ServerHello |
+| A hung leaf is bounded | with the node controller paused, a new name's handshake ends after the 3 s `transport_socket_connect_timeout` |
+| Plain HTTP | a request from the second client goes through the `http` chain to the mock's HTTP port, and the processor records it |
+| L4 | bytes that are neither TLS nor HTTP go through the `l4` chain to the original destination, and so does a client that sends nothing before the listener filter timeout; a connection with no recorded destination is not forwarded |
+| Unknown sources get nothing | a client address that is no selected pod's is reset, on both listeners |
 | Leaves are renewed in place | past the first leaves' expiry a call still verifies, and `decryptValidUntil` has moved |
-| No handshake waits on SDS | with the node controller stopped a decrypted call still works |
-| Each health path has its own process | stopping the processor or the node controller fails that path only |
+| A restart keeps Envoy's names | a node-controller-only restart with a connection open: the connection still answers, and the names Envoy held are adopted with no handshake |
+| Each health path has its own process | stopping the processor or the node controller fails that path only; with the node controller down a cached name still works |
 | No listener without the node controller | an Envoy started while it is down refuses connections on the health port |
 | The root can change | with a new root the fingerprint changes and a client trusting only the new root verifies |
+| The cap | past 24 cached names a new name is refused and counted, and a cached name still works |
 
-Not covered here: overload.
+Not covered here: overload, the rate limit (the unit tests cover it).
 
 ### Node status against a real API server
 
@@ -273,7 +244,7 @@ Not covered here: overload.
 
 | Behaviour | What the test checks |
 |---|---|
-| The writer creates and updates the object | as the node controller's account, the first tick creates the object with an owner reference to the Node, and a changed host count updates the status and moves the resource version |
+| The writer creates and updates the object | as the node controller's account, the first tick creates the object with an owner reference to the Node, and a changed name count updates the status and moves the resource version |
 | Other accounts are refused | an account with no binding gets `Forbidden` on create, `UpdateStatus` and `Update`, and the stored status is unchanged |
 | The account has no more than it needs | the node controller's account gets `Forbidden` on `Update` of the object itself |
 

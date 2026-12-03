@@ -70,6 +70,9 @@ func (r Record) C7() record.Record {
 	if r.ModelUnreadable {
 		g["model_unreadable"] = true
 	}
+	if r.HostUnverified {
+		g["host_unverified"] = true
+	}
 	if id := r.Identity; id != nil {
 		g["binding_id"] = int(id.BindingID)
 		g["cgroup_id"] = int64(id.CgroupID) //nolint:gosec // an id, carried as is

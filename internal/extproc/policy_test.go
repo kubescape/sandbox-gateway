@@ -45,8 +45,7 @@ func (f *fakePolicies) LostSince() time.Time {
 // section is a cached policy that decrypts api.anthropic.com.
 func section(uid string, gen int64) plugin.PolicySection {
 	return plugin.PolicySection{Ref: plugin.PolicyRef{UID: uid, Generation: gen}, Mode: "enforce",
-		HTTP: v1alpha1.HTTPSection{OnUnavailable: v1alpha1.HTTPUnavailableDeny,
-			Decrypt: &v1alpha1.HTTPDecrypt{ExactHosts: []string{"api.anthropic.com"}}}}
+		HTTP: v1alpha1.HTTPSection{OnUnavailable: v1alpha1.HTTPUnavailableDeny}}
 }
 
 func policies(sections ...plugin.PolicySection) *fakePolicies {
@@ -217,21 +216,14 @@ func TestPostureComesFromBindings(t *testing.T) {
 	}
 }
 
-func TestHostOutsideDecryptListFails(t *testing.T) {
+// Every TLS connection is decrypted, so any host goes to the evaluator.
+func TestAnyHostIsEvaluated(t *testing.T) {
 	f := allowAll()
 	_, h := start(t, Config{Evaluator: f, Policies: policies(section("uid-a", 4))})
-	if body, blocked := oneRequest(t, h, "api.openai.com"); !blocked || body != frameworkBody {
-		t.Fatalf("blocked=%v body=%s", blocked, body)
+	if _, blocked := oneRequest(t, h, "example.org"); blocked {
+		t.Fatal("a host no policy names was blocked")
 	}
-	if c, e, _, _ := f.counts(); c+e != 0 {
-		t.Fatalf("the evaluator was called: classify %d, evaluate %d", c, e)
-	}
-	if rec := h.waitRecords(t, 1)[0]; rec.Verdict.Rule != RuleHostNotDecrypted || rec.Ended != "denied" {
-		t.Fatalf("record: %+v", rec)
-	}
-	// Without an evaluator the guard still runs (decision 4).
-	_, h = start(t, Config{Policies: policies(section("uid-a", 4))})
-	if _, blocked := oneRequest(t, h, "api.openai.com"); !blocked {
-		t.Fatal("no evaluator: the guard did not run")
+	if _, e, _, _ := f.counts(); e == 0 {
+		t.Fatal("the evaluator was not called")
 	}
 }

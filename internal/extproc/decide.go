@@ -1,33 +1,22 @@
 package extproc
 
 import (
-	"net"
-	"strings"
-
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
-// Framework rules from the decision table.
-const (
-	// RuleNoCachedPolicy blocks a deny pod none of whose covering policies is
-	// in the cache: there is nothing to evaluate it against.
-	RuleNoCachedPolicy = "framework.no-cached-policy"
-	// RuleHostNotDecrypted blocks a request to a host no covering policy
-	// decrypts: the gateway decrypted traffic it should have passed through.
-	RuleHostNotDecrypted = "framework.host-not-decrypted"
-)
+// RuleNoCachedPolicy blocks a deny pod none of whose covering policies is in
+// the cache: there is nothing to evaluate it against.
+const RuleNoCachedPolicy = "framework.no-cached-policy"
 
 // input is what the decision table looks at for one request.
 type input struct {
-	HasEvaluator      bool
-	Posture           string // from the bindings table
-	Sections          int    // covering policies found in the cache
-	Unresolved        int    // references missing from the cache or at another generation
-	Stale             bool   // the staleness tracker's answer
-	HostInDecryptList bool
-	Verdict           plugin.Verdict // zero before Evaluate
+	HasEvaluator bool
+	Posture      string         // from the bindings table
+	Sections     int            // covering policies found in the cache
+	Unresolved   int            // references missing from the cache or at another generation
+	Stale        bool           // the staleness tracker's answer
+	Verdict      plugin.Verdict // zero before Evaluate
 }
 
 // outcome is the table's answer.
@@ -47,10 +36,6 @@ func decide(in input) outcome {
 		return outcome{Block: true, Degraded: true, Rule: RuleNoCachedPolicy}
 	case in.Sections == 0:
 		return outcome{Degraded: true}
-	case !in.HostInDecryptList && (!in.Stale || deny):
-		return outcome{Block: true, Degraded: in.Stale, Rule: RuleHostNotDecrypted}
-	case !in.HostInDecryptList:
-		return outcome{Degraded: true}
 	case !in.HasEvaluator:
 		return outcome{Degraded: in.Stale}
 	}
@@ -66,46 +51,4 @@ func decide(in input) outcome {
 		}
 	}
 	return outcome{CallEvaluate: true, Degraded: in.Stale, Rule: v.Rule}
-}
-
-// inDecryptList reports whether host is in the decrypt list of the cached
-// sections: the union of their exact hosts and the names their host patterns
-// match, minus their passthrough hosts.
-func inDecryptList(sections []plugin.PolicySection, host string) bool {
-	host = normalizeHost(host)
-	in := false
-	for _, s := range sections {
-		d := s.HTTP.Decrypt
-		if d == nil {
-			continue
-		}
-		for _, p := range d.Passthrough {
-			if matchHost(p, host) {
-				return false
-			}
-		}
-		for _, h := range d.ExactHosts {
-			in = in || normalizeHost(h) == host
-		}
-		for _, p := range d.HostPatterns {
-			in = in || hostset.Match(p, host)
-		}
-	}
-	return in
-}
-
-// matchHost matches a passthrough entry, which can be a name or a pattern.
-func matchHost(entry, host string) bool {
-	if strings.Contains(entry, "*") {
-		return hostset.Match(entry, host)
-	}
-	return normalizeHost(entry) == host
-}
-
-// normalizeHost drops a port and a trailing dot, and lowers the case.
-func normalizeHost(h string) string {
-	if host, _, err := net.SplitHostPort(h); err == nil {
-		h = host
-	}
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
 }

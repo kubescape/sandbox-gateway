@@ -66,7 +66,6 @@ spec:
   mode: enforce
   http:
     default: {llm: allow, mcp: allow, other: allow}
-    decrypt: {exactHosts: [api.anthropic.com]}
 ---
 # Created and pinned once, as node-agent would; both gateway generations open them.
 apiVersion: v1

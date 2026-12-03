@@ -2,19 +2,19 @@
 # One streamed call through Envoy to the mock provider.
 # Pass: the client, trusting only the gateway CA, reads the whole stream (end_turn), and the
 # processor's transaction record shows it parsed the same stream and named the pod. The
-# processor runs a test evaluator: a request for "denied-model" gets its 403. Its policy
-# objects come from policies.yaml; a request to a decrypted host they do not list is refused. Refusals
-# checked too: a Host header that is not the decrypted name, a passthrough connection
-# with no recorded destination, and a connection that is not in the connection table. A client
-# must not be able to choose the address the processor looks it up by, with an
-# X-Forwarded-For header or a PROXY protocol header. The shipped processor image must
-# refuse to start without the kernel tables.
+# processor runs a test evaluator: a request for "denied-model" gets its 403. Refusals
+# checked too: a source that is no pod on the node, a connection with no recorded
+# destination, and a connection that is not in the connection table. A client must not be
+# able to choose the address the processor looks it up by, with an X-Forwarded-For header
+# or a PROXY protocol header. The shipped processor image must refuse to start without the
+# kernel tables.
 #
-# The node controller's rules are watched too: a pod is decrypted only for its own names, a
-# passthrough connection goes to its original destination, the health listener's three
-# paths, an SNI flood, chains added and removed under live connections with a cap of
-# three names, leaf renewal, a node controller restart under a live connection, an SDS
-# outage, and a change of root.
+# The node controller's rules are watched too: a leaf minted on demand for any SNI over
+# ADS; a refused name, an IP-literal SNI and a ClientHello with no SNI failing at once; a
+# handshake whose leaf never comes bounded by transport_socket_connect_timeout; the plain
+# HTTP and L4 chains to the original destination; the health listener's three paths; leaf
+# renewal; a node controller restart under a live connection; a node controller outage; a
+# change of root; and the name cap.
 #
 # SDK=1 runs the SDK job instead: the processor removes the first tool or
 # function call of each response (-remove-first-tool), and the Python and Node
@@ -85,17 +85,22 @@ started=$(date +%s)
 
 # Helpers for the checks below. Each prints httpget's result line: "<status> <body>".
 result() { grep -E '^[0-9]{3} ' | tail -1 || true; }
-# The node controller's debug stats: host set, names, counters.
+# The node controller's debug stats: names, ADS counters, listeners.
 # Asked from sock-probe, which has no fixed address: the client containers do, and only
 # one container can hold an address at a time, so nothing else may run as "client" while
 # a held connection is open from it.
 ncstats() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget http://node-controller:9101/stats 2>&1 | result; }
 # Envoy stats by filter, over its admin socket.
 envoystat() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget -unix /run/sandbox-gateway/envoy-admin.sock "http://admin/stats?filter=$1" 2>&1 | grep -v Container || true; }
-# A DNS sighting, posted the way node-agent will.
-sight() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget -unix /run/kubescape-sandbox/gateway.sock -post "{\"name\":\"$1\",\"addresses\":[\"172.30.0.30\"],\"bindingIds\":[1]}" http://gateway/v1/sightings 2>&1 | result; }
 # Waits until the node controller's stats match a pattern, up to 60 seconds.
 until_stats() { for _ in $(seq 1 60); do ncstats | grep -Eq "$1" && return 0; sleep 1; done; echo "timed out waiting for: $1"; ncstats; return 1; }
+# A raw probe from a client container: rawconn's line, "<outcome> <ms> <bytes>".
+raw() { local svc=$1; shift; "${COMPOSE[@]}" run --rm -T --no-deps "$svc" rawconn --addr envoy:18443 "$@" 2>&1 | grep -E '^(serverhello|alert|closed|timeout)' || true; }
+# The last Envoy log line of a kind that matches a pattern, waiting for it: a connection
+# is logged when it closes, which can trail the client's exit.
+envoylog() { for _ in $(seq 1 20); do "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep "\"kind\":\"$1\"" | grep -E "$2" | tail -1 > "generated/$3" || true; [ -s "generated/$3" ] && break; sleep 1; done; cat "generated/$3"; }
+# Milliseconds field of a rawconn line.
+ms() { echo "$1" | awk '{print $2}'; }
 echo "--- envoy version"
 "${COMPOSE[@]}" exec -T envoy envoy --version | grep -F "/${ENVOY_VERSION#v}/"
 
@@ -121,20 +126,77 @@ if grep -q '"request_position"' generated/record.json generated/http1-records.js
   echo "FAIL: a record has a request_position"; exit 1
 fi
 
-echo "--- a pod is decrypted only for the hosts its own policy names"
-# other-pod's policy names api.openai.com. It is decrypted for that host: the leaf is the
-# gateway's. (The 403 is the processor's decrypt-list guard, which knows only it-pod.)
-"${COMPOSE[@]}" run --rm -T client-other streamcheck --addr envoy:18443 --ca /certs/ca.crt \
-  --host api.openai.com --expect-status 403 --wait 0 | tee generated/other-decrypted.json
-grep -q '"leaf_issuer":"Kubescape Sandbox Gateway' generated/other-decrypted.json
-# It asks for api.anthropic.com, which only it-pod's policy names. It must be passed
-# through: the certificate it sees is the mock's own, not a gateway leaf.
-if out=$("${COMPOSE[@]}" run --rm -T client-other streamcheck --addr envoy:18443 --ca /certs/ca.crt \
-    --host api.anthropic.com --wait 0 2>&1); then
-  echo "FAIL: other-pod was decrypted for a host only another pod's policy names"; exit 1
+echo "--- any SNI is decrypted with a leaf minted on demand"
+minted_before=$(ncstats | grep -Eo '"Minted":[0-9]+' | grep -Eo '[0-9]+')
+"${COMPOSE[@]}" run --rm -T client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
+  --host "any-$RANDOM.example.org" --wait 0 | tee generated/any-sni.json
+grep -q '"stop_reason":"end_turn"' generated/any-sni.json
+grep -q '"leaf_issuer":"Kubescape Sandbox Gateway' generated/any-sni.json
+minted_after=$(ncstats | grep -Eo '"Minted":[0-9]+' | grep -Eo '[0-9]+')
+echo "minted: $minted_before -> $minted_after"
+[ "$minted_after" -gt "$minted_before" ]
+# Wait for this request's own line; an earlier TLS line may be logged first.
+envoylog access '"sni":"any-' tls-access.json
+grep -q '"chain":"tls"' generated/tls-access.json
+
+echo "--- refused names fail the handshake at once"
+# A name under .invalid, an IP literal as SNI, and a ClientHello with no SNI (the sni
+# mapper's default). The node controller answers each with a refusal.
+for sni in "x.refused.invalid" "203.0.113.7" ""; do
+  out=$(raw client --hello --sni "$sni")
+  echo "sni=${sni:-<none>}: $out"
+  echo "$out" | grep -Eq '^(alert:[0-9]+|closed) '
+  [ "$(ms "$out")" -lt 1500 ]
+done
+# Negative control: the same probe with a plain name gets a ServerHello.
+out=$(raw client --hello --sni "ok-$RANDOM.example.org")
+echo "sni=ok: $out"
+echo "$out" | grep -q '^serverhello '
+ncstats | grep -Eo '"RefusedName":[0-9]+' | tee generated/refused-name.txt
+grep -Eq '"RefusedName":([3-9]|[1-9][0-9]+)' generated/refused-name.txt
+
+echo "--- a handshake whose leaf never comes ends at transport_socket_connect_timeout (3s)"
+"${COMPOSE[@]}" pause node-controller >/dev/null
+out=$(raw client --hello --sni "hung-$RANDOM.example.org")
+"${COMPOSE[@]}" unpause node-controller >/dev/null
+echo "$out"
+echo "$out" | grep -Eq '^(alert:[0-9]+|closed) '
+[ "$(ms "$out")" -ge 2500 ] && [ "$(ms "$out")" -lt 8000 ]
+
+echo "--- plain HTTP goes through the HTTP chain to the original destination"
+# other-pod's connections were going to the mock's plain HTTP port.
+"${COMPOSE[@]}" run --rm -T --no-deps client-other httpget http://envoy:18443/v1/plain-check 2>&1 | result | tee generated/plain.txt
+grep -Eq '^[0-9]{3} ' generated/plain.txt
+envoylog access '"chain":"http"' http-access.json
+grep -q '"upstream_host":"172.30.0.30:8080"' generated/http-access.json
+grep -q '"path":"/v1/plain-check"' generated/http-access.json
+sleep 1
+"${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep -q 'plain-check'
+
+echo "--- bytes that are neither TLS nor HTTP go through the L4 chain"
+out=$(raw client --send 'SSH-2.0-integration\r\n')
+echo "$out"
+envoylog l4 '"downstream":"172.30.0.21' l4-immediate.json
+grep -q '"chain":"l4"' generated/l4-immediate.json
+grep -q '"upstream_host":"172.30.0.30:443"' generated/l4-immediate.json
+echo "--- a client that sends nothing in time goes to L4 after the listener filter timeout"
+"${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -c '"kind":"l4"' > generated/l4-count.txt || true
+out=$(raw client --delay 1500ms --send 'PING\r\n')
+echo "$out"
+for _ in $(seq 1 20); do
+  n=$("${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -c '"kind":"l4"' || true)
+  [ "$n" -gt "$(cat generated/l4-count.txt)" ] && break
+  sleep 1
+done
+[ "$n" -gt "$(cat generated/l4-count.txt)" ]
+
+echo "--- a connection with no recorded destination is not forwarded"
+out=$(raw client-noentry --send 'PING\r\n')
+echo "$out"
+envoylog l4 '"downstream":"172.30.0.24' l4-noentry.json
+if grep -q '"upstream_host":"172.30.0.30' generated/l4-noentry.json; then
+  echo "FAIL: a connection with no entry in the connection table was forwarded"; exit 1
 fi
-echo "$out" | tail -1
-echo "$out" | grep -q 'certificate is valid for mock-internal'
 
 echo "--- a source that is no pod on the node gets no chain"
 if out=$("${COMPOSE[@]}" run --rm -T client-unknown streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 0 2>&1); then
@@ -170,49 +232,6 @@ sleep 1
 grep -q '"rule":"it.denied-model"' generated/denied-record.json
 grep -q '"ended":"denied"' generated/denied-record.json
 
-echo "--- a decrypted host that no policy decrypts is refused by the decrypt-list guard"
-"${COMPOSE[@]}" run --rm -T client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
-  --host api.openai.com --expect-status 403 --wait 0 | tee generated/not-decrypted.json
-grep -q 'request blocked by the gateway' generated/not-decrypted.json
-sleep 1
-"${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | tail -1 | tee generated/not-decrypted-record.json
-grep -q '"rule":"framework.host-not-decrypted"' generated/not-decrypted-record.json
-
-echo "--- a Host header that differs from the decrypted name is refused"
-# The decrypt-list guard refuses it at the request headers, before Envoy's router would
-# answer 404: no policy decrypts the name the Host header gives.
-"${COMPOSE[@]}" run --rm -T client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
-  --host-header attacker.example --expect-status 403 --wait 0
-sleep 1
-"${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | tail -1 | tee generated/host-header.json
-grep -q '"authority":"attacker.example"' generated/host-header.json
-grep -q '"rule":"framework.host-not-decrypted"' generated/host-header.json
-
-echo "--- a passthrough connection goes to its original destination, whatever the SNI"
-# The name resolves to loopback and to nothing the mock serves. The connection must still
-# land on the mock, where the connection table says this pod was going.
-if out=$("${COMPOSE[@]}" run --rm -T client streamcheck --addr envoy:18443 --ca /certs/ca.crt --host localhost --wait 0 2>&1); then
-  echo "FAIL: a passthrough connection was served a certificate the client trusts"; exit 1
-fi
-echo "$out" | tail -1
-echo "$out" | grep -q 'certificate is valid for mock-internal'
-# Envoy logs a passthrough connection when it closes, which can trail the client's exit.
-for _ in $(seq 1 20); do
-  "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"passthrough"' | grep '"sni":"localhost"' | tail -1 > generated/passthrough.json || true
-  [ -s generated/passthrough.json ] && break
-  sleep 1
-done
-cat generated/passthrough.json
-grep -q '"upstream_host":"172.30.0.30:443"' generated/passthrough.json
-grep -q '"orig_dst":"172.30.0.30:443"' generated/passthrough.json
-
-echo "--- a passthrough connection with no recorded destination is reset"
-if out=$("${COMPOSE[@]}" run --rm -T client-noentry streamcheck --addr envoy:18443 --ca /certs/ca.crt --host pypi.org --wait 0 2>&1); then
-  echo "FAIL: a connection with no entry in the connection table was forwarded"; exit 1
-fi
-echo "$out" | tail -1
-echo "$out" | grep -Eq 'connection reset|EOF'
-
 echo "--- the address the processor sees is the socket's, whatever the client claims"
 forged=198.51.100.77
 "${COMPOSE[@]}" run --rm -T client streamcheck --addr envoy:18443 --ca /certs/ca.crt --x-forwarded-for "$forged" >/dev/null
@@ -242,76 +261,6 @@ fi
 echo "$out" | tail -1
 echo "$out" | grep -q 'open the connection tables'
 
-echo "--- a 1,500-name SNI flood mints nothing"
-before=$(ncstats)
-mem_before=$(envoystat '^server.memory_allocated$' | grep -Eo '[0-9]+$' | tail -1)
-"${COMPOSE[@]}" run --rm -T --no-deps client sniflood --target envoy:18443 --n 1500 --c 16 --domain flood.anthropic.com \
-  --envoy-admin http://unused.invalid --sds-debug http://node-controller:9101 > generated/flood.json 2>generated/flood.log
-tail -1 generated/flood.log
-after=$(ncstats)
-mem_after=$(envoystat '^server.memory_allocated$' | grep -Eo '[0-9]+$' | tail -1)
-field() { echo "$1" | grep -Eo "$2" | head -1; }
-# No leaf, no chain and no name came from an SNI.
-[ "$(field "$before" '"leaves":[0-9]+')" = "$(field "$after" '"leaves":[0-9]+')" ]
-[ "$(field "$before" '"names":\[[^]]*\]')" = "$(field "$after" '"names":\[[^]]*\]')" ]
-[ "$(field "$before" '"pushes":[0-9]+')" = "$(field "$after" '"pushes":[0-9]+')" ]
-echo "envoy memory_allocated: $mem_before -> $mem_after bytes"
-[ $((mem_after - mem_before)) -lt $((32 * 1024 * 1024)) ]
-
-echo "--- adding a chain does not drain a live connection"
-"${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt --host api.anthropic.com --hold 12s > generated/hold-add.txt 2>/dev/null &
-hold=$!
-sleep 3
-sight a.learned.example.com | tee generated/sight-a.txt
-grep -q '^200 {"changed":true}' generated/sight-a.txt
-until_stats '"names":\[[^]]*"a\.learned\.example\.com"'
-wait "$hold" || true
-cat generated/hold-add.txt
-grep -q '^alive ' generated/hold-add.txt
-# The new chain is live: it-pod is decrypted for the learned name (the 403 is the
-# processor's guard, whose own policy file does not list it).
-"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
-  --host a.learned.example.com --expect-status 403 --wait 20s | tee generated/learned-a.json
-grep -q '"leaf_issuer":"Kubescape Sandbox Gateway' generated/learned-a.json
-# other-pod's policy has no such pattern: for it the name is passed through.
-if out=$("${COMPOSE[@]}" run --rm -T --no-deps client-other streamcheck --addr envoy:18443 --ca /certs/ca.crt --host a.learned.example.com --wait 0 2>&1); then
-  echo "FAIL: a learned name was decrypted for a pod whose policy has no pattern for it"; exit 1
-fi
-echo "$out" | grep -q 'certificate is valid for mock-internal'
-envoystat 'listener_manager.(listener_in_place_updated|total_filter_chains_draining|total_listeners_draining)$' | tee generated/listener-stats.txt
-grep -Eq 'listener_in_place_updated: [1-9]' generated/listener-stats.txt
-grep -q 'total_listeners_draining: 0' generated/listener-stats.txt
-
-echo "--- a busy chain is kept: the cap is full and the only learned name has a connection"
-"${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt --host a.learned.example.com --hold 16s > generated/hold-busy.txt 2>/dev/null &
-hold=$!
-sleep 3
-sight b.learned.example.com | tee generated/sight-b.txt
-grep -q '^200 {"changed":false}' generated/sight-b.txt
-sleep 8 # more than one reconcile
-ncstats | tee generated/busy-stats.txt
-grep -Eq '"names":\[[^]]*"a\.learned\.example\.com"' generated/busy-stats.txt
-if grep -q '"b\.learned\.example\.com"' generated/busy-stats.txt; then echo "FAIL: the cap of three was exceeded"; exit 1; fi
-grep -q '"OverCap":1' generated/busy-stats.txt
-grep -q '"Evictions":0' generated/busy-stats.txt
-wait "$hold" || true
-cat generated/hold-busy.txt
-grep -q '^alive ' generated/hold-busy.txt
-
-echo "--- an idle chain is removed, and the waiting name takes its place"
-until_stats '"names":\[[^]]*"b\.learned\.example\.com"'
-ncstats | tee generated/evicted-stats.txt
-if grep -q '"a\.learned\.example\.com"' generated/evicted-stats.txt; then echo "FAIL: the evicted name is still in the set"; exit 1; fi
-grep -q '"Evictions":1' generated/evicted-stats.txt
-grep -q '"OverCap":0' generated/evicted-stats.txt
-"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
-  --host b.learned.example.com --expect-status 403 --wait 20s | grep -q '"leaf_issuer":"Kubescape Sandbox Gateway'
-# The evicted name's chain is gone: it is passed through again.
-if out=$("${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --host a.learned.example.com --wait 0 2>&1); then
-  echo "FAIL: an evicted name is still decrypted"; exit 1
-fi
-echo "$out" | grep -q 'certificate is valid for mock-internal'
-
 echo "--- a renewed leaf is served without a restart, and decryptValidUntil moves with it"
 # Leaves live 40 seconds here. Past that, the first leaf of every name has expired.
 elapsed=$(( $(date +%s) - started ))
@@ -321,35 +270,23 @@ first=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs.txt)
 later=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs-later.txt)
 echo "$first -> $later"
 [ -n "$later" ] && [ "$first" != "$later" ]
-"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 30s | tail -1 | grep -q '"stop_reason":"end_turn"'
 ncstats | grep -Eo '"renewed":[0-9]+' | tee generated/renewed.txt
 grep -Eq '"renewed":[1-9]' generated/renewed.txt
 
-echo "--- a node controller restart keeps the chains Envoy holds, and the connections on them"
-# b.learned.example.com was learned from a sighting. The new process never sees that
-# sighting; it has to take the chain back from Envoy before it publishes anything.
-# Envoy keeps a removed chain on its draining count for the whole drain time, so the
-# check is that the restart adds none, not that the count is zero.
-draining() { envoystat 'listener_manager.total_filter_chains_draining$' | grep -Eo '[0-9]+$' | tail -1; }
-draining_before=$(draining)
-"${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt --host b.learned.example.com --hold 20s > generated/hold-restart.txt 2>/dev/null &
+echo "--- a node controller restart keeps the connections Envoy holds, and adopts its names"
+"${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt --host api.anthropic.com --hold 15s > generated/hold-restart.txt 2>/dev/null &
 hold=$!
 sleep 3
 "${COMPOSE[@]}" stop node-controller >/dev/null 2>&1
 "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
-until_stats '"lds":\{"acked":"[0-9a-f]+"'
-ncstats | tee generated/restart-stats.txt
-grep -Eq '"names":\[[^]]*"b\.learned\.example\.com"' generated/restart-stats.txt
-"${COMPOSE[@]}" logs --no-color --no-log-prefix node-controller | grep -q 'adopted the chains Envoy already holds'
-draining_after=$(draining)
-echo "filter chains draining: $draining_before -> $draining_after"
-[ -n "$draining_after" ] && [ "$draining_after" -le "$draining_before" ]
+until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+# The names Envoy held come back in initial_resource_versions, with no handshake needed.
+until_stats '"Cached":[1-9]'
 wait "$hold" || true
 cat generated/hold-restart.txt
 grep -q '^alive ' generated/hold-restart.txt
-# The adopted chain is still mapped to the pod whose pattern covers it.
-"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
-  --host b.learned.example.com --expect-status 403 --wait 20s | grep -q '"leaf_issuer":"Kubescape Sandbox Gateway'
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 20s | tail -1 | grep -q '"stop_reason":"end_turn"'
 
 echo "--- one process down fails its own health path and not the other two"
 "${COMPOSE[@]}" stop processor >/dev/null 2>&1
@@ -364,7 +301,7 @@ grep -q '^503' generated/health-certs-down.txt
 health client /healthz/envoy | grep -q '^200 ok'
 for _ in $(seq 1 20); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
 health client /healthz/processor | grep -q '^200 '
-# With the SDS server down a call still works: Envoy holds the leaf, no handshake waits on SDS.
+# With the node controller down a cached name still works: Envoy holds the leaf.
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
 
 echo "--- an Envoy that starts while the node controller is down opens no listener"
@@ -382,7 +319,6 @@ echo "$out" | grep -q '^000 ' # no HTTP answer: nothing listens on the health po
 "${COMPOSE[@]}" start node-controller >/dev/null 2>&1
 for _ in $(seq 1 30); do health client /healthz/envoy | grep -q '^200 ok' && break; sleep 1; done
 health client /healthz/envoy | grep -q '^200 ok'
-# The redirect listener is back with it: a decrypted call works again.
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 30s | tail -1 | grep -q '"stop_reason":"end_turn"'
 
 echo "--- rootFingerprint changes when the intermediate moves to a new root"
@@ -396,6 +332,16 @@ echo "$fp_before -> $fp_after"
 [ -n "$fp_after" ] && [ "$fp_before" != "$fp_after" ]
 # Envoy now serves leaves under the new root: a client that trusts only the new one verifies.
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 30s | tail -1 | grep -q '"stop_reason":"end_turn"'
+
+echo "--- past the name cap a new name is refused and counted; cached names keep working"
+raw client --hello --sni "cap-%d.example.org" --count 30 > generated/cap.txt
+sort generated/cap.txt | awk '{print $1}' | uniq -c
+grep -q '^serverhello ' generated/cap.txt
+grep -Eq '^(alert:[0-9]+|closed) ' generated/cap.txt
+ncstats | tee generated/cap-stats.txt
+grep -Eq '"RefusedOverCap":[1-9]' generated/cap-stats.txt
+grep -q '"Cached":24' generated/cap-stats.txt
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
 
 echo "--- envoy access log"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"access"' | tail -1

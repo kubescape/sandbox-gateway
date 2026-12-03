@@ -108,8 +108,8 @@ type Config struct {
 	Lookup LookupFunc
 	// Policies is the policy source (contract C11): the http sections of the
 	// objects a workload's lookup names. nil turns the policy stage off: no
-	// sections, nothing degraded, no decrypt-list guard. Only tests leave it
-	// nil; the processor always sets it.
+	// sections and nothing degraded. Only tests leave it nil; the processor
+	// always sets it.
 	Policies PolicySource
 	// Stale decides when a workload's policy is too old to trust. nil means a
 	// tracker with DefaultStaleAfter.
@@ -125,6 +125,9 @@ type Config struct {
 	Exporter capture.Exporter
 	Emit     func(Record) // called once per transaction; default logs JSON
 	Log      *slog.Logger
+	// Resolve looks up a plain HTTP request's Host for the destination check;
+	// nil uses the system resolver. Results are cached for 30s.
+	Resolve ResolveFunc
 }
 
 // DefaultStaleAfter is how long a workload's policy may go without a source
@@ -187,8 +190,11 @@ type Record struct {
 	Model    string `json:"model,omitempty"`
 	// ModelUnreadable: the request to a model provider carries a model that
 	// could not be read, such as one in an encoded body.
-	ModelUnreadable bool     `json:"model_unreadable,omitempty"`
-	Verdict         *Verdict `json:"verdict,omitempty"`
+	ModelUnreadable bool `json:"model_unreadable,omitempty"`
+	// HostUnverified: Host is not the SNI, or the original destination is not
+	// among the addresses Host resolves to. Such a host satisfies no allow.
+	HostUnverified bool     `json:"host_unverified,omitempty"`
+	Verdict        *Verdict `json:"verdict,omitempty"`
 	// WouldDeny is a deny verdict in audit mode: the request passed.
 	WouldDeny bool `json:"would_deny,omitempty"`
 	// Degraded marks a request decided without a full evaluation.
@@ -247,6 +253,7 @@ type Server struct {
 	extprocv3.UnimplementedExternalProcessorServer
 	cfg     Config
 	calls   *calls
+	hosts   *hostCache
 	feeders atomic.Int64 // goroutines writing a request chunk to the evaluator
 	// degraded counts the transactions decided with a degraded decision.
 	degraded atomic.Int64
@@ -277,7 +284,7 @@ func New(cfg Config) *Server {
 	if cfg.Stale == nil {
 		cfg.Stale = stale.New(DefaultStaleAfter, time.Now)
 	}
-	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls)}
+	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls), hosts: newHostCache(cfg.Resolve, nil)}
 }
 
 // budget bounds one evaluator call or one write of the body to it.
@@ -582,15 +589,20 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if strings.EqualFold(h["upgrade"], "websocket") {
 			t.rec.WebSocket = &WSStats{}
 		}
+		var sni, destination string
 		if a := req.GetAttributes()["envoy.filters.http.ext_proc"]; a != nil {
 			f := a.GetFields()
 			t.rec.Downstream = f["source.address"].GetStringValue()
 			t.rec.Protocol = f["request.protocol"].GetStringValue()
+			sni = f["connection.requested_server_name"].GetStringValue()
+			destination = f["destination.address"].GetStringValue()
 		}
 		if reason := s.identify(stream.Context(), t); reason != "" {
 			t.rec.Ended, t.rec.RejectReason = "rejected", reason
 			return reject(reason), nil
 		}
+		// Only an attributed connection may cost a DNS lookup.
+		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)
 		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
 		if v.RequestHeaders.GetEndOfStream() {
 			t.reqEOSAt = time.Now()
@@ -603,8 +615,8 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			DynamicMetadata: auditMetadata(identityFields(t.rec.Identity))}
 		pre := s.policyStage(t)
 		if pre.Block {
-			// Known before any body: a host no policy decrypts (decision 5),
-			// or a deny pod with nothing cached. Refused at the headers, so
+			// Known before any body: a deny pod with nothing cached.
+			// Refused at the headers, so
 			// none of the request reaches the provider. The provider is not
 			// known yet, so the answer is the framework's own 403. Nothing
 			// is captured.
