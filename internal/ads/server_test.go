@@ -170,7 +170,7 @@ func (e *envoy) next(typ string, wait time.Duration) *discoveryv3.DeltaDiscovery
 func TestEveryAskIsAnswered(t *testing.T) {
 	r := newRig(t, MinterConfig{Cap: 3, Rate: 5, Burst: 2, MaxDelay: 250 * time.Millisecond})
 	e := r.connect(t)
-	names := []string{DefaultName, "ip-10-0-0-1.nosni.invalid"}
+	names := []string{DefaultName, "ip-10-0-0-1.nosni.invalid", "10.0.0.1"}
 	for _, n := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 		names = append(names, n+".example.com")
 	}
@@ -191,7 +191,7 @@ func TestEveryAskIsAnswered(t *testing.T) {
 			leaves++
 		}
 	}
-	if leaves != 3 || !got[DefaultName].refused || !got["ip-10-0-0-1.nosni.invalid"].refused {
+	if leaves != 3 || !got[DefaultName].refused || !got["ip-10-0-0-1.nosni.invalid"].refused || !got["10.0.0.1"].refused {
 		t.Fatalf("leaves = %d, default refused %v", leaves, got[DefaultName].refused)
 	}
 }

@@ -116,7 +116,7 @@ Overload settings are not configured yet. Envoy's global request shedding also a
 
 `internal/ads.Minter` decides which names get a leaf.
 
-- **Any SNI.** A name is minted if it is a hostname or an IP literal, outside the reserved `.invalid` domain. That keeps the no-SNI default and the synthetic namespace the listener filter will use (`*.nosni.invalid`) out of reach of the SNI path. An IP literal gets an IP SAN, since clients check an IP against an IP SAN only. A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
+- **Any SNI.** A name is minted if it is a hostname outside the reserved `.invalid` domain. That keeps the no-SNI default and the synthetic namespace the listener filter will use (`*.nosni.invalid`) out of reach of the SNI path. An IP literal sent as SNI is refused: leaves with an IP SAN come only from the SNI-less path. (`ca.Authority` mints an IP SAN for an IP name, for that path.) A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
 - **Cap.** At most 5000 names are cached (`-name-cap`), new names in flight included. A new name past the cap is refused and counted in `refusedOverCap`; cached names keep working.
 - **Global mint rate limit.** New names take a token from one node-wide bucket: 100 per second (`-mint-rate`), burst 50 (`-mint-burst`). A name that finds no token waits for one, up to 1.5 s (`-mint-max-delay`). One whose wait would be longer is refused at once, without waiting first. Both the delayed and the refused names count in `mintRateLimited`. Cached names, renewals and adopted names never take a token. The ask is one SNI with no pod, so the limit cannot be per pod: one pod can use up the node's budget, and new names then fail their handshake for every pod on the node while cached names keep working.
 - **One mint per name.** Concurrent asks for the same new name share one mint.
@@ -208,7 +208,7 @@ Pods the view leaves out:
 
 | Rule | Check |
 |---|---|
-| Every ask is answered | ten names at once under a cap of 3 and a rate limit: each gets a leaf or a refusal; the no-SNI default and a `.invalid` name are refused. Negative control: with a leaf source that never returns, the same collector reports silence |
+| Every ask is answered | eleven names at once under a cap of 3 and a rate limit: each gets a leaf or a refusal; the no-SNI default, a `.invalid` name and an IP literal are refused. Negative control: with a leaf source that never returns, the same collector reports silence |
 | The rate limit delays, then refuses | with one token left, one name gets its leaf after the wait and the next is refused at once, without waiting. Negative control: with no limit all three are minted at once |
 | The cap refuses and counts | a name past the cap is refused and counted, and refused again when asked again; cached names keep working. Negative control: once a name goes idle the slot frees and the new name is minted |
 | Idle release | an idle name goes out in `removed_resources`, a touched one stays, and a released name asked again gets a new leaf |

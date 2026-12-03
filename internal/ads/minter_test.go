@@ -108,14 +108,23 @@ func TestMintsAnyHostnameOnceAndCachesIt(t *testing.T) {
 	}
 }
 
-func TestAnIPLiteralGetsAnIPSAN(t *testing.T) {
-	m, _ := newTestMinter(t, newClock(), MinterConfig{})
-	l, err := m.Get(context.Background(), "203.0.113.7")
+func TestAnIPLiteralSNIIsRefused(t *testing.T) {
+	m, a := newTestMinter(t, newClock(), MinterConfig{})
+	for _, ip := range []string{"203.0.113.7", "2001:db8::1"} {
+		if _, err := m.Get(context.Background(), ip); !errors.Is(err, ErrRefusedName) {
+			t.Fatalf("%s: err = %v, want a refusal", ip, err)
+		}
+	}
+	if len(a.Held()) != 0 || m.Counts().Cached != 0 {
+		t.Fatal("a refused IP literal left a leaf behind")
+	}
+	// Negative control: the authority itself still mints an IP SAN, for the
+	// SNI-less path; only the SNI path refuses.
+	l, err := a.Leaf("203.0.113.7")
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := leafCert(t, l)
-	if len(c.IPAddresses) != 1 || c.IPAddresses[0].String() != "203.0.113.7" || len(c.DNSNames) != 0 {
+	if c := leafCert(t, l); len(c.IPAddresses) != 1 || c.IPAddresses[0].String() != "203.0.113.7" || len(c.DNSNames) != 0 {
 		t.Fatalf("IP SANs %v, DNS SANs %v", c.IPAddresses, c.DNSNames)
 	}
 }
