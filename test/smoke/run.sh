@@ -83,7 +83,7 @@ for _ in $(seq 120); do
 done
 echo "$got"
 case "$got" in 200*) ;; *) echo "FAIL: want 200 after the sync"; exit 1 ;; esac
-echo "$got" | grep -q '"evaluator":"available"'
+echo "$got" | grep -q '"evaluator":"unavailable"'
 
 echo "--- the same image without the maps does not start"
 "${KUBECTL[@]}" -n smoke wait --for=jsonpath='{.status.phase}'=Failed pod/processor-nomaps --timeout 120s

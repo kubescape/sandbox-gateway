@@ -59,7 +59,8 @@ type Nop struct{}
 
 func (Nop) Export(context.Context, Transaction) {}
 
-// Log logs one line per transaction, with no header or body content.
+// Log logs one line per transaction, with no header or body content. A nil
+// Logger means slog.Default().
 type Log struct{ Logger *slog.Logger }
 
 func (l Log) Export(ctx context.Context, tx Transaction) {
@@ -67,7 +68,11 @@ func (l Log) Export(ctx context.Context, tx Transaction) {
 	for _, f := range tx.Fragments {
 		n += len(f.Data)
 	}
-	l.Logger.DebugContext(ctx, "captured transaction", "transaction_id", tx.ID, "level", tx.Level,
+	log := l.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	log.DebugContext(ctx, "captured transaction", "transaction_id", tx.ID, "level", tx.Level,
 		"fragments", len(tx.Fragments), "bytes", n, "truncated", tx.Truncated)
 }
 

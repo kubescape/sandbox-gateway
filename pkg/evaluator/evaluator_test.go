@@ -120,7 +120,8 @@ const (
 
 func TestDesignExamplePolicy(t *testing.T) {
 	t.Parallel()
-	p := section(t, "managed", "enforce", designHTTP)
+	// The compiler writes llm: deny only when spec.mode is not enforce or a rule is in enforce.
+	p := section(t, "managed", "audit", designHTTP)
 	auditDeny := want{plugin.ActionDeny, plugin.ModeAudit, confine, "managed", true}
 	auditAllow := want{plugin.ActionAllow, plugin.ModeAudit, models, "managed", false}
 	tests := []struct {
@@ -141,9 +142,9 @@ func TestDesignExamplePolicy(t *testing.T) {
 		{"no model in an approved region", "bedrock-runtime.us-east-1.amazonaws.com", "/foundation-models", ``, auditAllow},
 		{"no model on an unapproved provider", "api.openai.com", "/v1/models", ``, auditDeny},
 		{"no model in an unapproved region", "bedrock-runtime.eu-west-1.amazonaws.com", "/foundation-models", ``, auditDeny},
-		// The default runs at spec.mode, here enforce; audit lets it through.
+		// The default runs at spec.mode; audit lets it through.
 		{"other traffic falls to the other default", "example.com", "/", ``,
-			want{plugin.ActionAllow, plugin.ModeEnforce, "default/other", "managed", false}},
+			want{plugin.ActionAllow, plugin.ModeAudit, "default/other", "managed", false}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -434,5 +435,68 @@ func TestDenyResponse(t *testing.T) {
 	status, h, body := New(nil).DenyResponse("openai", plugin.Verdict{Rule: "no-openai"})
 	if status != 403 || h.Get("Content-Type") != "application/json" || !strings.Contains(string(body), "no-openai") {
 		t.Errorf("deny response %d %v %s", status, h, body)
+	}
+}
+
+// The most limiting verdict wins across objects.
+func TestAuditDenyAgainstEnforceDefault(t *testing.T) {
+	t.Parallel()
+	strict := section(t, "a", "enforce", `default: {llm: deny, mcp: deny, other: allow}`)
+	auditDeny := section(t, "b", "audit", `
+default: {llm: allow, mcp: allow, other: allow}
+rules:
+  - {name: no-openai, target: {llm: {provider: [openai]}}, action: deny}
+`)
+	enforceDeny := section(t, "c", "enforce", `
+default: {llm: allow, mcp: allow, other: allow}
+rules:
+  - {name: no-openai-enforce, target: {llm: {provider: [openai]}}, action: deny}
+`)
+	allowOpenAI := section(t, "d", "audit", `
+default: {llm: allow, mcp: allow, other: allow}
+rules:
+  - {name: openai-ok, target: {host: [api.openai.com]}, action: allow}
+`)
+	auditDefault := section(t, "e", "audit", `default: {llm: deny, mcp: deny, other: allow}`)
+	tests := []struct {
+		name     string
+		sections []plugin.PolicySection
+		want     want
+	}{
+		{"enforce default deny beats audit deny", []plugin.PolicySection{strict, auditDeny},
+			want{plugin.ActionDeny, plugin.ModeEnforce, "default/llm", "a", false}},
+		{"the same in the other order", []plugin.PolicySection{auditDeny, strict},
+			want{plugin.ActionDeny, plugin.ModeEnforce, "default/llm", "a", false}},
+		{"audit default does not beat an audit deny rule", []plugin.PolicySection{auditDefault, auditDeny},
+			want{plugin.ActionDeny, plugin.ModeAudit, "no-openai", "b", true}},
+		{"enforce deny rule still wins", []plugin.PolicySection{strict, enforceDeny, auditDeny},
+			want{plugin.ActionDeny, plugin.ModeEnforce, "no-openai-enforce", "c", false}},
+		{"within one object too", []plugin.PolicySection{section(t, "f", "enforce", `
+default: {llm: deny, mcp: deny, other: allow}
+rules:
+  - {name: no-openai, target: {llm: {provider: [openai]}}, action: deny, mode: audit}
+`)}, want{plugin.ActionDeny, plugin.ModeEnforce, "default/llm", "f", false}},
+		{"an allow beats the defaults", []plugin.PolicySection{strict, allowOpenAI},
+			want{plugin.ActionAllow, plugin.ModeAudit, "openai-ok", "d", false}},
+		{"with an allow, the audit deny rule stands over the defaults", []plugin.PolicySection{strict, allowOpenAI, auditDeny},
+			want{plugin.ActionDeny, plugin.ModeAudit, "no-openai", "b", true}},
+	}
+	for _, tt := range tests {
+		check(t, evaluate(t, "api.openai.com", "/v1/models", ``, tt.sections...), tt.want)
+	}
+}
+
+// An object with no http section takes no part in the verdict.
+func TestNoHTTPSectionIsNotActive(t *testing.T) {
+	t.Parallel()
+	empty := plugin.PolicySection{Ref: plugin.PolicyRef{UID: "kernel-only"}, Mode: "enforce"}
+	v := evaluate(t, "example.com", "/", ``, empty)
+	if v.Action != "" || v.PolicyUID != "" {
+		t.Errorf("an object with no http section decided: %+v", v)
+	}
+	p := section(t, "p", "audit", `default: {llm: allow, mcp: allow, other: audit}`)
+	for _, order := range [][]plugin.PolicySection{{empty, p}, {p, empty}} {
+		check(t, evaluate(t, "example.com", "/", ``, order...),
+			want{plugin.ActionAllow, plugin.ModeAudit, "default/other", "p", false})
 	}
 }

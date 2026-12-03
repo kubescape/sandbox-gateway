@@ -7,8 +7,10 @@
 //		processor.Run(processor.Options{Registry: myRegistry{}, Exporter: myExporter{}})
 //	}
 //
-// An evaluator registered with plugin.Register replaces the rule evaluator.
-// cmd/processor is Main: no registry and the logging exporter.
+// The rule evaluator needs a registry; without one the build has no evaluator
+// and passes every request. An evaluator registered with plugin.Register
+// replaces the rule evaluator. cmd/processor is Main: no registry, so no
+// evaluator, and the logging exporter.
 package processor
 
 import (
@@ -34,9 +36,8 @@ import (
 
 // Options are what a build adds to the processor.
 type Options struct {
-	// Registry resolves destClass and llm targets. Without one no host is a
-	// model provider: those targets match nothing and every request falls
-	// to the other default.
+	// Registry resolves destClass and llm targets. Without one the rule
+	// evaluator is not installed and the evaluator reports unavailable.
 	Registry evaluator.Registry
 	// Exporter receives captured transactions; nil logs one line for each.
 	Exporter capture.Exporter
@@ -70,12 +71,9 @@ func Run(o Options) {
 	}
 	cfg.Conns = conns
 	cfg.Lookup = lookup.New(*lookupSocket, *lookupRefresh, time.Now).Workload
-	cfg.Evaluator = plugin.Registered()
+	cfg.Evaluator = chooseEvaluator(plugin.Registered(), o.Registry)
 	if cfg.Evaluator == nil {
-		if o.Registry == nil {
-			log.Warn("no provider registry: destClass and llm rules match nothing")
-		}
-		cfg.Evaluator = evaluator.New(o.Registry)
+		log.Warn("no provider registry: no evaluator, every request passes")
 	}
 	if *captureFile != "" {
 		c, err := readCaptureConfig(*captureFile)
@@ -119,4 +117,16 @@ func readCaptureConfig(path string) (capture.Config, error) {
 		return c, err
 	}
 	return c, json.Unmarshal(b, &c)
+}
+
+// chooseEvaluator picks a registered evaluator, else the rule evaluator when
+// there is a registry to resolve its targets, else none.
+func chooseEvaluator(registered plugin.Evaluator, r evaluator.Registry) plugin.Evaluator {
+	switch {
+	case registered != nil:
+		return registered
+	case r != nil:
+		return evaluator.New(r)
+	}
+	return nil
 }

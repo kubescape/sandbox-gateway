@@ -3,8 +3,10 @@
 //
 // The framework identifies the workload, streams the request body to the
 // evaluator, enforces the verdict it returns and writes the records. It decides
-// nothing itself. The processor uses the rule evaluator in pkg/evaluator; a
-// build may register at most one Evaluator to replace it (see Register).
+// nothing itself. The processor uses the rule evaluator in pkg/evaluator when
+// the build gives it a provider registry; a build may register at most one
+// Evaluator to replace it (see Register). With neither, every request passes
+// and the evaluator is reported unavailable.
 //
 // The declarations below are the contract as written. Additions to this
 // package must not change them.

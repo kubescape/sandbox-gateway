@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kubescape/sandbox-gateway/internal/hostset"
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -141,39 +142,17 @@ func glob(p, s string) bool {
 	return strings.HasSuffix(s, last)
 }
 
-// matchHost matches a host entry: a name, or a pattern where a leading "*."
-// is one or more labels and any other '*' stays within its label. A pattern
-// needs two literal last labels and no empty label.
+// matchHost matches a host entry: a name, or a pattern in the decrypt list's
+// syntax (internal/hostset).
 func matchHost(entry, host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.Contains(entry, "*") {
+		return hostset.Match(entry, host)
+	}
 	entry = normalizeHost(entry)
-	if entry == "" || host == "" {
-		return false
-	}
-	if !strings.Contains(entry, "*") {
-		return entry == host
-	}
-	anyPrefix := strings.HasPrefix(entry, "*.")
-	if anyPrefix {
-		entry = entry[2:]
-	}
-	pl, hl := strings.Split(entry, "."), strings.Split(host, ".")
-	if len(pl) < 2 || slices.Contains(pl, "") || strings.Contains(pl[len(pl)-1]+pl[len(pl)-2], "*") {
-		return false
-	}
-	switch {
-	case anyPrefix && len(hl) <= len(pl):
-		return false
-	case anyPrefix:
-		hl = hl[len(hl)-len(pl):]
-	case len(hl) != len(pl):
-		return false
-	}
-	for i := range pl {
-		if !glob(pl[i], hl[i]) {
-			return false
-		}
-	}
-	return true
+	return entry != "" && entry == host
 }
 
 // normalizeHost drops a port and a trailing dot, and lowers the case.

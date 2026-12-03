@@ -9,7 +9,7 @@ scope: repo
 
 The processor is the gateway's Envoy external processor (`ext_proc`). Envoy sends it every decrypted request and response in `FULL_DUPLEX_STREAMED` mode, so the processor sees each body chunk and returns the bytes Envoy forwards. It works out which pod sent the request, hands the request to the evaluator and enforces its verdict, parses the streamed response, and writes one record per transaction.
 
-The program is `pkg/processor.Run(Options)`; `cmd/processor` calls `Main()`, which is `Run` with no provider registry and the logging exporter. The wiring is `internal/app`, the server `internal/extproc`, the rule evaluator `pkg/evaluator` and the capture recorder `pkg/capture`.
+The program is `pkg/processor.Run(Options)`; `cmd/processor` calls `Main()`, which is `Run` with no provider registry, so no evaluator, and the logging exporter. The wiring is `internal/app`, the server `internal/extproc`, the rule evaluator `pkg/evaluator` and the capture recorder `pkg/capture`.
 
 ## Who sent the request
 
@@ -75,7 +75,7 @@ The processor opens both maps read-only at start and exits if either is missing 
 
 The processor decides nothing itself. An evaluator does, through the interface in `pkg/plugin` (contract C6): `Classify` names the provider and model from the host, the path and the body; `Evaluate` returns a verdict; `DenyResponse` and `StreamError` give the provider-shaped answers for a blocked request and for a stream ended by the watchdog.
 
-The processor uses the rule evaluator in `pkg/evaluator` (see "Rule evaluator"). A build may replace it by registering another evaluator with `plugin.Register` from an `init` function. Only test servers built on `internal/app` with no evaluator pass every request unevaluated; they report `"evaluator":"unavailable"` in the start-up log, `/stats` and the health path.
+The processor uses the rule evaluator in `pkg/evaluator` (see "Rule evaluator") when the build passes a provider registry in `Options.Registry`. A build may replace it by registering another evaluator with `plugin.Register` from an `init` function. A build with neither, `cmd/processor` included, has no evaluator: it passes every request, nothing is held, classified or evaluated, and the start-up log, `/stats` and the health path report `"evaluator":"unavailable"`.
 
 With an evaluator, one request goes like this:
 
@@ -102,9 +102,9 @@ The record carries `provider`, `model`, the `verdict` (action, mode, rule, origi
 
 `pkg/evaluator` judges a request against the `http` sections of every object that covers the pod, unmerged as the policy source gives them:
 
-1. Objects whose `spec.mode` is `"off"` decide nothing; with only those, the verdict is empty and the request passes. `"off"` is the kill switch.
-2. A deny rule that matches and whose own `except` list does not lifts it wins. Across objects an enforce deny beats an audit deny, then the first found. No allow, from any object, cancels a deny.
-3. Otherwise the first matching allow.
+1. Objects whose `spec.mode` is `"off"`, and objects with no `http` section, decide nothing; with only those, the verdict is empty and the request passes. `"off"` is the kill switch.
+2. A deny rule that matches and whose own `except` list does not lift it wins. Across objects an enforce deny beats an audit deny, then the first found. No allow, from any object, cancels a deny. The most limiting verdict wins, so an audit deny with no matching allow gives way to an enforce default deny from another object.
+3. Otherwise the first matching allow, which beats every default.
 4. Otherwise the section default for the traffic class: `llm` for a model provider endpoint, `other` for the rest (`mcp` is not classified yet). Across objects the most limiting default wins: an enforce deny, then an audit deny, then `audit`, then `allow`. `audit` and `allow` both pass. The rule is `default/<class>`.
 
 A rule's mode is its own `mode`, else `spec.mode` (audit when unset). A default has no mode and runs at `spec.mode`. A deny in audit mode passes with `would_deny`.
@@ -132,7 +132,7 @@ The provider knowledge comes through the `Registry` interface:
 | `PathModel(provider, path)` | the model a path carries |
 | `ModelSpellings(provider, host, model)` | the forms of a model id an entry may match, and the account a model ARN names |
 
-`processor.Run` takes the registry in `Options.Registry`. Without one, no host is a model provider: `destClass` and `llm` targets match nothing, every request is class `other` and falls to `default.other` unless a `host` rule decides it, and the processor logs a warning at start.
+`processor.Run` takes the registry in `Options.Registry`. Without one the rule evaluator is not installed, since its `destClass` and `llm` targets would silently match nothing: the processor runs with no evaluator, logs a warning and reports the evaluator as unavailable. `evaluator.New(nil)` itself treats no host as a model provider, so every request is class `other`.
 
 `evaluator.FailPosture` merges `onUnavailable` across the covering objects, `deny` winning and `"off"` objects not counting. The processor does not use it: the posture it acts on comes from the `bindings` table (see below).
 
@@ -148,7 +148,7 @@ The processor records what it decrypts as the capture config asks (`pkg/capture`
 | `headers` | the request and response header blocks |
 | `full` | the header blocks and both bodies, split into fragments at `maxFragmentBytes` and cut at `maxTransactionBytes` across both bodies; a cut ends the body with an end-of-stream fragment and marks the transaction truncated |
 
-A header block is the request line (`METHOD path`) or the status, then the headers sorted by name in HTTP/1.1 form, with `Host` set from `:authority`. Credential headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `x-amz-security-token`, `x-amzn-authorization`, `cookie`, `set-cookie`, unless `maskKnownCredentialHeaders` is false, plus `extraCredentialHeaders`) are recorded as `[masked]`. A build can replace that with `Options.Mask`. Bodies are recorded as they arrived from the client and the upstream. WebSocket frames are not recorded.
+A header block is the request line (`METHOD path`) or the status, then the headers sorted by name in HTTP/1.1 form, with `Host` set from `:authority`. Credential headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `x-amz-security-token`, `x-amzn-authorization`, `cookie`, `set-cookie`, unless `maskKnownCredentialHeaders` is false, plus `extraCredentialHeaders`) are recorded as `[masked]`. A build can replace that with `Options.Mask`. Bodies are recorded as they arrived from the client and the upstream; a body that ends in trailers gets an empty end-of-stream fragment. The exporter gets a context that is not cancelled when the stream ends. WebSocket frames are not recorded.
 
 When the transaction ends, the processor hands it to the exporter, with the same transaction id as the verdict record:
 
@@ -158,7 +158,7 @@ type Exporter interface {
 }
 ```
 
-`Export` runs on the request path and must return quickly. `capture.Log`, the default, logs one debug line per transaction with no content; `capture.Nop` drops them. A build that uploads fragments passes its own in `Options.Exporter`.
+`Export` runs on the request path and must return quickly. `capture.Log`, the default, logs one debug line per transaction with no content (to `slog.Default()` when its `Logger` is nil); `capture.Nop` drops them. A build that uploads fragments passes its own in `Options.Exporter`.
 
 ## Policies and degraded decisions
 
@@ -247,7 +247,7 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 
 `SDK=1 test/integration/run.sh` (CI job "SDK streams") runs the stack with `-remove-first-tool` and a policy that decrypts both hosts, then streams three mock scenarios with the provider SDKs through Envoy as `it-pod`, trusting only the gateway CA. With no redirect in the stack, each client sends its connections to the providers' hosts on port 443 to Envoy's redirect listener itself, keeping the provider's URL, SNI and Host. The SDKs are Python `anthropic` 2.6.0 and `openai` 3.46.0, Node `@anthropic-ai/sdk` 1.6.0 and `openai` 7.53.0, each with the raw event iterator and the stream helper (`test/sdk`). The scenarios are Anthropic text, tool, text (`s4-a-text-tool-text`), an OpenAI chat response with two tool calls (`s4-o-baseline`), and a Responses function call followed by a message (`s4-r-baseline`). It also streams `s4-a-trailers` with streamcheck: the tool is removed, the last event's blank line is a lone CR, and the body ends in an HTTP trailer (the generated Envoy config enables trailers on the mock's cluster). The processor must forward the event the editor still holds before it answers the trailers. `test/sdk/check.py` requires that no SDK raises, that the removed call is gone and the remaining indexes run from 0, that Anthropic's second text block (index 2 upstream) arrives as index 1 with the stop reason still `tool_use`, that Responses sequence numbers stay contiguous, and that no helper's final object holds the removed item.
 
-`test/smoke/run.sh` (CI job "Processor image smoke") runs the shipped image itself in kind: as its own user, against empty `conns` and `bindings` maps pinned in the node's bpffs (`test/smoke/pinmaps`), with a service account against a real API server and the storage CRDs. The account starts with no RBAC, so the health path must answer 503; once a ClusterRole with `list` and `watch` on both kinds is bound to it, the informers sync and it must answer 200 with `"evaluator":"available"`. The same image with no maps must exit with "open the connection tables". The processor opens the maps as a non-root user with no capabilities. A kernel that refuses `bpf()` to unprivileged users (`kernel.unprivileged_bpf_disabled` on older kernels) would need `CAP_BPF` for it; the smoke job shows what the CI runner's kernel allows.
+`test/smoke/run.sh` (CI job "Processor image smoke") runs the shipped image itself in kind: as its own user, against empty `conns` and `bindings` maps pinned in the node's bpffs (`test/smoke/pinmaps`), with a service account against a real API server and the storage CRDs. The account starts with no RBAC, so the health path must answer 503; once a ClusterRole with `list` and `watch` on both kinds is bound to it, the informers sync and it must answer 200 with `"evaluator":"unavailable"`. The same image with no maps must exit with "open the connection tables". The processor opens the maps as a non-root user with no capabilities. A kernel that refuses `bpf()` to unprivileged users (`kernel.unprivileged_bpf_disabled` on older kernels) would need `CAP_BPF` for it; the smoke job shows what the CI runner's kernel allows.
 
 ### Latency
 

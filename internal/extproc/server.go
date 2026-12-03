@@ -420,7 +420,8 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			s.degraded.Add(1)
 		}
 		if tx, ok := t.capture.Finish(); ok && s.cfg.Exporter != nil {
-			s.cfg.Exporter.Export(ctx, tx)
+			// The stream's context ends when the handler returns; an exporter may queue past it.
+			s.cfg.Exporter.Export(context.WithoutCancel(ctx), tx)
 		}
 		s.cfg.Emit(t.rec)
 	}
@@ -680,6 +681,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		return resp, nil
 
 	case *extprocv3.ProcessingRequest_RequestTrailers:
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Request, nil, true) // the body ended in trailers
+		}
 		resp := &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_RequestTrailers{
 			RequestTrailers: &extprocv3.TrailersResponse{}}}
 		// A request that ends in trailers never has a body chunk marked end of
@@ -722,6 +726,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 	case *extprocv3.ProcessingRequest_ResponseTrailers:
 		if t.rec.Ended == "" {
 			t.rec.Ended = "trailers"
+		}
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Response, nil, true) // the body ended in trailers
 		}
 		// A body that ends in trailers has no chunk marked end of stream, so
 		// the SSE parser is closed here: an event ended by a lone CR

@@ -2,6 +2,7 @@ package capture
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -150,4 +151,9 @@ func TestNilRecorder(t *testing.T) {
 	if _, ok := r.Finish(); ok {
 		t.Error("a nil recorder finished a transaction")
 	}
+}
+
+func TestLogWithNilLogger(t *testing.T) {
+	t.Parallel()
+	Log{}.Export(context.Background(), Transaction{ID: "x", Fragments: []Fragment{{Data: []byte("a")}}})
 }

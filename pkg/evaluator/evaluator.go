@@ -107,7 +107,13 @@ func (e *Evaluator) Evaluate(_ context.Context, r plugin.Request) plugin.Verdict
 		}
 	}
 	switch {
+	case deny != nil && (deny.mode == plugin.ModeEnforce || allow != nil):
+		return verdict(base, *deny)
 	case deny != nil:
+		// The most limiting verdict wins: an enforced default deny beats an audit deny.
+		if d := defaultHit(active, req.trafficClass()); d.action == plugin.ActionDeny && d.mode == plugin.ModeEnforce {
+			return verdict(base, d)
+		}
 		return verdict(base, *deny)
 	case allow != nil:
 		return verdict(base, *allow)
@@ -141,10 +147,11 @@ func (*Evaluator) DenyResponse(_ string, v plugin.Verdict) (int, http.Header, []
 // StreamError gives no frame: the stream just ends.
 func (*Evaluator) StreamError(string, string) []byte { return nil }
 
+// activeSections drops objects in mode "off" and those with no http section.
 func activeSections(sections []plugin.PolicySection) []*plugin.PolicySection {
 	var active []*plugin.PolicySection
 	for i := range sections {
-		if sections[i].Mode != string(v1alpha1.ModeOff) {
+		if sections[i].Mode != string(v1alpha1.ModeOff) && sections[i].HTTP.Default != (v1alpha1.HTTPDefault{}) {
 			active = append(active, &sections[i])
 		}
 	}
