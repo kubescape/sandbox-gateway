@@ -42,6 +42,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/stale"
 	"github.com/kubescape/sandbox-gateway/internal/streamfmt"
 	"github.com/kubescape/sandbox-gateway/internal/wsframe"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
@@ -118,8 +119,12 @@ type Config struct {
 	// (internal/renumber). Removal has no rule yet (plan decision 8): only
 	// test programs set it.
 	Remove func() renumber.Filter
-	Emit   func(Record) // called once per transaction; default logs JSON
-	Log    *slog.Logger
+	// Capture decides what each transaction records; nil records nothing.
+	Capture *capture.Policy
+	// Exporter receives each captured transaction; nil drops them.
+	Exporter capture.Exporter
+	Emit     func(Record) // called once per transaction; default logs JSON
+	Log      *slog.Logger
 }
 
 // DefaultStaleAfter is how long a workload's policy may go without a source
@@ -178,9 +183,12 @@ type Record struct {
 	Path          string    `json:"path,omitempty"`
 	Protocol      string    `json:"protocol,omitempty"` // request.protocol from Envoy
 	// Provider and Model are what the evaluator's Classify returned.
-	Provider string   `json:"provider,omitempty"`
-	Model    string   `json:"model,omitempty"`
-	Verdict  *Verdict `json:"verdict,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	// ModelUnreadable: the request to a model provider carries a model that
+	// could not be read, such as one in an encoded body.
+	ModelUnreadable bool     `json:"model_unreadable,omitempty"`
+	Verdict         *Verdict `json:"verdict,omitempty"`
 	// WouldDeny is a deny verdict in audit mode: the request passed.
 	WouldDeny bool `json:"would_deny,omitempty"`
 	// Degraded marks a request decided without a full evaluation.
@@ -289,8 +297,9 @@ type txn struct {
 	sections           []plugin.PolicySection
 	in                 input // the decision table's input, set by the policy stage
 	headers            http.Header
-	eval               *evaluation // nil when the request is not being evaluated
-	held               []byte      // the newest request chunk, not forwarded until the verdict
+	eval               *evaluation       // nil when the request is not being evaluated
+	capture            *capture.Recorder // nil when nothing is recorded
+	held               []byte            // the newest request chunk, not forwarded until the verdict
 	holding            bool
 	wsIn               wsframe.Decoder
 	wsOut              wsframe.Decoder
@@ -412,6 +421,10 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 		}
 		if t.rec.Degraded {
 			s.degraded.Add(1)
+		}
+		if tx, ok := t.capture.Finish(); ok && s.cfg.Exporter != nil {
+			// The stream's context ends when the handler returns; an exporter may queue past it.
+			s.cfg.Exporter.Export(context.WithoutCancel(ctx), tx)
 		}
 		s.cfg.Emit(t.rec)
 	}
@@ -589,16 +602,22 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 				RequestHeaders: &extprocv3.HeadersResponse{}},
 			DynamicMetadata: auditMetadata(identityFields(t.rec.Identity))}
 		pre := s.policyStage(t)
-		switch {
-		case pre.Block:
+		if pre.Block {
 			// Known before any body: a host no policy decrypts (decision 5),
 			// or a deny pod with nothing cached. Refused at the headers, so
 			// none of the request reaches the provider. The provider is not
-			// known yet, so the answer is the framework's own 403.
+			// known yet, so the answer is the framework's own 403. Nothing
+			// is captured.
 			t.rec.Verdict = &Verdict{Action: plugin.ActionDeny, Mode: plugin.ModeEnforce, Rule: pre.Rule}
 			t.rec.Ended = "denied"
 			return immediate(frameworkDeny(), s.auditMeta(t)), nil
-		case !pre.CallEvaluate:
+		}
+		if s.cfg.Exporter != nil {
+			t.capture = s.cfg.Capture.Begin(t.rec.TransactionID, h[":scheme"], t.rec.Authority,
+				t.rec.Method, t.rec.Path, t.workload())
+			t.capture.Headers(capture.Request, t.rec.Method+" "+t.rec.Path, withHost(t.headers, t.rec.Authority))
+		}
+		if !pre.CallEvaluate {
 			resp.DynamicMetadata = s.auditMeta(t)
 			return resp, nil
 		}
@@ -627,6 +646,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		chunk := v.RequestBody.GetBody()
 		eos := v.RequestBody.GetEndOfStream()
 		t.rec.RequestBytes += len(chunk)
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Request, chunk, eos)
+		}
 		if t.rec.WebSocket != nil {
 			t.wsChunk(&t.wsIn, chunk, true)
 			return bodyResponse(chunk, eos), nil
@@ -665,6 +687,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		return resp, nil
 
 	case *extprocv3.ProcessingRequest_RequestTrailers:
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Request, nil, true) // the body ended in trailers
+		}
 		resp := &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_RequestTrailers{
 			RequestTrailers: &extprocv3.TrailersResponse{}}}
 		// A request that ends in trailers never has a body chunk marked end of
@@ -694,6 +719,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if ce := h["content-encoding"]; ce != "" && ce != "identity" {
 			t.rec.ContentEncoding = ce
 		}
+		t.capture.Headers(capture.Response, h[":status"], httpHeaders(v.ResponseHeaders.GetHeaders()))
 		if strings.HasPrefix(h["content-type"], "application/vnd.amazon.eventstream") {
 			t.es = &eventstream.Decoder{}
 		}
@@ -706,6 +732,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 	case *extprocv3.ProcessingRequest_ResponseTrailers:
 		if t.rec.Ended == "" {
 			t.rec.Ended = "trailers"
+		}
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Response, nil, true) // the body ended in trailers
 		}
 		// A body that ends in trailers has no chunk marked end of stream, so
 		// the SSE parser is closed here: an event ended by a lone CR
@@ -758,6 +787,9 @@ func (s *Server) responseChunk(stream extprocv3.ExternalProcessor_ProcessServer,
 	}
 
 	forward := chunk
+	if t.rec.WebSocket == nil {
+		t.capture.Body(capture.Response, chunk, eos)
+	}
 	if t.rec.WebSocket != nil {
 		t.wsChunk(&t.wsOut, chunk, false)
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
@@ -964,6 +996,15 @@ func headerMap(hm *corev3.HeaderMap) map[string]string {
 			v = string(h.GetRawValue())
 		}
 		out[strings.ToLower(h.GetKey())] = v
+	}
+	return out
+}
+
+// withHost returns h with the request's authority as its Host header.
+func withHost(h http.Header, authority string) http.Header {
+	out := h.Clone()
+	if authority != "" {
+		out.Set("Host", authority)
 	}
 	return out
 }

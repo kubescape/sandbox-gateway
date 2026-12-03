@@ -3,9 +3,14 @@
 //
 // The framework identifies the workload, streams the request body to the
 // evaluator, enforces the verdict it returns and writes the records. It decides
-// nothing itself. A build registers at most one Evaluator (see Register); a
-// build with none passes every request and reports the evaluator as
-// unavailable.
+// nothing itself. The processor uses the rule evaluator in pkg/evaluator when
+// the build gives it a provider registry; a build may register at most one
+// Evaluator to replace it (see Register). With neither, every request passes
+// and the evaluator is reported unavailable.
+//
+// Classify returning hasModel with an empty model means the request carries
+// a model that could not be read. The framework gives Classify a body that
+// fails to read when the request has a content encoding.
 //
 // The declarations below are the contract as written. Additions to this
 // package must not change them.

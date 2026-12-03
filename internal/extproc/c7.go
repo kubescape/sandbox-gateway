@@ -67,6 +67,9 @@ func (r Record) C7() record.Record {
 			g[k] = v
 		}
 	}
+	if r.ModelUnreadable {
+		g["model_unreadable"] = true
+	}
 	if id := r.Identity; id != nil {
 		g["binding_id"] = int(id.BindingID)
 		g["cgroup_id"] = int64(id.CgroupID) //nolint:gosec // an id, carried as is

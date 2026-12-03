@@ -26,6 +26,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/renumber"
 	"github.com/kubescape/sandbox-gateway/internal/runutil"
 	"github.com/kubescape/sandbox-gateway/internal/stale"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
@@ -47,7 +48,10 @@ type Config struct {
 	ChunkBudget  time.Duration
 	Faults       extproc.Faults
 	// Remove is extproc.Config.Remove; only test programs set it.
-	Remove       func() renumber.Filter
+	Remove func() renumber.Filter
+	// Capture and Exporter are extproc.Config's; nil Capture records nothing.
+	Capture      *capture.Policy
+	Exporter     capture.Exporter
 	RecordsFile  string // also append records here as JSON lines
 	OTLPEndpoint string
 	DebugAddr    string
@@ -133,6 +137,8 @@ func Run(ctx context.Context, c Config) error {
 		Lookup:            c.Lookup,
 		Faults:            c.Faults,
 		Remove:            c.Remove,
+		Capture:           c.Capture,
+		Exporter:          c.Exporter,
 		ChunkBudget:       c.ChunkBudget,
 		Log:               log,
 		Emit: func(r extproc.Record) {
