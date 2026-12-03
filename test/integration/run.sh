@@ -135,8 +135,9 @@ grep -q '"leaf_issuer":"Kubescape Sandbox Gateway' generated/any-sni.json
 minted_after=$(ncstats | grep -Eo '"Minted":[0-9]+' | grep -Eo '[0-9]+')
 echo "minted: $minted_before -> $minted_after"
 [ "$minted_after" -gt "$minted_before" ]
-envoylog access '"chain":"tls"' tls-access.json
-grep -q '"sni":"any-' generated/tls-access.json
+# Wait for this request's own line; an earlier TLS line may be logged first.
+envoylog access '"sni":"any-' tls-access.json
+grep -q '"chain":"tls"' generated/tls-access.json
 
 echo "--- refused names fail the handshake at once"
 # A name under .invalid, an IP literal as SNI, and a ClientHello with no SNI (the sni
