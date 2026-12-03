@@ -116,7 +116,7 @@ Overload settings are not configured yet. Envoy's global request shedding also a
 
 `internal/ads.Minter` decides which names get a leaf.
 
-- **Any SNI.** A name is minted if it is a hostname outside the reserved `.invalid` domain. That keeps the no-SNI default and the synthetic namespace the listener filter will use (`*.nosni.invalid`) out of reach of the SNI path. An IP literal sent as SNI is refused: leaves with an IP SAN come only from the SNI-less path. (`ca.Authority` mints an IP SAN for an IP name, for that path.) A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
+- **Any SNI.** A name is minted if it is a hostname outside the reserved `.invalid` domain. That keeps the no-SNI default and the synthetic namespace the listener filter will use (`*.nosni.invalid`) out of reach of the SNI path. Names under `svc` and `cluster.local`, and those names themselves, are refused too: the operator's intermediate may not sign them, and in-cluster destinations are not redirected. All of these are counted as refused names. An IP literal sent as SNI is refused: leaves with an IP SAN come only from the SNI-less path. (`ca.Authority` mints an IP SAN for an IP name, for that path.) A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
 - **Cap.** At most 5000 names are cached (`-name-cap`), new names in flight included. A new name past the cap is refused and counted in `refusedOverCap`; cached names keep working.
 - **Global mint rate limit.** New names take a token from one node-wide bucket: 100 per second (`-mint-rate`), burst 50 (`-mint-burst`). A name that finds no token waits for one, up to 1.5 s (`-mint-max-delay`). One whose wait would be longer is refused at once, without waiting first. Both the delayed and the refused names count in `mintRateLimited`. Cached names, renewals and adopted names never take a token. The ask is one SNI with no pod, so the limit cannot be per pod: one pod can use up the node's budget, and new names then fail their handshake for every pod on the node while cached names keep working.
 - **One mint per name.** Concurrent asks for the same new name share one mint.
@@ -260,6 +260,7 @@ Pods the view leaves out:
 | `nodeController.up` | true only while a stream is open |
 | Renewal | nothing is pushed before half the leaf's life; past it the new leaf is pushed with a later expiry |
 | A new intermediate | every cached leaf is pushed again |
+| In-cluster names | `svc`, `cluster.local` and names under them are refused and counted. Negative control: look-alikes such as `svc.example.com` and `xcluster.local` are minted |
 | Reconnects | held names are adopted without the rate limit; a held name whose version is current is not sent again but is still renewed |
 | Listeners | nothing before the first set; deltas with `removed_resources`; ACK and NACK tracked; a reconnecting Envoy gets only what it lacks |
 
