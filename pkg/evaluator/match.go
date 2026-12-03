@@ -33,6 +33,8 @@ type request struct {
 	unknownModel bool
 	models       []string // the spellings a model entry may match
 	account      string   // from a model ARN; empty is unknown
+	// hostUnverified: host, destClass and llm parts satisfy a deny only.
+	hostUnverified bool
 }
 
 func (e *Evaluator) newRequest(host, method, path string, headers http.Header, model string, hasModel bool) request {
@@ -51,12 +53,17 @@ func (e *Evaluator) newRequest(host, method, path string, headers http.Header, m
 	return r
 }
 
-// trafficClass picks the default a request falls to. MCP is not classified yet.
-func (r request) trafficClass() string {
-	if r.provider {
-		return ClassLLM
+// trafficClasses picks the defaults a request falls to; the most limiting of
+// them applies. An unverified provider host could be anything, so it gets the
+// stricter of llm and other. MCP is not classified yet.
+func (r request) trafficClasses() []string {
+	switch {
+	case r.provider && r.hostUnverified:
+		return []string{ClassLLM, ClassOther}
+	case r.provider:
+		return []string{ClassLLM}
 	}
-	return ClassOther
+	return []string{ClassOther}
 }
 
 // matches reports whether every predicate of t holds. A target with no
@@ -67,9 +74,16 @@ func (r request) matches(t *v1alpha1.HTTPTarget, deny bool) bool {
 		return false
 	}
 	matchLLM := func(t *v1alpha1.HTTPTarget) (bool, bool) { return r.matchLLM(t, deny) }
+	// Parts derived from the host: an unverified one satisfies a deny only.
+	fromHost := func(f func(*v1alpha1.HTTPTarget) (bool, bool)) func(*v1alpha1.HTTPTarget) (bool, bool) {
+		return func(t *v1alpha1.HTTPTarget) (bool, bool) {
+			applies, ok := f(t)
+			return applies, ok && (deny || !r.hostUnverified)
+		}
+	}
 	applied := false
 	for _, p := range []func(*v1alpha1.HTTPTarget) (applies, ok bool){
-		r.matchDestClass, r.matchHost, matchLLM,
+		fromHost(r.matchDestClass), fromHost(r.matchHost), fromHost(matchLLM),
 		// method, path and header predicates go here.
 	} {
 		applies, ok := p(t)

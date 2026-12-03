@@ -125,6 +125,9 @@ type Config struct {
 	Exporter capture.Exporter
 	Emit     func(Record) // called once per transaction; default logs JSON
 	Log      *slog.Logger
+	// Resolve looks up a plain HTTP request's Host for the destination check;
+	// nil uses the system resolver. Results are cached for 30s.
+	Resolve ResolveFunc
 }
 
 // DefaultStaleAfter is how long a workload's policy may go without a source
@@ -187,8 +190,11 @@ type Record struct {
 	Model    string `json:"model,omitempty"`
 	// ModelUnreadable: the request to a model provider carries a model that
 	// could not be read, such as one in an encoded body.
-	ModelUnreadable bool     `json:"model_unreadable,omitempty"`
-	Verdict         *Verdict `json:"verdict,omitempty"`
+	ModelUnreadable bool `json:"model_unreadable,omitempty"`
+	// HostUnverified: Host is not the SNI, or the original destination is not
+	// among the addresses Host resolves to. Such a host satisfies no allow.
+	HostUnverified bool     `json:"host_unverified,omitempty"`
+	Verdict        *Verdict `json:"verdict,omitempty"`
 	// WouldDeny is a deny verdict in audit mode: the request passed.
 	WouldDeny bool `json:"would_deny,omitempty"`
 	// Degraded marks a request decided without a full evaluation.
@@ -247,6 +253,7 @@ type Server struct {
 	extprocv3.UnimplementedExternalProcessorServer
 	cfg     Config
 	calls   *calls
+	hosts   *hostCache
 	feeders atomic.Int64 // goroutines writing a request chunk to the evaluator
 	// degraded counts the transactions decided with a degraded decision.
 	degraded atomic.Int64
@@ -277,7 +284,7 @@ func New(cfg Config) *Server {
 	if cfg.Stale == nil {
 		cfg.Stale = stale.New(DefaultStaleAfter, time.Now)
 	}
-	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls)}
+	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls), hosts: newHostCache(cfg.Resolve, nil)}
 }
 
 // budget bounds one evaluator call or one write of the body to it.
@@ -586,6 +593,8 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			f := a.GetFields()
 			t.rec.Downstream = f["source.address"].GetStringValue()
 			t.rec.Protocol = f["request.protocol"].GetStringValue()
+			t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority,
+				f["connection.requested_server_name"].GetStringValue(), f["destination.address"].GetStringValue())
 		}
 		if reason := s.identify(stream.Context(), t); reason != "" {
 			t.rec.Ended, t.rec.RejectReason = "rejected", reason

@@ -29,11 +29,12 @@ var respSSE = []string{
 }
 
 type harness struct {
-	eval    *fakeEval
-	srv     *Server
-	client  extprocv3.ExternalProcessorClient
-	mu      sync.Mutex
-	records []Record
+	eval     *fakeEval
+	srv      *Server
+	client   extprocv3.ExternalProcessorClient
+	mu       sync.Mutex
+	records  []Record
+	lastMeta bool // host_unverified in the last audit metadata a test read
 }
 
 func newHarness(t *testing.T, faults Faults) *harness {

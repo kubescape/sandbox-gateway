@@ -156,6 +156,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,
 		Host: t.rec.Authority, Method: t.rec.Method, Path: t.rec.Path,
 		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel,
+		HostUnverified: t.rec.HostUnverified,
 	}
 	ev := s.cfg.Evaluator
 	v, err := run(s.calls, t.ctx, s.budget(), func(ctx context.Context) plugin.Verdict {
@@ -301,6 +302,9 @@ func (s *Server) auditMeta(t *txn) *structpb.Struct {
 	fields["provider"], fields["model"] = t.rec.Provider, t.rec.Model
 	if t.rec.ModelUnreadable {
 		fields["model_unreadable"] = true
+	}
+	if t.rec.HostUnverified {
+		fields["host_unverified"] = true
 	}
 	fields["would_deny"], fields["degraded"] = t.rec.WouldDeny, t.rec.Degraded
 	if v := t.rec.Verdict; v != nil {

@@ -85,6 +85,7 @@ type hit struct {
 // Evaluate merges the sections and decides.
 func (e *Evaluator) Evaluate(_ context.Context, r plugin.Request) plugin.Verdict {
 	req := e.newRequest(r.Host, r.Method, r.Path, r.Headers, r.Model, r.HasModel)
+	req.hostUnverified = r.HostUnverified
 	base := plugin.Verdict{Provider: req.endpoint.Provider, Model: r.Model}
 	active := activeSections(r.Sections)
 	if len(active) == 0 {
@@ -122,14 +123,14 @@ func (e *Evaluator) Evaluate(_ context.Context, r plugin.Request) plugin.Verdict
 		return verdict(base, *deny)
 	case deny != nil:
 		// The most limiting verdict wins: an enforced default deny beats an audit deny.
-		if d := defaultHit(active, req.trafficClass()); d.action == plugin.ActionDeny && d.mode == plugin.ModeEnforce {
+		if d := defaultHit(active, req.trafficClasses()...); d.action == plugin.ActionDeny && d.mode == plugin.ModeEnforce {
 			return verdict(base, d)
 		}
 		return verdict(base, *deny)
 	case allow != nil:
 		return verdict(base, *allow)
 	}
-	return verdict(base, defaultHit(active, req.trafficClass()))
+	return verdict(base, defaultHit(active, req.trafficClasses()...))
 }
 
 // FailPosture merges onUnavailable across the covering objects: deny wins, and
@@ -194,19 +195,21 @@ func sectionMode(s *plugin.PolicySection) string {
 	return plugin.ModeAudit
 }
 
-// defaultHit is the most limiting default for the class across the sections.
-// A default has no mode of its own and runs at spec.mode.
-func defaultHit(active []*plugin.PolicySection, class string) hit {
+// defaultHit is the most limiting default for the classes across the
+// sections. A default has no mode of its own and runs at spec.mode.
+func defaultHit(active []*plugin.PolicySection, classes ...string) hit {
 	var best hit
 	bestRank := -1
-	for _, s := range active {
-		a := defaultFor(s.HTTP.Default, class)
-		h := hit{s: s, action: plugin.ActionAllow, mode: sectionMode(s), rule: RuleDefaultPrefix + class}
-		if a == v1alpha1.HTTPDefaultDeny {
-			h.action = plugin.ActionDeny
-		}
-		if rank := limitRank(h, a); rank > bestRank {
-			best, bestRank = h, rank
+	for _, class := range classes {
+		for _, s := range active {
+			a := defaultFor(s.HTTP.Default, class)
+			h := hit{s: s, action: plugin.ActionAllow, mode: sectionMode(s), rule: RuleDefaultPrefix + class}
+			if a == v1alpha1.HTTPDefaultDeny {
+				h.action = plugin.ActionDeny
+			}
+			if rank := limitRank(h, a); rank > bestRank {
+				best, bestRank = h, rank
+			}
 		}
 	}
 	return best
