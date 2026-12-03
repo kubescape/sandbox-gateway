@@ -485,6 +485,45 @@ func TestAReconnectingEnvoyGetsOnlyTheListenersItLacks(t *testing.T) {
 	}
 }
 
+func TestAReconnectHoldingEveryCurrentListenerCountsAsAccepted(t *testing.T) {
+	r := newRig(t, MinterConfig{})
+	if _, err := r.srv.SetListeners(listener("egress", 18443), listener("health", 18444)); err != nil {
+		t.Fatal(err)
+	}
+	e := r.connect(t)
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: ListenerTypeURL})
+	held := map[string]string{}
+	for _, res := range e.next(ListenerTypeURL, time.Second).GetResources() {
+		held[res.GetName()] = res.GetVersion()
+	}
+	// A restarted node controller: a new server, the same listeners, never acked.
+	r2 := newRig(t, MinterConfig{})
+	if _, err := r2.srv.SetListeners(listener("egress", 18443), listener("health", 18444)); err != nil {
+		t.Fatal(err)
+	}
+	e2 := r2.connect(t)
+	e2.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: ListenerTypeURL, InitialResourceVersions: held})
+	current, _, _, _ := r2.srv.Version()
+	waitFor(t, func() bool { _, acked, _, _ := r2.srv.Version(); return acked == current })
+	if resp := e2.next(ListenerTypeURL, 200*time.Millisecond); resp != nil {
+		t.Fatalf("resent listeners Envoy holds: %v", resp)
+	}
+	// Negative control: holding a stale version is not an acceptance.
+	r3 := newRig(t, MinterConfig{})
+	if _, err := r3.srv.SetListeners(listener("egress", 18443), listener("health", 18444)); err != nil {
+		t.Fatal(err)
+	}
+	held["egress"] = "stale"
+	e3 := r3.connect(t)
+	e3.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: ListenerTypeURL, InitialResourceVersions: held})
+	if e3.next(ListenerTypeURL, time.Second) == nil {
+		t.Fatal("the stale listener was not sent")
+	}
+	if _, acked, _, _ := r3.srv.Version(); acked != "" {
+		t.Fatalf("acked %q before any ACK", acked)
+	}
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

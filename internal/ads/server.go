@@ -208,6 +208,7 @@ type stream struct {
 	leaves map[string]string // secret name -> version sent
 	lsent  map[string]string // listener name -> version sent
 	nonces map[string]string // listener response nonce -> listener version
+	held   bool              // lsent came from Envoy's initial_resource_versions
 }
 
 // DeltaAggregatedResources serves one stream.
@@ -304,6 +305,7 @@ func (st *stream) onListenerRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 		for name, v := range req.GetInitialResourceVersions() {
 			st.lsent[name] = v
 		}
+		st.held = len(req.GetInitialResourceVersions()) > 0
 	}
 	st.mu.Unlock()
 	if req.GetResponseNonce() == "" {
@@ -346,8 +348,19 @@ func (st *stream) pushListeners() error {
 		}
 	}
 	if len(resp.Resources) == 0 && len(resp.RemovedResources) == 0 {
+		// A reconnecting Envoy that already holds every current listener has
+		// accepted them; nothing is sent, so no ACK will come.
+		if st.held {
+			st.held = false
+			s.mu.Lock()
+			if s.lversion == version {
+				s.acked = version
+			}
+			s.mu.Unlock()
+		}
 		return nil
 	}
+	st.held = false
 	sort.Slice(resp.Resources, func(i, j int) bool { return resp.Resources[i].GetName() < resp.Resources[j].GetName() })
 	sort.Strings(resp.RemovedResources)
 	if err := st.sendLocked(resp); err != nil {

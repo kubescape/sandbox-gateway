@@ -107,7 +107,7 @@ Overload settings are not configured yet. Envoy's global request shedding also a
 
 `internal/ads.Server` serves the delta Aggregated Discovery Service; the state-of-the-world transport is refused.
 
-- **Listeners.** Each listener has a version, the hash of its encoding. A stream gets the listeners whose version differs from what it holds and `removed_resources` for any it holds that are gone. A reconnecting Envoy sends the versions it holds in `initial_resource_versions`, so nothing it already has is sent again. ACKs and NACKs are tracked by nonce; a NACK is logged with its reason and Envoy keeps the last listeners it accepted.
+- **Listeners.** Each listener has a version, the hash of its encoding. A stream gets the listeners whose version differs from what it holds and `removed_resources` for any it holds that are gone. A reconnecting Envoy sends the versions it holds in `initial_resource_versions`, so nothing it already has is sent again; when it already holds every current listener, that counts as accepted, since no ACK will come. ACKs and NACKs are tracked by nonce; a NACK is logged with its reason and Envoy keeps the last listeners it accepted.
 - **Secrets.** Every name Envoy asks for gets an answer: a leaf, or the name in `removed_resources`, which fails that handshake at once. A refusal is not cached by Envoy; it asks again on the next connection. A stream that ends while a name waits has no one left to answer.
 - **Reconnects.** Names Envoy held on the old stream arrive in `initial_resource_versions`. They are adopted without the rate limit, since they were admitted once. A name whose version is current is not sent again. One held from before a node controller restart is minted again and pushed. Names Envoy was still waiting for are asked again in the subscribe list and go through the normal path.
 - **Maintenance.** Every minute (`-renew-every`), and at once when the intermediate is replaced, idle names are released and every leaf whose version moved on since it was sent is pushed on each stream.
@@ -173,6 +173,7 @@ With `-view-file` there is no API server and no status object is written.
 | `-listener-port`, `-health-port` | 18443, 18444 | the redirect and health listeners |
 | `-listener-filter-timeout` | 1s | wait for a client's first bytes before L4 |
 | `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS chain |
+| `-tls-cluster` | `orig_dst_tls` | the bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock |
 | `-processor-health-socket` | `/run/kubescape-sandbox/processor-health.sock` | read for the node status |
 | `-view-file` | | pods and policy objects from a YAML file, for test stacks; no status object is written |
 | `-debug-addr` | off | `/stats` and `/debug/vars`, no authentication |
@@ -217,7 +218,24 @@ Pods the view leaves out:
 | Reconnects | held names are adopted without the rate limit; a held name whose version is current is not sent again but is still renewed |
 | Listeners | nothing before the first set; deltas with `removed_resources`; ACK and NACK tracked; a reconnecting Envoy gets only what it lacks |
 
-The Envoy integration stack in `test/integration` predates this design: it still drives the host set and sightings, and has to be reworked against the ADS server and run with Envoy.
+`test/integration/run.sh` (CI job "Integration (Envoy v1.40.2)") runs the node controller image, Envoy at the pinned version, a test build of the processor and a mock provider. There is no API server and no redirect: the node is `test/integration/node.yaml`, and `test/origdst` supplies each connection's original destination (the mock's TLS port for one client, its plain HTTP port for another). Decrypted TLS requests go to the mock's cluster (`-tls-cluster`). Leaves live 40 seconds, the handshake bound is 3 seconds and the cap is 24, so the rules show within one run. `test/rawconn` sends a hand-built ClientHello with any SNI, since Go's TLS client never sends an IP literal.
+
+| Rule | Check |
+|---|---|
+| Any SNI is decrypted | a call to a random `*.example.org` name verifies against the gateway root only, completes, and the minted count grows |
+| Refusals fail fast | a `.invalid` name, an IP-literal SNI and a ClientHello with no SNI each fail the handshake in under 1.5 s and are counted. Negative control: the same probe with a plain name gets a ServerHello |
+| A hung leaf is bounded | with the node controller paused, a new name's handshake ends after the 3 s `transport_socket_connect_timeout` |
+| Plain HTTP | a request from the second client goes through the `http` chain to the mock's HTTP port, and the processor records it |
+| L4 | bytes that are neither TLS nor HTTP go through the `l4` chain to the original destination, and so does a client that sends nothing before the listener filter timeout; a connection with no recorded destination is not forwarded |
+| Unknown sources get nothing | a client address that is no selected pod's is reset, on both listeners |
+| Leaves are renewed in place | past the first leaves' expiry a call still verifies, and `decryptValidUntil` has moved |
+| A restart keeps Envoy's names | a node-controller-only restart with a connection open: the connection still answers, and the names Envoy held are adopted with no handshake |
+| Each health path has its own process | stopping the processor or the node controller fails that path only; with the node controller down a cached name still works |
+| No listener without the node controller | an Envoy started while it is down refuses connections on the health port |
+| The root can change | with a new root the fingerprint changes and a client trusting only the new root verifies |
+| The cap | past 24 cached names a new name is refused and counted, and a cached name still works |
+
+Not covered here: overload, the rate limit (the unit tests cover it).
 
 ### Node status against a real API server
 
