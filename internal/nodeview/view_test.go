@@ -36,29 +36,18 @@ func namespace(name string, labels map[string]any) *unstructured.Unstructured {
 	}}
 }
 
-type decrypt struct{ exact, patterns, passthrough []any }
-
-func (d decrypt) section() map[string]any {
-	dec := map[string]any{}
-	if d.exact != nil {
-		dec["exactHosts"] = d.exact
-	}
-	if d.patterns != nil {
-		dec["hostPatterns"] = d.patterns
-	}
-	if d.passthrough != nil {
-		dec["passthrough"] = d.passthrough
-	}
-	return map[string]any{"default": map[string]any{"llm": "allow", "mcp": "allow", "other": "allow"}, "decrypt": dec}
+// httpSection is an http section with only the required default.
+func httpSection() map[string]any {
+	return map[string]any{"default": map[string]any{"llm": "allow", "mcp": "allow", "other": "allow"}}
 }
 
-func nsPolicy(ns, name string, match map[string]any, mode string, d *decrypt) *unstructured.Unstructured {
+func nsPolicy(ns, name string, match map[string]any, mode string, withHTTP bool) *unstructured.Unstructured {
 	spec := map[string]any{
 		"selector": map[string]any{"podSelector": map[string]any{"matchLabels": match}},
 		"mode":     mode, "containers": []any{"*"},
 	}
-	if d != nil {
-		spec["http"] = d.section()
+	if withHTTP {
+		spec["http"] = httpSection()
 	}
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "kubescape.io/v1alpha1", "kind": "SandboxPolicy",
@@ -66,7 +55,7 @@ func nsPolicy(ns, name string, match map[string]any, mode string, d *decrypt) *u
 	}}
 }
 
-func clusterPolicy(name string, podMatch, nsMatch map[string]any, d decrypt) *unstructured.Unstructured {
+func clusterPolicy(name string, podMatch, nsMatch map[string]any) *unstructured.Unstructured {
 	sel := map[string]any{"podSelector": map[string]any{"matchLabels": podMatch}}
 	if nsMatch != nil {
 		sel["namespaceSelector"] = map[string]any{"matchLabels": nsMatch}
@@ -74,7 +63,7 @@ func clusterPolicy(name string, podMatch, nsMatch map[string]any, d decrypt) *un
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "kubescape.io/v1alpha1", "kind": "ClusterSandboxPolicy",
 		"metadata": map[string]any{"name": name},
-		"spec":     map[string]any{"selector": sel, "mode": "enforce", "containers": []any{"*"}, "http": d.section()},
+		"spec":     map[string]any{"selector": sel, "mode": "enforce", "containers": []any{"*"}, "http": httpSection()},
 	}}
 }
 
@@ -88,17 +77,18 @@ func addrs(s ...string) []netip.Addr {
 	return out
 }
 
-func TestTwoPodsWithDifferentPoliciesGetDifferentLists(t *testing.T) {
+func TestOnlySelectedPodsAreListed(t *testing.T) {
 	snap := build("node-a",
 		us(pod("team", "a", "node-a", "10.0.0.1", map[string]any{"app": "a"}),
-			pod("team", "b", "node-a", "10.0.0.2", map[string]any{"app": "b"}),
+			pod("team", "b", "node-a", "10.0.0.2", map[string]any{"app": "b", "tier": "x"}),
 			pod("team", "plain", "node-a", "10.0.0.3", map[string]any{"app": "none"})),
-		us(namespace("team", nil)),
-		us(nsPolicy("team", "pa", map[string]any{"app": "a"}, "enforce", &decrypt{exact: []any{"api.anthropic.com"}, passthrough: []any{"api.openai.com"}}),
-			nsPolicy("team", "pb", map[string]any{"app": "b"}, "audit", &decrypt{exact: []any{"api.openai.com"}, patterns: []any{"*.openai.azure.com"}})))
+		us(namespace("team", map[string]any{"env": "prod"})),
+		us(nsPolicy("team", "pa", map[string]any{"app": "a"}, "enforce", true),
+			nsPolicy("team", "pa2", map[string]any{"app": "a"}, "audit", true),
+			clusterPolicy("pb", map[string]any{"tier": "x"}, map[string]any{"env": "prod"})))
 	want := []Pod{
-		{Namespace: "team", Name: "a", Addrs: addrs("10.0.0.1"), Exact: []string{"api.anthropic.com"}, Passthrough: []string{"api.openai.com"}},
-		{Namespace: "team", Name: "b", Addrs: addrs("10.0.0.2"), Exact: []string{"api.openai.com"}, Patterns: []string{"*.openai.azure.com"}},
+		{Namespace: "team", Name: "a", Addrs: addrs("10.0.0.1")},
+		{Namespace: "team", Name: "b", Addrs: addrs("10.0.0.2")},
 	}
 	if !reflect.DeepEqual(snap.Pods, want) {
 		t.Fatalf("pods = %+v\nwant   %+v", snap.Pods, want)
@@ -107,29 +97,9 @@ func TestTwoPodsWithDifferentPoliciesGetDifferentLists(t *testing.T) {
 	if !reflect.DeepEqual(snap.OnNode, addrs("10.0.0.1", "10.0.0.2", "10.0.0.3")) {
 		t.Fatalf("on node = %v", snap.OnNode)
 	}
-	w := snap.Wanted()
-	if !reflect.DeepEqual(w.Exact, []string{"api.anthropic.com", "api.openai.com"}) || !reflect.DeepEqual(w.Patterns, []string{"*.openai.azure.com"}) {
-		t.Fatalf("wanted = %+v", w)
-	}
-}
-
-func TestObjectsMergePerPod(t *testing.T) {
-	snap := build("node-a",
-		us(pod("team", "a", "node-a", "10.0.0.1", map[string]any{"app": "a", "tier": "x"})),
-		us(namespace("team", map[string]any{"env": "prod"})),
-		us(nsPolicy("team", "one", map[string]any{"app": "a"}, "enforce", &decrypt{exact: []any{"api.anthropic.com", "api.openai.com"}}),
-			clusterPolicy("two", map[string]any{"tier": "x"}, map[string]any{"env": "prod"}, decrypt{exact: []any{"api.openai.com"}, passthrough: []any{"api.anthropic.com"}})))
-	if len(snap.Pods) != 1 {
-		t.Fatalf("pods = %+v", snap.Pods)
-	}
-	p := snap.Pods[0]
-	if !reflect.DeepEqual(p.Exact, []string{"api.anthropic.com", "api.openai.com"}) || !reflect.DeepEqual(p.Passthrough, []string{"api.anthropic.com"}) {
-		t.Fatalf("pod = %+v", p)
-	}
 }
 
 func TestWhatAppliesToNothing(t *testing.T) {
-	d := &decrypt{exact: []any{"api.anthropic.com"}}
 	on := map[string]any{"app": "a"}
 	cases := []struct {
 		name     string
@@ -138,19 +108,19 @@ func TestWhatAppliesToNothing(t *testing.T) {
 		policies []*unstructured.Unstructured
 	}{
 		{"mode off", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", nil)),
-			us(nsPolicy("team", "p", on, "off", d))},
+			us(nsPolicy("team", "p", on, "off", true))},
 		{"no http section", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", nil)),
-			us(nsPolicy("team", "p", on, "enforce", nil))},
+			us(nsPolicy("team", "p", on, "enforce", false))},
 		{"policy in another namespace", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", nil)),
-			us(nsPolicy("other", "p", on, "enforce", d))},
+			us(nsPolicy("other", "p", on, "enforce", true))},
 		{"labels do not match", us(pod("team", "a", "node-a", "10.0.0.1", map[string]any{"app": "z"})), us(namespace("team", nil)),
-			us(nsPolicy("team", "p", on, "enforce", d))},
+			us(nsPolicy("team", "p", on, "enforce", true))},
 		{"cluster policy, namespace labels do not match", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", map[string]any{"env": "dev"})),
-			us(clusterPolicy("p", on, map[string]any{"env": "prod"}, *d))},
+			us(clusterPolicy("p", on, map[string]any{"env": "prod"}))},
 		{"cluster policy without a namespace selector", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", nil)),
-			us(clusterPolicy("p", on, nil, *d))},
+			us(clusterPolicy("p", on, nil))},
 		{"cluster policy, namespace not seen yet", us(pod("team", "a", "node-a", "10.0.0.1", on)), nil,
-			us(clusterPolicy("p", on, map[string]any{}, *d))},
+			us(clusterPolicy("p", on, map[string]any{}))},
 	}
 	for _, c := range cases {
 		if snap := build("node-a", c.pods, c.spaces, c.policies); len(snap.Pods) != 0 {
@@ -159,7 +129,7 @@ func TestWhatAppliesToNothing(t *testing.T) {
 	}
 	// The empty namespace selector matches every namespace that is known.
 	snap := build("node-a", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", nil)),
-		us(clusterPolicy("p", on, map[string]any{}, *d)))
+		us(clusterPolicy("p", on, map[string]any{})))
 	if len(snap.Pods) != 1 {
 		t.Fatalf("an empty namespace selector should match: %+v", snap)
 	}
@@ -175,7 +145,7 @@ func TestPodsLeftOut(t *testing.T) {
 		us(pod("team", "elsewhere", "node-b", "10.0.1.1", on), pod("team", "pending", "node-a", "", on), hostNet, done,
 			pod("team", "ok", "node-a", "10.0.0.1", on)),
 		us(namespace("team", nil)),
-		us(nsPolicy("team", "p", on, "enforce", &decrypt{exact: []any{"api.anthropic.com"}})))
+		us(nsPolicy("team", "p", on, "enforce", true)))
 	if len(snap.Pods) != 1 || snap.Pods[0].Name != "ok" {
 		t.Fatalf("pods = %+v, want only ok", snap.Pods)
 	}
@@ -188,7 +158,7 @@ func TestDualStackPodKeepsBothAddresses(t *testing.T) {
 	p := pod("team", "a", "node-a", "", map[string]any{"app": "a"})
 	_ = unstructured.SetNestedSlice(p.Object, []any{map[string]any{"ip": "fd00::5"}, map[string]any{"ip": "10.0.0.5"}}, "status", "podIPs")
 	snap := build("node-a", us(p), us(namespace("team", nil)),
-		us(nsPolicy("team", "p", map[string]any{"app": "a"}, "enforce", &decrypt{exact: []any{"api.anthropic.com"}})))
+		us(nsPolicy("team", "p", map[string]any{"app": "a"}, "enforce", true)))
 	if len(snap.Pods) != 1 || !reflect.DeepEqual(snap.Pods[0].Addrs, addrs("10.0.0.5", "fd00::5")) {
 		t.Fatalf("pods = %+v", snap.Pods)
 	}
@@ -236,7 +206,7 @@ func TestInformersFollowTheCluster(t *testing.T) {
 	default:
 	}
 
-	p := nsPolicy("team", "p", on, "enforce", &decrypt{exact: []any{"api.anthropic.com"}})
+	p := nsPolicy("team", "p", on, "enforce", true)
 	if _, err := client.Resource(SandboxPolicies).Namespace("team").Create(ctx, p, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +216,7 @@ func TestInformersFollowTheCluster(t *testing.T) {
 		t.Fatal("no change signalled after a policy was created")
 	}
 	waitFor(t, "the policy to apply", func() bool { return len(src.Snapshot().Pods) == 1 })
-	if got := src.Snapshot().Pods[0]; got.Name != "a" || !reflect.DeepEqual(got.Exact, []string{"api.anthropic.com"}) {
+	if got := src.Snapshot().Pods[0]; got.Name != "a" {
 		t.Fatalf("pod = %+v", got)
 	}
 
@@ -278,7 +248,6 @@ spec:
   mode: enforce
   http:
     default: {llm: allow, mcp: allow, other: allow}
-    decrypt: {exactHosts: [api.anthropic.com]}
 `
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
@@ -291,7 +260,7 @@ spec:
 		t.Fatal("a static source is synced")
 	}
 	snap := s.Snapshot()
-	if len(snap.Pods) != 1 || snap.Pods[0].Name != "it-pod" || !reflect.DeepEqual(snap.Pods[0].Exact, []string{"api.anthropic.com"}) {
+	if len(snap.Pods) != 1 || snap.Pods[0].Name != "it-pod" {
 		t.Fatalf("snapshot = %+v", snap)
 	}
 	if err := os.WriteFile(path, []byte("apiVersion: v1\nkind: Secret\nmetadata: {name: x}\n"), 0o600); err != nil {

@@ -1,9 +1,10 @@
-// Package xds builds the listeners Envoy runs and serves them over LDS.
+// Package xds builds the listeners the node controller serves Envoy.
 //
-// The redirect listener has one filter chain per decrypted hostname and one
-// passthrough chain, which forwards to the connection's original destination. Which chain a connection gets is decided by the
-// listener's matcher from the pod's address and the SNI together, so a pod
-// is decrypted only for the names its own policy asks for.
+// The redirect listener has three chains: TLS, which terminates every
+// ClientHello with a leaf minted for its SNI; plain HTTP; and L4 for the
+// rest. Which one a connection gets is decided by the listener's matcher:
+// first the source, which must be a pod on this node, then the protocol the
+// listener filters detected.
 //
 // Pod addresses live in the matcher and never in a chain. A change to the
 // matcher is applied in place and drains nothing; a change to a chain
@@ -16,9 +17,8 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
-	"sort"
-	"strings"
 	"text/template"
+	"time"
 
 	xdscorev3 "github.com/cncf/xds/go/xds/core/v3"
 	matcherv3 "github.com/cncf/xds/go/xds/type/matcher/v3"
@@ -28,18 +28,23 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"sigs.k8s.io/yaml"
 
+	"github.com/kubescape/sandbox-gateway/internal/ads"
+
 	// The chain templates name these extensions by type URL.
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_forward_proxy/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
+	httpinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/http_inspector/v3"
 	originaldstv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/original_dst/v3"
 	tlsinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/cert_mappers/sni/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/cert_selectors/on_demand_secret/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 )
 
@@ -48,13 +53,18 @@ var templates embed.FS
 
 var chainTemplates = template.Must(template.ParseFS(templates, "templates/*.yaml"))
 
-// Names of the listeners and of their fixed chains.
+// Names of the listeners and their chains.
 const (
-	EgressListener   = "egress_tls"
-	PassthroughChain = "passthrough"
-	HealthListener   = "health"
-	HealthChain      = "health"
+	EgressListener = "egress"
+	TLSChain       = "tls"
+	HTTPChain      = "http"
+	L4Chain        = "l4"
+	HealthListener = "health"
+	HealthChain    = "health"
 )
+
+// application protocols http_inspector sets, as the matcher input quotes them.
+var httpProtocols = []string{"'http/1.1'", "'http/1.0'", "'h2c'"}
 
 // Config holds what is the same for every build of the listener. These are
 // listener-wide settings: changing one means a new listener and a restart.
@@ -63,103 +73,89 @@ type Config struct {
 	Port uint32
 	// HealthPort is the health listener's port. Default 18444.
 	HealthPort uint32
+	// ListenerFilterTimeout is how long the listener filters wait for the
+	// client's first bytes before the connection goes to the L4 chain.
+	// Default 1s.
+	ListenerFilterTimeout time.Duration
+	// TLSConnectTimeout bounds a TLS handshake, the wait for its leaf
+	// included. Default 5s.
+	TLSConnectTimeout time.Duration
 	// Clusters defined in Envoy's bootstrap.
-	XDSCluster, ExtProcCluster, DecryptCluster, PassthroughCluster string
-	ProcessorHealthCluster, NodeControllerCluster                  string
+	ExtProcCluster, TLSCluster, PlainCluster      string
+	ProcessorHealthCluster, NodeControllerCluster string
 }
 
 func (c Config) withDefaults() Config {
 	if c.Port == 0 {
 		c.Port = 18443
 	}
+	if c.HealthPort == 0 {
+		c.HealthPort = 18444
+	}
+	if c.ListenerFilterTimeout <= 0 {
+		c.ListenerFilterTimeout = time.Second
+	}
+	if c.TLSConnectTimeout <= 0 {
+		c.TLSConnectTimeout = 5 * time.Second
+	}
 	def := func(v *string, d string) {
 		if *v == "" {
 			*v = d
 		}
 	}
-	def(&c.XDSCluster, "xds")
 	def(&c.ExtProcCluster, "ext_proc")
-	def(&c.DecryptCluster, "dfp")
-	def(&c.PassthroughCluster, "orig_dst")
+	def(&c.TLSCluster, "orig_dst_tls")
+	def(&c.PlainCluster, "orig_dst")
 	def(&c.ProcessorHealthCluster, "processor_health")
 	def(&c.NodeControllerCluster, "node_controller")
-	if c.HealthPort == 0 {
-		c.HealthPort = 18444
-	}
 	return c
 }
 
-// PodNames is one pod's addresses and the names it is decrypted for.
-type PodNames struct {
-	Addrs []netip.Addr
-	Names []string
-}
-
-// Input is what changes between builds.
-type Input struct {
-	// Names get a decrypt chain each: the node's host set.
-	Names []string
-	// Pods are the pods that reach a chain. A pod with no names is passed
-	// through for everything. A source address that is no pod's gets no
-	// chain and is reset.
-	Pods []PodNames
-}
-
-// DecryptChain is the name of the filter chain for a hostname.
-func DecryptChain(name string) string { return "decrypt/" + name }
-
-// StatPrefix is the connection manager stat prefix of a hostname's chain.
-// The gauge http.<prefix>.downstream_cx_active says whether the name has
-// open connections. Hostnames have no underscore, so the mapping is one to
-// one.
-func StatPrefix(name string) string { return "egress_" + strings.ReplaceAll(name, ".", "_") }
-
-// hostname is what may be written into a chain template.
-var hostname = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+// StatPrefix is the stat prefix of a redirect listener chain.
+func StatPrefix(chain string) string { return "egress_" + chain }
 
 // clusterName is what a cluster flag may hold.
 var clusterName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-// Egress builds the redirect listener. The same input always gives an equal
+// Egress builds the redirect listener. Only connections from sources reach a
+// chain; any other source is reset. The same sources always give an equal
 // listener, so an unchanged node pushes nothing.
-func (c Config) Egress(in Input) (*listenerv3.Listener, error) {
+func (c Config) Egress(sources []netip.Addr) (*listenerv3.Listener, error) {
 	c = c.withDefaults()
 	if err := c.checkClusters(); err != nil {
 		return nil, err
 	}
-	names := append([]string(nil), in.Names...)
-	sort.Strings(names)
-	hasChain := map[string]bool{}
 	var chains []*listenerv3.FilterChain
-	for _, name := range names {
-		if hasChain[name] {
-			continue
-		}
-		if !hostname.MatchString(name) || len(name) > 253 {
-			return nil, fmt.Errorf("xds: %q is not a hostname", name)
-		}
-		fc, err := c.chain("decrypt_chain.yaml", name)
+	for _, ch := range []struct{ file, name, cluster string }{
+		{"tls_chain.yaml", TLSChain, c.TLSCluster},
+		{"http_chain.yaml", HTTPChain, c.PlainCluster},
+		{"l4_chain.yaml", L4Chain, c.PlainCluster},
+	} {
+		fc, err := c.chain(ch.file, ch.name, ch.cluster)
 		if err != nil {
 			return nil, err
 		}
-		hasChain[name] = true
 		chains = append(chains, fc)
 	}
-	pt, err := c.chain("passthrough_chain.yaml", "")
-	if err != nil {
-		return nil, err
+	var filters []*listenerv3.ListenerFilter
+	for _, f := range []struct {
+		name string
+		msg  proto.Message
+	}{
+		// Restores the address the pod was connecting to, which the kernel answers
+		// from the connection table. Every chain forwards there. It does not hand
+		// the connection to another listener (use_original_dst is unset).
+		{"envoy.filters.listener.original_dst", &originaldstv3.OriginalDst{}},
+		{"envoy.filters.listener.tls_inspector", &tlsinspectorv3.TlsInspector{}},
+		{"envoy.filters.listener.http_inspector", &httpinspectorv3.HttpInspector{}},
+	} {
+		a, err := anypb.New(f.msg)
+		if err != nil {
+			return nil, err
+		}
+		filters = append(filters, &listenerv3.ListenerFilter{Name: f.name, ConfigType: &listenerv3.ListenerFilter_TypedConfig{TypedConfig: a}})
 	}
-	chains = append(chains, pt)
-
-	tlsInspector, err := anypb.New(&tlsinspectorv3.TlsInspector{})
-	if err != nil {
-		return nil, err
-	}
-	originalDst, err := anypb.New(&originaldstv3.OriginalDst{})
-	if err != nil {
-		return nil, err
-	}
-	m, err := podMatcher(in.Pods, hasChain)
+	m, err := sourceMatcher(sources)
 	if err != nil {
 		return nil, err
 	}
@@ -170,26 +166,18 @@ func (c Config) Egress(in Input) (*listenerv3.Listener, error) {
 		}}},
 		// No proxy_protocol filter, on purpose: it would replace the remote address with
 		// one the pod writes, and the pod's identity is keyed on that address.
-		ListenerFilters: []*listenerv3.ListenerFilter{
-			// Restores the address the pod was connecting to, which the kernel answers
-			// from the connection table. The passthrough chain forwards there. It does
-			// not hand the connection to another listener (use_original_dst is unset).
-			{
-				Name:       "envoy.filters.listener.original_dst",
-				ConfigType: &listenerv3.ListenerFilter_TypedConfig{TypedConfig: originalDst},
-			},
-			{
-				Name:       "envoy.filters.listener.tls_inspector",
-				ConfigType: &listenerv3.ListenerFilter_TypedConfig{TypedConfig: tlsInspector},
-			},
-		},
-		FilterChains:       chains,
-		FilterChainMatcher: m,
+		ListenerFilters: filters,
+		// A client that sends nothing in time (a server-first protocol) goes to L4 with
+		// no bytes lost.
+		ListenerFiltersTimeout:           durationpb.New(c.ListenerFilterTimeout),
+		ContinueOnListenerFiltersTimeout: true,
+		FilterChains:                     chains,
+		FilterChainMatcher:               m,
 	}, nil
 }
 
 func (c Config) checkClusters() error {
-	for _, cl := range []string{c.XDSCluster, c.ExtProcCluster, c.DecryptCluster, c.PassthroughCluster, c.ProcessorHealthCluster, c.NodeControllerCluster} {
+	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster} {
 		if !clusterName.MatchString(cl) {
 			return fmt.Errorf("xds: %q is not a cluster name", cl)
 		}
@@ -208,7 +196,7 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 	if err := c.checkClusters(); err != nil {
 		return nil, err
 	}
-	fc, err := c.chain("health_chain.yaml", "")
+	fc, err := c.chain("health_chain.yaml", HealthChain, "")
 	if err != nil {
 		return nil, err
 	}
@@ -240,13 +228,13 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 	}, nil
 }
 
-func (c Config) chain(file, name string) (*listenerv3.FilterChain, error) {
+func (c Config) chain(file, name, cluster string) (*listenerv3.FilterChain, error) {
 	var buf bytes.Buffer
 	err := chainTemplates.ExecuteTemplate(&buf, file, struct {
-		Name, StatPrefix                                               string
-		XDSCluster, ExtProcCluster, DecryptCluster, PassthroughCluster string
-		ProcessorHealthCluster, NodeControllerCluster                  string
-	}{name, StatPrefix(name), c.XDSCluster, c.ExtProcCluster, c.DecryptCluster, c.PassthroughCluster, c.ProcessorHealthCluster, c.NodeControllerCluster})
+		Name, StatPrefix, Cluster, DefaultSecret, TLSConnectTimeout   string
+		ExtProcCluster, ProcessorHealthCluster, NodeControllerCluster string
+	}{name, StatPrefix(name), cluster, ads.DefaultName, fmt.Sprintf("%.3fs", c.TLSConnectTimeout.Seconds()),
+		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster})
 	if err != nil {
 		return nil, fmt.Errorf("xds: %s: %w", file, err)
 	}
@@ -282,57 +270,61 @@ func chainAction(chain string) (*matcherv3.Matcher_OnMatch, error) {
 	}}, nil
 }
 
-// podMatcher builds the tree: source address, then SNI. A pod's name that
-// has no chain is left out, so it falls to passthrough with the rest.
-func podMatcher(pods []PodNames, hasChain map[string]bool) (*matcherv3.Matcher, error) {
+// sourceMatcher builds the tree: the source must be one of sources, then
+// TLS goes to the TLS chain, HTTP to the HTTP chain and the rest to L4.
+func sourceMatcher(sources []netip.Addr) (*matcherv3.Matcher, error) {
 	source, err := input("source-ip", &networkinputsv3.SourceIPInput{})
 	if err != nil {
 		return nil, err
 	}
-	passthrough, err := chainAction(PassthroughChain)
+	transport, err := input("transport-protocol", &networkinputsv3.TransportProtocolInput{})
 	if err != nil {
 		return nil, err
 	}
+	application, err := input("application-protocol", &networkinputsv3.ApplicationProtocolInput{})
+	if err != nil {
+		return nil, err
+	}
+	tlsAction, err := chainAction(TLSChain)
+	if err != nil {
+		return nil, err
+	}
+	httpAction, err := chainAction(HTTPChain)
+	if err != nil {
+		return nil, err
+	}
+	l4Action, err := chainAction(L4Chain)
+	if err != nil {
+		return nil, err
+	}
+	byApp := map[string]*matcherv3.Matcher_OnMatch{}
+	for _, p := range httpProtocols {
+		byApp[p] = httpAction
+	}
+	plain := &matcherv3.Matcher{
+		MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
+			Input:    application,
+			TreeType: &matcherv3.Matcher_MatcherTree_ExactMatchMap{ExactMatchMap: &matcherv3.Matcher_MatcherTree_MatchMap{Map: byApp}},
+		}},
+		OnNoMatch: l4Action,
+	}
+	byProtocol := &matcherv3.Matcher_OnMatch{OnMatch: &matcherv3.Matcher_OnMatch_Matcher{Matcher: &matcherv3.Matcher{
+		MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
+			Input: transport,
+			TreeType: &matcherv3.Matcher_MatcherTree_ExactMatchMap{ExactMatchMap: &matcherv3.Matcher_MatcherTree_MatchMap{
+				Map: map[string]*matcherv3.Matcher_OnMatch{"tls": tlsAction},
+			}},
+		}},
+		OnNoMatch: &matcherv3.Matcher_OnMatch{OnMatch: &matcherv3.Matcher_OnMatch_Matcher{Matcher: plain}},
+	}}}
 	byAddr := map[string]*matcherv3.Matcher_OnMatch{}
-	for _, pod := range pods {
-		onPod := passthrough
-		byName := map[string]*matcherv3.Matcher_OnMatch{}
-		for _, name := range pod.Names {
-			if !hasChain[name] {
-				continue
-			}
-			if byName[name], err = chainAction(DecryptChain(name)); err != nil {
-				return nil, err
-			}
-		}
-		if len(byName) > 0 {
-			sni, err := input("sni", &networkinputsv3.ServerNameInput{})
-			if err != nil {
-				return nil, err
-			}
-			onPod = &matcherv3.Matcher_OnMatch{OnMatch: &matcherv3.Matcher_OnMatch_Matcher{Matcher: &matcherv3.Matcher{
-				MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
-					Input:    sni,
-					TreeType: &matcherv3.Matcher_MatcherTree_ExactMatchMap{ExactMatchMap: &matcherv3.Matcher_MatcherTree_MatchMap{Map: byName}},
-				}},
-				OnNoMatch: passthrough,
-			}}}
-		}
-		for _, a := range pod.Addrs {
-			key := a.Unmap().String()
-			if _, dup := byAddr[key]; dup {
-				// Two pods never share an address. If the API shows it for a
-				// moment, neither is decrypted until it settles.
-				byAddr[key] = passthrough
-				continue
-			}
-			byAddr[key] = onPod
-		}
+	for _, a := range sources {
+		byAddr[a.Unmap().String()] = byProtocol
 	}
 	if len(byAddr) == 0 {
 		// An exact map needs an entry. This one is the unspecified address,
-		// which is never a connection's source.
-		byAddr["0.0.0.0"] = passthrough
+		// which is never a connection's source; it maps to L4 only.
+		byAddr["0.0.0.0"] = l4Action
 	}
 	return &matcherv3.Matcher{
 		MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{

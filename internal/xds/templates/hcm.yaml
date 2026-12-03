@@ -1,41 +1,12 @@
-# One decrypt chain. The node controller renders this once per name in the host set and
-# serves the result over LDS. {{.Name}} is the hostname; nothing else varies between chains.
-#
-# The chain is picked by the listener's matcher from the pod's address and the SNI together,
-# so it has no filter_chain_match of its own.
-name: decrypt/{{.Name}}
-transport_socket:
-  name: envoy.transport_sockets.tls
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-    # A resumed session would skip the certificate this chain serves.
-    disable_stateless_session_resumption: true
-    disable_stateful_session_resumption: true
-    common_tls_context:
-      alpn_protocols: [h2, http/1.1]
-      # A plain SDS secret, named after the host. Envoy subscribes when the chain is added,
-      # so no handshake waits on SDS. initial_fetch_timeout 0: a chain whose leaf has not
-      # arrived never goes live, and the name keeps passing through until it does.
-      tls_certificate_sds_secret_configs:
-      - name: {{.Name}}
-        sds_config:
-          resource_api_version: V3
-          initial_fetch_timeout: 0s
-          api_config_source:
-            api_type: DELTA_GRPC
-            transport_api_version: V3
-            grpc_services: [{ envoy_grpc: { cluster_name: {{.XDSCluster}} } }]
-filters:
-- name: envoy.filters.network.http_connection_manager
+{{/* The HTTP connection manager both HTTP chains share. .Cluster is the upstream. */}}
+{{define "hcm"}}- name: envoy.filters.network.http_connection_manager
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-    # One prefix per chain: the node controller reads downstream_cx_active under it to
-    # know whether the name has open connections.
     stat_prefix: {{.StatPrefix}}
     codec_type: AUTO
     # The remote address is the socket's, never the X-Forwarded-For header's. The
     # processor keys the pod's identity on it. skip_xff_append keeps the pod's address
-    # out of the request to the provider.
+    # out of the request upstream.
     use_remote_address: true
     skip_xff_append: true
     upgrade_configs: [{ upgrade_type: websocket }]
@@ -58,8 +29,9 @@ filters:
             sni: "%REQUESTED_SERVER_NAME%"
             chain: "%FILTER_CHAIN_NAME%"
             downstream: "%DOWNSTREAM_REMOTE_ADDRESS%"
+            orig_dst: "%DOWNSTREAM_LOCAL_ADDRESS%"
             upstream_host: "%UPSTREAM_HOST%"
-            orig_dst: "%DYNAMIC_METADATA(kubescape.sandbox.audit:orig_dst)%"
+            upstream_failure: "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
             namespace: "%DYNAMIC_METADATA(kubescape.sandbox.audit:namespace)%"
             pod: "%DYNAMIC_METADATA(kubescape.sandbox.audit:pod)%"
             fail_posture: "%DYNAMIC_METADATA(kubescape.sandbox.audit:fail_posture)%"
@@ -86,43 +58,35 @@ filters:
           response_body_mode: FULL_DUPLEX_STREAMED
           request_trailer_mode: SEND
           response_trailer_mode: SEND
-        # The processor looks the downstream remote address up in the connection table,
-        # and puts the request's protocol on its record.
-        request_attributes: [source.address, request.protocol]
+        # The processor looks the downstream remote address up in the connection table.
+        # The original destination and the SNI are for its Host checks.
+        request_attributes: [source.address, destination.address, connection.requested_server_name, request.protocol]
         # kubescape.sandbox.attribution is empty with this config. It stays forwarded so
         # that, if a proxy_protocol filter is ever added, the processor flags the identity
         # a client claims and does not use it.
         metadata_options:
           forwarding_namespaces: { untyped: [kubescape.sandbox.attribution] }
           receiving_namespaces: { untyped: [kubescape.sandbox.audit] }
-    - name: envoy.filters.http.dynamic_forward_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
-        # Must equal the dfp cluster's cache in the bootstrap.
-        dns_cache_config:
-          name: dfp_cache
-          dns_lookup_family: V4_ONLY
     - name: envoy.filters.http.router
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
     route_config:
       name: {{.StatPrefix}}
-      # Clients must not learn about HTTP/3: UDP 443 to these hosts is blocked at the node.
+      # Clients must not learn about HTTP/3: UDP 443 is not proxied.
       response_headers_to_remove: [alt-svc]
-      # Ask the provider for an uncompressed response, so the processor reads the stream.
-      # Applied at the router, after ext_proc, so the processor still records what the
-      # client asked for.
+      # Ask for an uncompressed response, so the processor reads the stream. Applied at
+      # the router, after ext_proc, so the processor still records what the client asked for.
       request_headers_to_add:
       - header: { key: accept-encoding, value: identity }
         append_action: OVERWRITE_IF_EXISTS_OR_ADD
       # use_remote_address can add this header with the pod's address.
       request_headers_to_remove: [x-envoy-external-address]
-      # Only this chain's name is routable. The client controls the Host header; one that
-      # differs from the SNI it was decrypted for gets a 404 and reaches no upstream. The
-      # dynamic forward proxy resolves the Host, so this also pins the upstream to the name.
+      # Any Host: policy runs on it in the processor. The upstream is always the original
+      # destination the pod connected to, never one picked from the Host or the SNI.
       virtual_hosts:
-      - name: {{.Name}}
-        domains: ["{{.Name}}", "{{.Name}}:443"]
+      - name: all
+        domains: ["*"]
         routes:
         - match: { prefix: "/" }
-          route: { cluster: {{.DecryptCluster}}, timeout: 0s, idle_timeout: 300s }
+          route: { cluster: {{.Cluster}}, timeout: 0s, idle_timeout: 300s }
+{{end}}

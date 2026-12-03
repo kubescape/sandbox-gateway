@@ -110,12 +110,13 @@ func TestCaptureLevels(t *testing.T) {
 // A request the policy stage blocks is not captured at all.
 func TestCaptureSkipsRequestsBlockedBeforeTheBody(t *testing.T) {
 	exp := &fakeExporter{}
-	_, h := start(t, Config{Evaluator: allowAll(), Policies: policies(section("uid-a", 4)),
+	// A deny pod with nothing cached is refused at the headers.
+	_, h := start(t, Config{Evaluator: allowAll(), Policies: policies(),
 		Capture: capture.NewPolicy(capture.Config{DefaultLevel: capture.LevelFull}, nil), Exporter: exp})
 	if _, blocked := oneRequest(t, h, "api.openai.com"); !blocked {
 		t.Fatal("not blocked")
 	}
-	if rec := h.waitRecords(t, 1)[0]; rec.Verdict.Rule != RuleHostNotDecrypted {
+	if rec := h.waitRecords(t, 1)[0]; rec.Verdict.Rule != RuleNoCachedPolicy {
 		t.Fatalf("record: %+v", rec)
 	}
 	if n := len(exp.all()); n != 0 {

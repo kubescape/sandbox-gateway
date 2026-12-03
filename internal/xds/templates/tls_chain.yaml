@@ -1,0 +1,29 @@
+# The TLS chain: every ClientHello, whatever its SNI. Envoy asks the node controller for
+# the SNI's leaf over the ADS stream during the handshake (on_demand_secret). The node
+# controller always answers: a leaf, or a refusal that fails the handshake at once.
+name: tls
+# Bounds a handshake that waits on a leaf. Without it an unanswered ask hangs forever.
+transport_socket_connect_timeout: {{.TLSConnectTimeout}}
+transport_socket:
+  name: envoy.transport_sockets.tls
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+    # On-demand secrets need both resumption modes off: a resumed session skips selection.
+    disable_stateless_session_resumption: true
+    disable_stateful_session_resumption: true
+    common_tls_context:
+      alpn_protocols: [h2, http/1.1]
+      custom_tls_certificate_selector:
+        name: envoy.tls.certificate_selectors.on_demand_secret
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_selectors.on_demand_secret.v3.Config
+          # The handshake timeout above bounds the wait, not this.
+          config_source: { ads: {}, resource_api_version: V3, initial_fetch_timeout: 0s }
+          certificate_mapper:
+            name: envoy.tls.certificate_mappers.sni
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.sni.v3.SNI
+              # Asked for when there is no SNI; the node controller always refuses it.
+              default_value: {{.DefaultSecret}}
+filters:
+{{template "hcm" .}}

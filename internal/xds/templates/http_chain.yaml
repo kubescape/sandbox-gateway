@@ -1,0 +1,5 @@
+# The plain HTTP chain: a connection whose first bytes are an HTTP/1 request line or the
+# HTTP/2 preface, on any port.
+name: http
+filters:
+{{template "hcm" .}}

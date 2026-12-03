@@ -1,5 +1,5 @@
 {
-  "name": "egress_tls",
+  "name": "egress",
   "address": {
     "socketAddress": {
       "address": "0.0.0.0",
@@ -13,15 +13,14 @@
           "name": "envoy.filters.network.http_connection_manager",
           "typedConfig": {
             "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
-            "statPrefix": "egress_api_anthropic_com",
+            "statPrefix": "egress_tls",
             "routeConfig": {
-              "name": "egress_api_anthropic_com",
+              "name": "egress_tls",
               "virtualHosts": [
                 {
-                  "name": "api.anthropic.com",
+                  "name": "all",
                   "domains": [
-                    "api.anthropic.com",
-                    "api.anthropic.com:443"
+                    "*"
                   ],
                   "routes": [
                     {
@@ -29,7 +28,7 @@
                         "prefix": "/"
                       },
                       "route": {
-                        "cluster": "dfp",
+                        "cluster": "orig_dst_tls",
                         "timeout": "0s",
                         "idleTimeout": "300s"
                       }
@@ -73,6 +72,8 @@
                   },
                   "requestAttributes": [
                     "source.address",
+                    "destination.address",
+                    "connection.requested_server_name",
                     "request.protocol"
                   ],
                   "metadataOptions": {
@@ -86,16 +87,6 @@
                         "kubescape.sandbox.audit"
                       ]
                     }
-                  }
-                }
-              },
-              {
-                "name": "envoy.filters.http.dynamic_forward_proxy",
-                "typedConfig": {
-                  "@type": "type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig",
-                  "dnsCacheConfig": {
-                    "name": "dfp_cache",
-                    "dnsLookupFamily": "V4_ONLY"
                   }
                 }
               },
@@ -127,7 +118,7 @@
                       "mode": "%DYNAMIC_METADATA(kubescape.sandbox.audit:mode)%",
                       "model": "%DYNAMIC_METADATA(kubescape.sandbox.audit:model)%",
                       "namespace": "%DYNAMIC_METADATA(kubescape.sandbox.audit:namespace)%",
-                      "orig_dst": "%DYNAMIC_METADATA(kubescape.sandbox.audit:orig_dst)%",
+                      "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
                       "path": "%REQ(:PATH)%",
                       "pod": "%DYNAMIC_METADATA(kubescape.sandbox.audit:pod)%",
                       "request_id": "%REQ(X-REQUEST-ID)%",
@@ -137,6 +128,7 @@
                       "status": "%RESPONSE_CODE%",
                       "stop_reason": "%DYNAMIC_METADATA(kubescape.sandbox.audit:stop_reason)%",
                       "ttfb_ms": "%RESPONSE_DURATION%",
+                      "upstream_failure": "%UPSTREAM_TRANSPORT_FAILURE_REASON%",
                       "upstream_host": "%UPSTREAM_HOST%",
                       "would_deny": "%DYNAMIC_METADATA(kubescape.sandbox.audit:would_deny)%"
                     }
@@ -159,26 +151,24 @@
         "typedConfig": {
           "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
           "commonTlsContext": {
-            "tlsCertificateSdsSecretConfigs": [
-              {
-                "name": "api.anthropic.com",
-                "sdsConfig": {
-                  "apiConfigSource": {
-                    "apiType": "DELTA_GRPC",
-                    "transportApiVersion": "V3",
-                    "grpcServices": [
-                      {
-                        "envoyGrpc": {
-                          "clusterName": "xds"
-                        }
-                      }
-                    ]
-                  },
+            "customTlsCertificateSelector": {
+              "name": "envoy.tls.certificate_selectors.on_demand_secret",
+              "typedConfig": {
+                "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_selectors.on_demand_secret.v3.Config",
+                "configSource": {
+                  "ads": {},
                   "initialFetchTimeout": "0s",
                   "resourceApiVersion": "V3"
+                },
+                "certificateMapper": {
+                  "name": "envoy.tls.certificate_mappers.sni",
+                  "typedConfig": {
+                    "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.sni.v3.SNI",
+                    "defaultValue": "no-sni.refused.invalid"
+                  }
                 }
               }
-            ],
+            },
             "alpnProtocols": [
               "h2",
               "http/1.1"
@@ -188,7 +178,8 @@
           "disableStatefulSessionResumption": true
         }
       },
-      "name": "decrypt/api.anthropic.com"
+      "transportSocketConnectTimeout": "5s",
+      "name": "tls"
     },
     {
       "filters": [
@@ -196,15 +187,14 @@
           "name": "envoy.filters.network.http_connection_manager",
           "typedConfig": {
             "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
-            "statPrefix": "egress_api_openai_com",
+            "statPrefix": "egress_http",
             "routeConfig": {
-              "name": "egress_api_openai_com",
+              "name": "egress_http",
               "virtualHosts": [
                 {
-                  "name": "api.openai.com",
+                  "name": "all",
                   "domains": [
-                    "api.openai.com",
-                    "api.openai.com:443"
+                    "*"
                   ],
                   "routes": [
                     {
@@ -212,7 +202,7 @@
                         "prefix": "/"
                       },
                       "route": {
-                        "cluster": "dfp",
+                        "cluster": "orig_dst",
                         "timeout": "0s",
                         "idleTimeout": "300s"
                       }
@@ -256,6 +246,8 @@
                   },
                   "requestAttributes": [
                     "source.address",
+                    "destination.address",
+                    "connection.requested_server_name",
                     "request.protocol"
                   ],
                   "metadataOptions": {
@@ -269,16 +261,6 @@
                         "kubescape.sandbox.audit"
                       ]
                     }
-                  }
-                }
-              },
-              {
-                "name": "envoy.filters.http.dynamic_forward_proxy",
-                "typedConfig": {
-                  "@type": "type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig",
-                  "dnsCacheConfig": {
-                    "name": "dfp_cache",
-                    "dnsLookupFamily": "V4_ONLY"
                   }
                 }
               },
@@ -310,7 +292,7 @@
                       "mode": "%DYNAMIC_METADATA(kubescape.sandbox.audit:mode)%",
                       "model": "%DYNAMIC_METADATA(kubescape.sandbox.audit:model)%",
                       "namespace": "%DYNAMIC_METADATA(kubescape.sandbox.audit:namespace)%",
-                      "orig_dst": "%DYNAMIC_METADATA(kubescape.sandbox.audit:orig_dst)%",
+                      "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
                       "path": "%REQ(:PATH)%",
                       "pod": "%DYNAMIC_METADATA(kubescape.sandbox.audit:pod)%",
                       "request_id": "%REQ(X-REQUEST-ID)%",
@@ -320,6 +302,7 @@
                       "status": "%RESPONSE_CODE%",
                       "stop_reason": "%DYNAMIC_METADATA(kubescape.sandbox.audit:stop_reason)%",
                       "ttfb_ms": "%RESPONSE_DURATION%",
+                      "upstream_failure": "%UPSTREAM_TRANSPORT_FAILURE_REASON%",
                       "upstream_host": "%UPSTREAM_HOST%",
                       "would_deny": "%DYNAMIC_METADATA(kubescape.sandbox.audit:would_deny)%"
                     }
@@ -337,224 +320,7 @@
           }
         }
       ],
-      "transportSocket": {
-        "name": "envoy.transport_sockets.tls",
-        "typedConfig": {
-          "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
-          "commonTlsContext": {
-            "tlsCertificateSdsSecretConfigs": [
-              {
-                "name": "api.openai.com",
-                "sdsConfig": {
-                  "apiConfigSource": {
-                    "apiType": "DELTA_GRPC",
-                    "transportApiVersion": "V3",
-                    "grpcServices": [
-                      {
-                        "envoyGrpc": {
-                          "clusterName": "xds"
-                        }
-                      }
-                    ]
-                  },
-                  "initialFetchTimeout": "0s",
-                  "resourceApiVersion": "V3"
-                }
-              }
-            ],
-            "alpnProtocols": [
-              "h2",
-              "http/1.1"
-            ]
-          },
-          "disableStatelessSessionResumption": true,
-          "disableStatefulSessionResumption": true
-        }
-      },
-      "name": "decrypt/api.openai.com"
-    },
-    {
-      "filters": [
-        {
-          "name": "envoy.filters.network.http_connection_manager",
-          "typedConfig": {
-            "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
-            "statPrefix": "egress_myres_openai_azure_com",
-            "routeConfig": {
-              "name": "egress_myres_openai_azure_com",
-              "virtualHosts": [
-                {
-                  "name": "myres.openai.azure.com",
-                  "domains": [
-                    "myres.openai.azure.com",
-                    "myres.openai.azure.com:443"
-                  ],
-                  "routes": [
-                    {
-                      "match": {
-                        "prefix": "/"
-                      },
-                      "route": {
-                        "cluster": "dfp",
-                        "timeout": "0s",
-                        "idleTimeout": "300s"
-                      }
-                    }
-                  ]
-                }
-              ],
-              "responseHeadersToRemove": [
-                "alt-svc"
-              ],
-              "requestHeadersToAdd": [
-                {
-                  "header": {
-                    "key": "accept-encoding",
-                    "value": "identity"
-                  },
-                  "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
-                }
-              ],
-              "requestHeadersToRemove": [
-                "x-envoy-external-address"
-              ]
-            },
-            "httpFilters": [
-              {
-                "name": "envoy.filters.http.ext_proc",
-                "typedConfig": {
-                  "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
-                  "grpcService": {
-                    "envoyGrpc": {
-                      "clusterName": "ext_proc"
-                    }
-                  },
-                  "processingMode": {
-                    "requestHeaderMode": "SEND",
-                    "responseHeaderMode": "SEND",
-                    "requestBodyMode": "FULL_DUPLEX_STREAMED",
-                    "responseBodyMode": "FULL_DUPLEX_STREAMED",
-                    "requestTrailerMode": "SEND",
-                    "responseTrailerMode": "SEND"
-                  },
-                  "requestAttributes": [
-                    "source.address",
-                    "request.protocol"
-                  ],
-                  "metadataOptions": {
-                    "forwardingNamespaces": {
-                      "untyped": [
-                        "kubescape.sandbox.attribution"
-                      ]
-                    },
-                    "receivingNamespaces": {
-                      "untyped": [
-                        "kubescape.sandbox.audit"
-                      ]
-                    }
-                  }
-                }
-              },
-              {
-                "name": "envoy.filters.http.dynamic_forward_proxy",
-                "typedConfig": {
-                  "@type": "type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig",
-                  "dnsCacheConfig": {
-                    "name": "dfp_cache",
-                    "dnsLookupFamily": "V4_ONLY"
-                  }
-                }
-              },
-              {
-                "name": "envoy.filters.http.router",
-                "typedConfig": {
-                  "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
-                }
-              }
-            ],
-            "streamIdleTimeout": "300s",
-            "accessLog": [
-              {
-                "name": "envoy.access_loggers.stdout",
-                "typedConfig": {
-                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
-                  "logFormat": {
-                    "jsonFormat": {
-                      "action": "%DYNAMIC_METADATA(kubescape.sandbox.audit:action)%",
-                      "authority": "%REQ(:AUTHORITY)%",
-                      "chain": "%FILTER_CHAIN_NAME%",
-                      "degraded": "%DYNAMIC_METADATA(kubescape.sandbox.audit:degraded)%",
-                      "downstream": "%DOWNSTREAM_REMOTE_ADDRESS%",
-                      "duration_ms": "%DURATION%",
-                      "early_eos": "%DYNAMIC_METADATA(kubescape.sandbox.audit:early_eos)%",
-                      "fail_posture": "%DYNAMIC_METADATA(kubescape.sandbox.audit:fail_posture)%",
-                      "flags": "%RESPONSE_FLAGS%",
-                      "kind": "access",
-                      "mode": "%DYNAMIC_METADATA(kubescape.sandbox.audit:mode)%",
-                      "model": "%DYNAMIC_METADATA(kubescape.sandbox.audit:model)%",
-                      "namespace": "%DYNAMIC_METADATA(kubescape.sandbox.audit:namespace)%",
-                      "orig_dst": "%DYNAMIC_METADATA(kubescape.sandbox.audit:orig_dst)%",
-                      "path": "%REQ(:PATH)%",
-                      "pod": "%DYNAMIC_METADATA(kubescape.sandbox.audit:pod)%",
-                      "request_id": "%REQ(X-REQUEST-ID)%",
-                      "rule_id": "%DYNAMIC_METADATA(kubescape.sandbox.audit:rule_id)%",
-                      "sni": "%REQUESTED_SERVER_NAME%",
-                      "start": "%START_TIME%",
-                      "status": "%RESPONSE_CODE%",
-                      "stop_reason": "%DYNAMIC_METADATA(kubescape.sandbox.audit:stop_reason)%",
-                      "ttfb_ms": "%RESPONSE_DURATION%",
-                      "upstream_host": "%UPSTREAM_HOST%",
-                      "would_deny": "%DYNAMIC_METADATA(kubescape.sandbox.audit:would_deny)%"
-                    }
-                  }
-                }
-              }
-            ],
-            "useRemoteAddress": true,
-            "skipXffAppend": true,
-            "upgradeConfigs": [
-              {
-                "upgradeType": "websocket"
-              }
-            ]
-          }
-        }
-      ],
-      "transportSocket": {
-        "name": "envoy.transport_sockets.tls",
-        "typedConfig": {
-          "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
-          "commonTlsContext": {
-            "tlsCertificateSdsSecretConfigs": [
-              {
-                "name": "myres.openai.azure.com",
-                "sdsConfig": {
-                  "apiConfigSource": {
-                    "apiType": "DELTA_GRPC",
-                    "transportApiVersion": "V3",
-                    "grpcServices": [
-                      {
-                        "envoyGrpc": {
-                          "clusterName": "xds"
-                        }
-                      }
-                    ]
-                  },
-                  "initialFetchTimeout": "0s",
-                  "resourceApiVersion": "V3"
-                }
-              }
-            ],
-            "alpnProtocols": [
-              "h2",
-              "http/1.1"
-            ]
-          },
-          "disableStatelessSessionResumption": true,
-          "disableStatefulSessionResumption": true
-        }
-      },
-      "name": "decrypt/myres.openai.azure.com"
+      "name": "http"
     },
     {
       "filters": [
@@ -562,7 +328,7 @@
           "name": "envoy.filters.network.tcp_proxy",
           "typedConfig": {
             "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
-            "statPrefix": "passthrough",
+            "statPrefix": "egress_l4",
             "cluster": "orig_dst",
             "accessLog": [
               {
@@ -576,7 +342,7 @@
                       "chain": "%FILTER_CHAIN_NAME%",
                       "downstream": "%DOWNSTREAM_REMOTE_ADDRESS%",
                       "flags": "%RESPONSE_FLAGS%",
-                      "kind": "passthrough",
+                      "kind": "l4",
                       "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
                       "sni": "%REQUESTED_SERVER_NAME%",
                       "start": "%START_TIME%",
@@ -589,7 +355,7 @@
           }
         }
       ],
-      "name": "passthrough"
+      "name": "l4"
     }
   ],
   "filterChainMatcher": {
@@ -606,19 +372,19 @@
             "matcher": {
               "matcherTree": {
                 "input": {
-                  "name": "sni",
+                  "name": "transport-protocol",
                   "typedConfig": {
-                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput"
+                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.TransportProtocolInput"
                   }
                 },
                 "exactMatchMap": {
                   "map": {
-                    "api.anthropic.com": {
+                    "tls": {
                       "action": {
                         "name": "chain",
                         "typedConfig": {
                           "@type": "type.googleapis.com/google.protobuf.StringValue",
-                          "value": "decrypt/api.anthropic.com"
+                          "value": "tls"
                         }
                       }
                     }
@@ -626,11 +392,54 @@
                 }
               },
               "onNoMatch": {
-                "action": {
-                  "name": "chain",
-                  "typedConfig": {
-                    "@type": "type.googleapis.com/google.protobuf.StringValue",
-                    "value": "passthrough"
+                "matcher": {
+                  "matcherTree": {
+                    "input": {
+                      "name": "application-protocol",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ApplicationProtocolInput"
+                      }
+                    },
+                    "exactMatchMap": {
+                      "map": {
+                        "'h2c'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.0'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.1'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "onNoMatch": {
+                    "action": {
+                      "name": "chain",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/google.protobuf.StringValue",
+                        "value": "l4"
+                      }
+                    }
                   }
                 }
               }
@@ -640,28 +449,19 @@
             "matcher": {
               "matcherTree": {
                 "input": {
-                  "name": "sni",
+                  "name": "transport-protocol",
                   "typedConfig": {
-                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput"
+                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.TransportProtocolInput"
                   }
                 },
                 "exactMatchMap": {
                   "map": {
-                    "api.openai.com": {
+                    "tls": {
                       "action": {
                         "name": "chain",
                         "typedConfig": {
                           "@type": "type.googleapis.com/google.protobuf.StringValue",
-                          "value": "decrypt/api.openai.com"
-                        }
-                      }
-                    },
-                    "myres.openai.azure.com": {
-                      "action": {
-                        "name": "chain",
-                        "typedConfig": {
-                          "@type": "type.googleapis.com/google.protobuf.StringValue",
-                          "value": "decrypt/myres.openai.azure.com"
+                          "value": "tls"
                         }
                       }
                     }
@@ -669,22 +469,56 @@
                 }
               },
               "onNoMatch": {
-                "action": {
-                  "name": "chain",
-                  "typedConfig": {
-                    "@type": "type.googleapis.com/google.protobuf.StringValue",
-                    "value": "passthrough"
+                "matcher": {
+                  "matcherTree": {
+                    "input": {
+                      "name": "application-protocol",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ApplicationProtocolInput"
+                      }
+                    },
+                    "exactMatchMap": {
+                      "map": {
+                        "'h2c'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.0'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.1'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "onNoMatch": {
+                    "action": {
+                      "name": "chain",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/google.protobuf.StringValue",
+                        "value": "l4"
+                      }
+                    }
                   }
                 }
-              }
-            }
-          },
-          "10.0.0.3": {
-            "action": {
-              "name": "chain",
-              "typedConfig": {
-                "@type": "type.googleapis.com/google.protobuf.StringValue",
-                "value": "passthrough"
               }
             }
           },
@@ -692,19 +526,19 @@
             "matcher": {
               "matcherTree": {
                 "input": {
-                  "name": "sni",
+                  "name": "transport-protocol",
                   "typedConfig": {
-                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput"
+                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.TransportProtocolInput"
                   }
                 },
                 "exactMatchMap": {
                   "map": {
-                    "api.anthropic.com": {
+                    "tls": {
                       "action": {
                         "name": "chain",
                         "typedConfig": {
                           "@type": "type.googleapis.com/google.protobuf.StringValue",
-                          "value": "decrypt/api.anthropic.com"
+                          "value": "tls"
                         }
                       }
                     }
@@ -712,11 +546,54 @@
                 }
               },
               "onNoMatch": {
-                "action": {
-                  "name": "chain",
-                  "typedConfig": {
-                    "@type": "type.googleapis.com/google.protobuf.StringValue",
-                    "value": "passthrough"
+                "matcher": {
+                  "matcherTree": {
+                    "input": {
+                      "name": "application-protocol",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ApplicationProtocolInput"
+                      }
+                    },
+                    "exactMatchMap": {
+                      "map": {
+                        "'h2c'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.0'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.1'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "onNoMatch": {
+                    "action": {
+                      "name": "chain",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/google.protobuf.StringValue",
+                        "value": "l4"
+                      }
+                    }
                   }
                 }
               }
@@ -738,6 +615,14 @@
       "typedConfig": {
         "@type": "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector"
       }
+    },
+    {
+      "name": "envoy.filters.listener.http_inspector",
+      "typedConfig": {
+        "@type": "type.googleapis.com/envoy.extensions.filters.listener.http_inspector.v3.HttpInspector"
+      }
     }
-  ]
+  ],
+  "listenerFiltersTimeout": "1s",
+  "continueOnListenerFiltersTimeout": true
 }

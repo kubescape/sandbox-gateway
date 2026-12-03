@@ -25,9 +25,9 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/kubescape/sandbox-gateway/internal/ads"
 	"github.com/kubescape/sandbox-gateway/internal/ca"
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 )
 
 // The default namespace always exists and is never terminating between tests.
@@ -161,7 +161,7 @@ func waitEstablished(t *testing.T, kubeconfig string) {
 	}
 }
 
-func liveWriter(client dynamic.Interface, node string, now *time.Time, counts *hostset.Counts) *Writer {
+func liveWriter(client dynamic.Interface, node string, now *time.Time, counts *ads.Counts) *Writer {
 	return &Writer{
 		Client: client, Node: node, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now: func() time.Time { return *now },
@@ -169,11 +169,11 @@ func liveWriter(client dynamic.Interface, node string, now *time.Time, counts *h
 			Envoy: func(context.Context) (envoyadmin.Info, error) {
 				return envoyadmin.Info{Version: "1.40.2", Live: true}, nil
 			},
-			Stats:     func(context.Context, string) (map[string]int64, error) { return nil, nil },
-			Processor: func(context.Context) Processor { return Processor{Up: true, Evaluator: "available"} },
-			Hosts:     func() hostset.Counts { return *counts },
-			Rejected:  func() []string { return nil },
-			Certs:     func() ca.State { return ca.State{ValidUntil: now.Add(time.Hour)} },
+			Stats:          func(context.Context, string) (map[string]int64, error) { return nil, nil },
+			Processor:      func(context.Context) Processor { return Processor{Up: true, Evaluator: "available"} },
+			Names:          func() ads.Counts { return *counts },
+			NodeController: func() bool { return true },
+			Certs:          func() ca.State { return ca.State{ValidUntil: now.Add(time.Hour)} },
 		},
 	}
 }
@@ -184,18 +184,18 @@ func readStatus(t *testing.T, c *cluster) (*unstructured.Unstructured, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exact, found, err := unstructured.NestedInt64(obj.Object, "status", "hosts", "exact")
+	cached, found, err := unstructured.NestedInt64(obj.Object, "status", "names", "cached")
 	if err != nil || !found {
-		t.Fatalf("status.hosts.exact: found=%v err=%v", found, err)
+		t.Fatalf("status.names.cached: found=%v err=%v", found, err)
 	}
-	return obj, exact
+	return obj, cached
 }
 
 func TestNodeControllerAccountCreatesAndUpdatesTheStatus(t *testing.T) {
 	c := newCluster(t)
 	ctx := t.Context()
 	now := time.Now()
-	counts := hostset.Counts{Exact: 5, Cap: 256}
+	counts := ads.Counts{Cached: 5, Cap: 5000}
 	w := liveWriter(c.as("node-controller"), c.node, &now, &counts)
 
 	// A fresh binding can take a moment to reach the authorizer.
@@ -213,7 +213,7 @@ func TestNodeControllerAccountCreatesAndUpdatesTheStatus(t *testing.T) {
 
 	obj, exact := readStatus(t, c)
 	if exact != 5 {
-		t.Fatalf("hosts.exact = %d, want 5", exact)
+		t.Fatalf("names.cached = %d, want 5", exact)
 	}
 	owners := obj.GetOwnerReferences()
 	if len(owners) != 1 || owners[0].Kind != "Node" || owners[0].Name != c.node || owners[0].UID == "" {
@@ -222,13 +222,13 @@ func TestNodeControllerAccountCreatesAndUpdatesTheStatus(t *testing.T) {
 	first := obj.GetResourceVersion()
 
 	now = now.Add(10 * time.Second)
-	counts.Exact = 9
+	counts.Cached = 9
 	if wrote, err := w.Tick(ctx); err != nil || !wrote {
 		t.Fatalf("update: wrote=%v err=%v", wrote, err)
 	}
 	obj, exact = readStatus(t, c)
 	if exact != 9 || obj.GetResourceVersion() == first {
-		t.Fatalf("after the update hosts.exact = %d, resourceVersion %s -> %s", exact, first, obj.GetResourceVersion())
+		t.Fatalf("after the update names.cached = %d, resourceVersion %s -> %s", exact, first, obj.GetResourceVersion())
 	}
 	var typed v1alpha1.SandboxGatewayNodeStatus
 	if err := runtimeFromUnstructured(obj, &typed); err != nil || typed.Status == nil || !typed.Status.Envoy.Up {
@@ -240,7 +240,7 @@ func TestOtherAccountsCannotWriteTheStatus(t *testing.T) {
 	c := newCluster(t)
 	ctx := t.Context()
 	now := time.Now()
-	counts := hostset.Counts{Exact: 5, Cap: 256}
+	counts := ads.Counts{Cached: 5, Cap: 5000}
 
 	// Before the object exists: the writer's create is refused.
 	other := liveWriter(c.as("other"), c.node, &now, &counts)

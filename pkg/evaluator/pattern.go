@@ -1,16 +1,4 @@
-// Package hostset keeps the set of hostnames the gateway decrypts on one node.
-//
-// Policy objects give two lists: exact hosts and host patterns. An exact host
-// is in the set as soon as an object on the node asks for it. A pattern never
-// goes to Envoy as a pattern: a hostname that matches one joins the set only
-// after node-agent has seen it in a workload's DNS answers. The SNI a client
-// sends is never enough. One cap covers every name in the set, so a pod
-// resolving many made-up names under a pattern, or a policy listing many
-// hosts, cannot grow it without bound.
-//
-// Envoy gets one filter chain per name with its own certificate, and leaves
-// are minted only for names in the set.
-package hostset
+package evaluator
 
 import (
 	"errors"
@@ -100,39 +88,12 @@ func globLabel(p, s string) bool {
 	return true
 }
 
-func normalize(h string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
-}
-
-// validHostname reports whether name is a plain DNS hostname: letters, digits
-// and hyphens in dot-separated labels. A wildcard label in a pattern matches
-// any bytes, so a learned name is checked here before it joins the set that
-// Envoy's listener is built from.
-func validHostname(name string) bool {
-	if name == "" || len(name) > 253 {
-		return false
-	}
-	for _, l := range strings.Split(name, ".") {
-		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
-			return false
-		}
-		for i := 0; i < len(l); i++ {
-			switch c := l[i]; {
-			case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
-			default:
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// Match reports whether host matches one policy host pattern, in the syntax
-// described above. An invalid pattern matches nothing.
-func Match(pattern, host string) bool {
-	pt, err := parsePattern(pattern)
+// matchPattern reports whether host matches one host pattern. An invalid
+// pattern matches nothing.
+func matchPattern(p, host string) bool {
+	pt, err := parsePattern(p)
 	if err != nil {
 		return false
 	}
-	return pt.match(normalize(host))
+	return pt.match(strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), ".")))
 }

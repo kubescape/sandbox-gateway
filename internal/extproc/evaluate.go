@@ -182,7 +182,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 // and runs the decision table before any body is read. With no policy source
 // it says to evaluate, and nothing else.
 func (s *Server) policyStage(t *txn) outcome {
-	t.in = input{HasEvaluator: s.cfg.Evaluator != nil, Sections: 1, HostInDecryptList: true}
+	t.in = input{HasEvaluator: s.cfg.Evaluator != nil, Sections: 1}
 	if t.rec.Identity != nil {
 		t.in.Posture = t.rec.Identity.Posture
 	}
@@ -198,7 +198,6 @@ func (s *Server) policyStage(t *txn) outcome {
 	t.sections = sections
 	t.in.Sections, t.in.Unresolved = len(sections), unresolved
 	t.in.Stale = s.cfg.Stale.Observe(cgroup, t.lookupFailingSince, s.cfg.Policies.LostSince(), unresolved > 0)
-	t.in.HostInDecryptList = inDecryptList(sections, t.rec.Authority)
 	o := decide(t.in)
 	t.rec.Degraded = o.Degraded
 	return o

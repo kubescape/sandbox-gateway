@@ -1,4 +1,4 @@
-package hostset
+package evaluator
 
 import (
 	"testing"
@@ -41,7 +41,7 @@ func TestBadPatterns(t *testing.T) {
 	}
 }
 
-func TestMatch(t *testing.T) {
+func TestMatchPattern(t *testing.T) {
 	for _, c := range []struct {
 		pattern, host string
 		want          bool
@@ -53,8 +53,8 @@ func TestMatch(t *testing.T) {
 		{"*.example.com", "API.Example.com.", true},
 		{"*", "anything.com", false},
 	} {
-		if got := Match(c.pattern, c.host); got != c.want {
-			t.Errorf("Match(%q, %q) = %v, want %v", c.pattern, c.host, got, c.want)
+		if got := matchPattern(c.pattern, c.host); got != c.want {
+			t.Errorf("matchPattern(%q, %q) = %v, want %v", c.pattern, c.host, got, c.want)
 		}
 	}
 }

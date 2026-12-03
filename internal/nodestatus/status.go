@@ -26,9 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/kubescape/sandbox-gateway/internal/ads"
 	"github.com/kubescape/sandbox-gateway/internal/ca"
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 )
 
 // The resources the writer touches. The service account needs get and create
@@ -89,10 +89,11 @@ type Sources struct {
 	Stats func(ctx context.Context, filter string) (map[string]int64, error)
 	// Processor probes the processor's health path.
 	Processor func(ctx context.Context) Processor
-	// Hosts and Rejected come from the host set.
-	Hosts    func() hostset.Counts
-	Rejected func() []string
-	// Certs is the authority's state.
+	// NodeController reports whether the node controller serves Envoy.
+	NodeController func() bool
+	// Names are the minter's counts.
+	Names func() ads.Counts
+	// Certs is the authority's state: the intermediate and the leaves held.
 	Certs func() ca.State
 }
 
@@ -148,15 +149,11 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 	st.DegradedDecisions = w.degraded
 	w.mu.Unlock()
 
-	counts := w.Sources.Hosts()
-	st.Hosts = v1alpha1.GatewayHostCounts{Exact: int64(counts.Exact), Learned: int64(counts.Learned), Cap: int64(counts.Cap)}
-	st.PassedThroughOverCap = int64(counts.OverCap)
-	st.Evictions = counts.Evictions
-	rejected := w.Sources.Rejected()
-	if len(rejected) > v1alpha1.MaxStatusRejectedPatterns {
-		rejected = rejected[:v1alpha1.MaxStatusRejectedPatterns]
-	}
-	st.RejectedPatterns = append([]string(nil), rejected...)
+	st.NodeController.Up = w.Sources.NodeController()
+	names := w.Sources.Names()
+	st.Names = v1alpha1.GatewayNameCounts{Cached: int64(names.Cached), Minted: names.Minted, Cap: int64(names.Cap)}
+	st.MintRateLimited = names.RateLimited
+	st.RefusedOverCap = names.RefusedOverCap
 	if certs := w.Sources.Certs(); !certs.ValidUntil.IsZero() {
 		until := metav1.NewTime(certs.ValidUntil.UTC())
 		st.DecryptValidUntil = &until

@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -152,14 +151,13 @@ func glob(p, s string) bool {
 	return strings.HasSuffix(s, last)
 }
 
-// matchHost matches a host entry: a name, or a pattern in the decrypt list's
-// syntax (internal/hostset).
+// matchHost matches a host entry: a name, or a pattern (see pattern.go).
 func matchHost(entry, host string) bool {
 	if host == "" {
 		return false
 	}
 	if strings.Contains(entry, "*") {
-		return hostset.Match(entry, host)
+		return matchPattern(entry, host)
 	}
 	entry = normalizeHost(entry)
 	return entry != "" && entry == host

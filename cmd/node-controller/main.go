@@ -1,8 +1,7 @@
 // Command node-controller is the gateway's control process on one node. It
-// serves Envoy its listeners (LDS) and leaf certificates (SDS), keeps the
-// node's host set from the policy objects and node-agent's DNS sightings,
-// answers the certificate health path, holds the node's intermediate CA and
-// writes the node's SandboxGatewayNodeStatus.
+// serves Envoy its listeners and, on demand, a leaf certificate for every SNI
+// over one delta ADS stream, answers the certificate health path, holds the
+// node's intermediate CA and writes the node's SandboxGatewayNodeStatus.
 package main
 
 import (
@@ -18,42 +17,45 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
-	listenerservicev3 "github.com/envoyproxy/go-control-plane/envoy/service/listener/v3"
-	secretv3 "github.com/envoyproxy/go-control-plane/envoy/service/secret/v3"
+	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	"google.golang.org/grpc"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
+	"github.com/kubescape/sandbox-gateway/internal/ads"
 	"github.com/kubescape/sandbox-gateway/internal/ca"
 	"github.com/kubescape/sandbox-gateway/internal/controller"
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
 	"github.com/kubescape/sandbox-gateway/internal/gatewaysock"
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 	"github.com/kubescape/sandbox-gateway/internal/nodestatus"
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
 	"github.com/kubescape/sandbox-gateway/internal/runutil"
-	"github.com/kubescape/sandbox-gateway/internal/sds"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
 )
 
 func main() {
-	listen := flag.String("listen", "unix:///run/kubescape-sandbox/xds.sock", "gRPC address Envoy fetches listeners and certificates from: unix:///path or host:port")
-	gatewaySock := flag.String("gateway-socket", "unix:///run/kubescape-sandbox/gateway.sock", "HTTP address for node-agent's DNS sightings (POST /v1/sightings) and the health listener's certificate path (GET /healthz/certs)")
-	adminSock := flag.String("envoy-admin", "/run/sandbox-gateway/envoy-admin.sock", "Envoy's admin unix socket; read for open connections per hostname")
+	listen := flag.String("listen", "unix:///run/kubescape-sandbox/xds.sock", "gRPC address of the ADS server Envoy fetches listeners and certificates from: unix:///path or host:port")
+	gatewaySock := flag.String("gateway-socket", "unix:///run/kubescape-sandbox/gateway.sock", "HTTP address of the health listener's certificate path (GET /healthz/certs)")
+	adminSock := flag.String("envoy-admin", "/run/sandbox-gateway/envoy-admin.sock", "Envoy's admin unix socket; read for the node status")
 	processorHealth := flag.String("processor-health-socket", "/run/kubescape-sandbox/processor-health.sock", "the processor's health unix socket; read for the node status")
 	node := flag.String("node-name", os.Getenv("NODE_NAME"), "name of the node this pod runs on (default $NODE_NAME)")
 	viewFile := flag.String("view-file", "", "read pods and policy objects from this YAML file, not from the API server (test stacks)")
-	nameCap := flag.Int("name-cap", 256, "most hostnames with a certificate and a filter chain on this node, exact and learned together")
+	nameCap := flag.Int("name-cap", 5000, "most names with a cached leaf on this node; a new name past it fails its handshake")
+	mintRate := flag.Float64("mint-rate", 100, "new names minted per second across the node; negative turns the limit off")
+	mintBurst := flag.Int("mint-burst", 50, "new names that may be minted at once")
+	mintMaxDelay := flag.Duration("mint-max-delay", 1500*time.Millisecond, "longest a new name waits for the mint rate limit before it is refused")
+	idleAfter := flag.Duration("idle-after", 20*time.Minute, "release a name not asked for in this long; negative never releases")
 	leafTTL := flag.Duration("leaf-ttl", time.Hour, "leaf validity; a leaf is renewed at half of it")
-	renew := flag.Duration("renew-every", time.Minute, "how often each Envoy stream is checked for renewed leaves to push")
+	renew := flag.Duration("renew-every", time.Minute, "how often cached leaves are checked for renewal and idle names released")
 	interTTL := flag.Duration("intermediate-ttl", 24*time.Hour, "validity of the stand-in intermediate; replaced at half of it")
 	port := flag.Uint("listener-port", 18443, "port of the redirect listener")
 	healthPort := flag.Uint("health-port", 18444, "port of the health listener node-agent probes")
-	decryptCluster := flag.String("decrypt-cluster", "dfp", "bootstrap cluster decrypted requests are routed to")
-	passthroughCluster := flag.String("passthrough-cluster", "orig_dst", "bootstrap cluster passthrough connections are forwarded through")
+	filterTimeout := flag.Duration("listener-filter-timeout", time.Second, "how long the redirect listener waits for a client's first bytes before it goes to the L4 chain")
+	tlsTimeout := flag.Duration("tls-connect-timeout", 5*time.Second, "bound on a downstream TLS handshake, the wait for its leaf included")
 	rootCert := flag.String("ca-cert", "", "root certificate (PEM) the stand-in intermediate is signed by; empty creates one in memory")
 	rootKey := flag.String("ca-key", "", "key of -ca-cert (PEM)")
 	genRoot := flag.Bool("gen-ca", false, "create the -ca-cert and -ca-key files if they do not exist (test stacks)")
@@ -104,40 +106,36 @@ func main() {
 	go view.Run(ctx)
 
 	admin := envoyadmin.New(*adminSock)
-	activity := &controller.Activity{Stats: admin.Stats}
-	set := hostset.NewNodeSet(*nameCap, activity.Busy)
-	lds := xds.NewLDS(log)
-	secrets := sds.New(sds.Gated{Allow: set.Contains, Leaves: authority}, log)
-	secrets.RenewEvery = *renew
-	// No secret is answered until the host set holds the chains Envoy may
-	// already run (see sds.Server.Ready).
-	secretsReady := make(chan struct{})
-	secrets.Ready = secretsReady
+	minter := ads.NewMinter(authority, ads.MinterConfig{
+		Cap: *nameCap, Rate: *mintRate, Burst: *mintBurst, MaxDelay: *mintMaxDelay, IdleAfter: *idleAfter,
+	})
+	server := ads.New(minter, log)
+	server.RenewEvery = *renew
+	go server.Run(ctx, authority.Replaced)
 	ctrl := &controller.Controller{
-		View: view, Set: set, Authority: authority, Listeners: lds, Activity: activity,
-		KickSecrets: secrets.Kick, Log: log, NodeAddrs: localAddrs,
-		Published: func() { close(secretsReady) },
-		Installed: func(ctx context.Context) ([]string, error) {
-			return admin.InstalledChains(ctx, xds.EgressListener)
+		View: view, Listeners: server, Log: log, NodeAddrs: localAddrs,
+		Config: xds.Config{
+			Port: uint32(*port), HealthPort: uint32(*healthPort),
+			ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
 		},
-		Config: xds.Config{Port: uint32(*port), HealthPort: uint32(*healthPort), DecryptCluster: *decryptCluster, PassthroughCluster: *passthroughCluster},
 	}
 	go ctrl.Run(ctx)
 
+	var serving atomic.Bool
 	// The node's status object, for the backend.
 	if client != nil {
 		status := &nodestatus.Writer{
 			Client: client, Node: *node, Log: log,
 			Sources: nodestatus.Sources{
 				Envoy: admin.ServerInfo, Stats: admin.Stats, Processor: nodestatus.ProbeProcessor(*processorHealth),
-				Hosts: set.Counts, Rejected: set.RejectedPatterns, Certs: authority.State,
+				NodeController: serving.Load, Names: minter.Counts, Certs: authority.State,
 			},
 		}
 		go status.Run(ctx)
 	}
 
-	// Sightings from node-agent.
-	sock := &gatewaysock.Handler{Observe: set.Observe, Changed: ctrl.Kick, Log: log, Certs: func() gatewaysock.Certs {
+	// The certificate health path, reached through Envoy's health listener.
+	sock := &gatewaysock.Handler{Certs: func() gatewaysock.Certs {
 		state := authority.State()
 		c := gatewaysock.Certs{CanDecrypt: state.CanDecrypt, RootFingerprint: state.RootFingerprint}
 		if !state.ValidUntil.IsZero() {
@@ -158,19 +156,20 @@ func main() {
 	}()
 
 	runutil.ServeDebug(*debug, func() any {
-		current, acked, rejected, reason := lds.Version()
+		current, acked, rejected, reason := server.Version()
 		state := authority.State()
 		return map[string]any{
-			"hosts":            set.Counts(),
-			"names":            set.Names(),
-			"rejected":         set.RejectedPatterns(),
+			"names":            minter.Counts(),
 			"view_synced":      view.Synced(),
 			"reconciles":       ctrl.Reconciles.Load(),
 			"reconcile_errors": ctrl.Errors.Load(),
-			"sightings":        sock.Sightings.Load(),
-			"lds":              map[string]any{"version": current, "acked": acked, "rejected": rejected, "reject_reason": reason, "pushes": lds.Stats.Pushes.Load(), "nacks": lds.Stats.Nacks.Load()},
-			"sds":              secrets.Snapshot(),
-			"certs":            map[string]any{"can_decrypt": state.CanDecrypt, "valid_until": state.ValidUntil, "root_fingerprint": state.RootFingerprint, "leaves": len(authority.Held())},
+			"listeners":        map[string]any{"version": current, "acked": acked, "rejected": rejected, "reject_reason": reason, "pushes": server.Stats.ListenerPush.Load()},
+			"ads": map[string]any{
+				"streams": server.Stats.Streams.Load(), "answered": server.Stats.Answered.Load(), "refused": server.Stats.Refused.Load(),
+				"renewed": server.Stats.Renewed.Load(), "released": server.Stats.Released.Load(),
+				"acks": server.Stats.Acks.Load(), "nacks": server.Stats.Nacks.Load(),
+			},
+			"certs": map[string]any{"can_decrypt": state.CanDecrypt, "valid_until": state.ValidUntil, "root_fingerprint": state.RootFingerprint, "leaves": len(authority.Held())},
 		}
 	})
 
@@ -179,13 +178,14 @@ func main() {
 		fatal(log, "listen "+*listen, err)
 	}
 	g := grpc.NewServer()
-	listenerservicev3.RegisterListenerDiscoveryServiceServer(g, lds)
-	secretv3.RegisterSecretDiscoveryServiceServer(g, secrets)
+	discoveryv3.RegisterAggregatedDiscoveryServiceServer(g, server)
 	go func() {
 		<-ctx.Done()
 		g.Stop()
 	}()
-	log.Info("node controller listening", "xds", *listen, "gateway_socket", *gatewaySock, "node", *node, "name_cap", *nameCap)
+	log.Info("node controller listening", "ads", *listen, "gateway_socket", *gatewaySock, "node", *node,
+		"name_cap", *nameCap, "mint_rate", *mintRate, "mint_max_delay", *mintMaxDelay, "idle_after", *idleAfter)
+	serving.Store(true)
 	if err := g.Serve(lis); err != nil {
 		fatal(log, "serve", err)
 	}
