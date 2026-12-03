@@ -1,0 +1,321 @@
+package ads
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/kubescape/sandbox-gateway/internal/ca"
+)
+
+// DefaultName is the name Envoy asks for when a ClientHello has no SNI. It is
+// never minted, so such a handshake fails at once.
+const DefaultName = "no-sni.refused.invalid"
+
+// Refusals. Each one goes back to Envoy as removed_resources.
+var (
+	ErrRefusedName = errors.New("ads: name is never minted")
+	ErrOverCap     = errors.New("ads: the node's name cap is reached")
+	ErrRateLimited = errors.New("ads: the mint rate limit is reached")
+)
+
+// Leaves mints and holds leaf certificates. *ca.Authority satisfies it.
+type Leaves interface {
+	// Leaf returns the leaf for name, minting or renewing it as needed.
+	Leaf(name string) (ca.Leaf, error)
+	// Forget drops the leaf held for name.
+	Forget(name string)
+}
+
+// MinterConfig bounds minting. Zero values take the defaults below.
+type MinterConfig struct {
+	// Cap is the most names cached at once. Default 5000.
+	Cap int
+	// Rate is new names minted per second across the node; < 0 turns the
+	// limit off. Default 100.
+	Rate float64
+	// Burst is how many new names may be minted at once. Default 50.
+	Burst int
+	// MaxDelay is the longest a new name waits for the rate limit before it
+	// is refused. Default 1.5s.
+	MaxDelay time.Duration
+	// IdleAfter releases a name not asked for or touched for this long.
+	// Default 20m; < 0 never releases.
+	IdleAfter time.Duration
+	Now       func() time.Time
+	// Sleep waits d or until ctx ends. Tests replace it.
+	Sleep func(ctx context.Context, d time.Duration) error
+}
+
+func (c MinterConfig) withDefaults() MinterConfig {
+	if c.Cap <= 0 {
+		c.Cap = 5000
+	}
+	if c.Rate == 0 {
+		c.Rate = 100
+	}
+	if c.Burst <= 0 {
+		c.Burst = 50
+	}
+	if c.MaxDelay <= 0 {
+		c.MaxDelay = 1500 * time.Millisecond
+	}
+	if c.IdleAfter == 0 {
+		c.IdleAfter = 20 * time.Minute
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Sleep == nil {
+		c.Sleep = sleep
+	}
+	return c
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Counts are the minter's counters, for the node status and the debug page.
+type Counts struct {
+	Cached, Cap int
+	// Minted counts new names minted since start; renewals are not counted.
+	Minted int64
+	// RateLimited counts new names the rate limit delayed or refused;
+	// RefusedRate only the refused ones.
+	RateLimited, RefusedRate int64
+	RefusedOverCap           int64
+	// RefusedName counts names that are never minted (DefaultName, .invalid,
+	// not a hostname).
+	RefusedName int64
+	Released    int64
+}
+
+// Minter decides which names get a leaf. It holds the node's set of cached
+// names, the cap over them, the global mint rate limit and the idle clock.
+type Minter struct {
+	leaves Leaves
+	cfg    MinterConfig
+	lim    *limiter
+
+	mu       sync.Mutex
+	names    map[string]time.Time // cached name -> last asked for or touched
+	lower    map[string]int       // lower-cased name -> cached names that map to it
+	pending  map[string]chan struct{}
+	inFlight int // new names holding a cap slot while they wait or mint
+
+	minted, rateLimited, refusedRate, refusedOverCap, refusedName, released atomic.Int64
+}
+
+// NewMinter returns a minter over leaves.
+func NewMinter(leaves Leaves, cfg MinterConfig) *Minter {
+	cfg = cfg.withDefaults()
+	return &Minter{
+		leaves: leaves, cfg: cfg,
+		lim:     newLimiter(cfg.Rate, cfg.Burst, cfg.MaxDelay, cfg.Now()),
+		names:   map[string]time.Time{},
+		lower:   map[string]int{},
+		pending: map[string]chan struct{}{},
+	}
+}
+
+// Mintable reports whether name may ever get a leaf: a hostname or an IP
+// literal, outside the reserved .invalid domain.
+func Mintable(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return true
+	}
+	n := strings.ToLower(name)
+	if n == "invalid" || strings.HasSuffix(n, ".invalid") {
+		return false
+	}
+	for _, l := range strings.Split(n, ".") {
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			switch c := l[i]; {
+			case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '_':
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Get returns the leaf for a name Envoy asked for. A new name takes a cap
+// slot and a rate-limit token, waiting at most MaxDelay for the token. Every
+// error is a refusal.
+func (m *Minter) Get(ctx context.Context, name string) (ca.Leaf, error) {
+	return m.get(ctx, name, true)
+}
+
+// Adopt is Get without the rate limit, for names Envoy already holds when it
+// reconnects: they were admitted once.
+func (m *Minter) Adopt(name string) (ca.Leaf, error) {
+	return m.get(context.Background(), name, false)
+}
+
+func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, error) {
+	if !Mintable(name) {
+		m.refusedName.Add(1)
+		return ca.Leaf{}, ErrRefusedName
+	}
+	for {
+		m.mu.Lock()
+		if _, ok := m.names[name]; ok {
+			m.names[name] = m.cfg.Now()
+			m.mu.Unlock()
+			return m.leaves.Leaf(name)
+		}
+		if wait, ok := m.pending[name]; ok {
+			// Another request is minting the same name; share its answer.
+			m.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ca.Leaf{}, ctx.Err()
+			}
+		}
+		if len(m.names)+m.inFlight >= m.cfg.Cap {
+			m.mu.Unlock()
+			m.refusedOverCap.Add(1)
+			return ca.Leaf{}, ErrOverCap
+		}
+		done := make(chan struct{})
+		m.pending[name] = done
+		m.inFlight++
+		m.mu.Unlock()
+		return m.mint(ctx, name, limited, done)
+	}
+}
+
+func (m *Minter) mint(ctx context.Context, name string, limited bool, done chan struct{}) (leaf ca.Leaf, err error) {
+	cached := false
+	defer func() {
+		m.mu.Lock()
+		m.inFlight--
+		delete(m.pending, name)
+		if cached {
+			m.names[name] = m.cfg.Now()
+			m.lower[strings.ToLower(name)]++
+		}
+		close(done)
+		m.mu.Unlock()
+	}()
+	if limited {
+		wait, ok := m.lim.reserve(m.cfg.Now())
+		if !ok {
+			m.rateLimited.Add(1)
+			m.refusedRate.Add(1)
+			return ca.Leaf{}, ErrRateLimited
+		}
+		if wait > 0 {
+			m.rateLimited.Add(1)
+			if err := m.cfg.Sleep(ctx, wait); err != nil {
+				m.lim.cancel()
+				return ca.Leaf{}, err
+			}
+		}
+	}
+	leaf, err = m.leaves.Leaf(name)
+	if err != nil {
+		return ca.Leaf{}, err
+	}
+	cached = true
+	m.minted.Add(1)
+	return leaf, nil
+}
+
+// Current returns the leaf of a cached name, renewed if it is past half its
+// life. ok is false for a name that is not cached.
+func (m *Minter) Current(name string) (leaf ca.Leaf, ok bool, err error) {
+	m.mu.Lock()
+	_, ok = m.names[name]
+	m.mu.Unlock()
+	if !ok {
+		return ca.Leaf{}, false, nil
+	}
+	leaf, err = m.leaves.Leaf(name)
+	return leaf, true, err
+}
+
+// Touch marks a cached name as in use, so it is not released as idle.
+func (m *Minter) Touch(name string) {
+	m.mu.Lock()
+	if _, ok := m.names[name]; ok {
+		m.names[name] = m.cfg.Now()
+	}
+	m.mu.Unlock()
+}
+
+// Sweep releases the names idle for IdleAfter and returns them.
+func (m *Minter) Sweep() []string {
+	if m.cfg.IdleAfter < 0 {
+		return nil
+	}
+	now := m.cfg.Now()
+	m.mu.Lock()
+	var gone []string
+	for name, used := range m.names {
+		if now.Sub(used) >= m.cfg.IdleAfter {
+			gone = append(gone, name)
+			m.releaseLocked(name)
+		}
+	}
+	m.mu.Unlock()
+	sort.Strings(gone)
+	return gone
+}
+
+func (m *Minter) releaseLocked(name string) {
+	delete(m.names, name)
+	m.released.Add(1)
+	lc := strings.ToLower(name)
+	if m.lower[lc]--; m.lower[lc] <= 0 {
+		delete(m.lower, lc)
+		m.leaves.Forget(name)
+	}
+}
+
+// Names returns the cached names, sorted.
+func (m *Minter) Names() []string {
+	m.mu.Lock()
+	out := make([]string, 0, len(m.names))
+	for n := range m.names {
+		out = append(out, n)
+	}
+	m.mu.Unlock()
+	sort.Strings(out)
+	return out
+}
+
+// Counts returns the counters now.
+func (m *Minter) Counts() Counts {
+	m.mu.Lock()
+	cached := len(m.names)
+	m.mu.Unlock()
+	return Counts{
+		Cached: cached, Cap: m.cfg.Cap, Minted: m.minted.Load(),
+		RateLimited: m.rateLimited.Load(), RefusedRate: m.refusedRate.Load(),
+		RefusedOverCap: m.refusedOverCap.Load(), RefusedName: m.refusedName.Load(),
+		Released: m.released.Load(),
+	}
+}

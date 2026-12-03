@@ -1,0 +1,578 @@
+// Package ads serves Envoy its listeners and leaf certificates over one delta
+// ADS stream.
+//
+// Listeners are set by the reconcile loop and pushed as they change. Leaves
+// are asked for by Envoy's on_demand_secret selector, one name per SNI, and
+// every ask is answered: with a leaf, or with the name in removed_resources,
+// which fails that handshake at once. Envoy never asks again for a name it
+// holds, so renewed leaves are pushed, and idle names are released with
+// removed_resources.
+package ads
+
+import (
+	"context"
+	"errors"
+	"hash/fnv"
+	"io"
+	"log/slog"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+
+	"github.com/kubescape/sandbox-gateway/internal/ca"
+)
+
+// xDS type URLs served here.
+const (
+	ListenerTypeURL = "type.googleapis.com/envoy.config.listener.v3.Listener"
+	SecretTypeURL   = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret"
+)
+
+// maxPerResponse bounds the resources in one pushed response.
+const maxPerResponse = 1000
+
+// Stats are counters for the debug page.
+type Stats struct {
+	Streams      atomic.Int64 // open streams
+	Answered     atomic.Int64 // secret asks answered with a leaf
+	Refused      atomic.Int64 // secret asks answered with removed_resources
+	Renewed      atomic.Int64 // leaves pushed because they changed
+	Released     atomic.Int64 // names pushed in removed_resources as idle
+	ListenerPush atomic.Int64
+	Acks, Nacks  atomic.Int64
+}
+
+// Server implements the delta Aggregated Discovery Service.
+type Server struct {
+	discoveryv3.UnimplementedAggregatedDiscoveryServiceServer
+	minter *Minter
+	log    *slog.Logger
+	Stats  Stats
+	// RenewEvery is how often cached leaves are checked for renewal and idle
+	// names swept. Default 1m.
+	RenewEvery time.Duration
+
+	nonce atomic.Uint64
+
+	mu        sync.Mutex
+	listeners map[string]*discoveryv3.Resource // name -> resource with its version
+	lversion  string                           // hash over every listener
+	lchanged  chan struct{}                    // closed and remade on every listener change
+	acked     string                           // last listener version an Envoy accepted
+	rejected  string
+	rejectMsg string
+	streams   map[*stream]struct{}
+	kick      chan struct{}
+}
+
+// New returns a server that mints through minter.
+func New(minter *Minter, log *slog.Logger) *Server {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Server{
+		minter: minter, log: log,
+		listeners: map[string]*discoveryv3.Resource{},
+		lchanged:  make(chan struct{}),
+		streams:   map[*stream]struct{}{},
+		kick:      make(chan struct{}, 1),
+	}
+}
+
+// SetListeners replaces the listeners. It reports whether they changed;
+// when they did not, nothing is pushed.
+func (s *Server) SetListeners(listeners ...*listenerv3.Listener) (bool, error) {
+	byName := make(map[string]*discoveryv3.Resource, len(listeners))
+	names := make([]string, 0, len(listeners))
+	all := fnv.New64a()
+	for _, l := range listeners {
+		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(l)
+		if err != nil {
+			return false, err
+		}
+		h := fnv.New64a()
+		_, _ = h.Write(raw)
+		byName[l.GetName()] = &discoveryv3.Resource{
+			Name: l.GetName(), Version: strconv.FormatUint(h.Sum64(), 16),
+			Resource: &anypb.Any{TypeUrl: ListenerTypeURL, Value: raw},
+		}
+		names = append(names, l.GetName())
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		_, _ = all.Write([]byte(n + "@" + byName[n].GetVersion() + "\x00"))
+	}
+	version := strconv.FormatUint(all.Sum64(), 16)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if version == s.lversion {
+		return false, nil
+	}
+	s.listeners, s.lversion = byName, version
+	close(s.lchanged)
+	s.lchanged = make(chan struct{})
+	return true, nil
+}
+
+// Version returns the listener version set last, the last one an Envoy
+// accepted, and the last one refused with its reason.
+func (s *Server) Version() (current, acked, rejected, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lversion, s.acked, s.rejected, s.rejectMsg
+}
+
+// Kick checks every cached leaf now. Call it after the intermediate changed.
+func (s *Server) Kick() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Run renews leaves and releases idle names until ctx ends. replaced, when
+// set, returns a channel closed when the intermediate is replaced.
+func (s *Server) Run(ctx context.Context, replaced func() <-chan struct{}) {
+	every := s.RenewEvery
+	if every <= 0 {
+		every = time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		var r <-chan struct{}
+		if replaced != nil {
+			r = replaced()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-s.kick:
+		case <-r:
+		}
+		s.Maintain()
+	}
+}
+
+// Maintain releases idle names and pushes every leaf that changed since it
+// was sent: renewed, or re-minted under a new intermediate.
+func (s *Server) Maintain() {
+	if gone := s.minter.Sweep(); len(gone) > 0 {
+		s.Stats.Released.Add(int64(len(gone)))
+		for _, st := range s.allStreams() {
+			st.remove(gone)
+		}
+		s.log.Info("released idle names", "names", len(gone))
+	}
+	for _, st := range s.allStreams() {
+		st.renew()
+	}
+}
+
+func (s *Server) allStreams() []*stream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*stream, 0, len(s.streams))
+	for st := range s.streams {
+		out = append(out, st)
+	}
+	return out
+}
+
+func (s *Server) nextNonce() string { return strconv.FormatUint(s.nonce.Add(1), 10) }
+
+// StreamAggregatedResources is not served: the bootstrap asks for delta.
+func (s *Server) StreamAggregatedResources(discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer) error {
+	return status.Error(codes.Unimplemented, "ads: only the delta transport is served")
+}
+
+// stream is one Envoy's ADS stream.
+type stream struct {
+	s      *Server
+	gs     discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer
+	ctx    context.Context
+	mu     sync.Mutex        // guards Send and the maps below
+	closed bool              // no Send after the handler returned
+	leaves map[string]string // secret name -> version sent
+	lsent  map[string]string // listener name -> version sent
+	nonces map[string]string // listener response nonce -> listener version
+}
+
+// DeltaAggregatedResources serves one stream.
+func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer) error {
+	ctx, cancel := context.WithCancel(gs.Context())
+	defer cancel()
+	st := &stream{s: s, gs: gs, ctx: ctx, leaves: map[string]string{}, lsent: map[string]string{}, nonces: map[string]string{}}
+	s.mu.Lock()
+	s.streams[st] = struct{}{}
+	s.mu.Unlock()
+	s.Stats.Streams.Add(1)
+	defer func() {
+		s.mu.Lock()
+		delete(s.streams, st)
+		s.mu.Unlock()
+		st.mu.Lock()
+		st.closed = true
+		st.mu.Unlock()
+		s.Stats.Streams.Add(-1)
+	}()
+
+	recvErr := make(chan error, 1)
+	reqs := make(chan *discoveryv3.DeltaDiscoveryRequest)
+	go func() {
+		for {
+			req, err := gs.Recv()
+			if err != nil {
+				recvErr <- err
+				return
+			}
+			select {
+			case reqs <- req:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	wantListeners := false
+	for {
+		s.mu.Lock()
+		changed := s.lchanged
+		s.mu.Unlock()
+		if wantListeners {
+			if err := st.pushListeners(); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-recvErr:
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		case req := <-reqs:
+			switch req.GetTypeUrl() {
+			case ListenerTypeURL:
+				st.onListenerRequest(req)
+				wantListeners = true
+			case SecretTypeURL:
+				st.onSecretRequest(req)
+			default:
+				return status.Errorf(codes.InvalidArgument, "ads: type %q is not served here", req.GetTypeUrl())
+			}
+		case <-changed:
+		}
+	}
+}
+
+func (st *stream) send(resp *discoveryv3.DeltaDiscoveryResponse) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.sendLocked(resp)
+}
+
+func (st *stream) sendLocked(resp *discoveryv3.DeltaDiscoveryResponse) error {
+	if st.closed {
+		return nil
+	}
+	resp.Nonce = st.s.nextNonce()
+	return st.gs.Send(resp)
+}
+
+// onListenerRequest records an ACK or a NACK. The first request on a stream
+// can carry the versions Envoy already holds, so they are not sent again.
+func (st *stream) onListenerRequest(req *discoveryv3.DeltaDiscoveryRequest) {
+	s := st.s
+	st.mu.Lock()
+	version := st.nonces[req.GetResponseNonce()]
+	delete(st.nonces, req.GetResponseNonce())
+	if req.GetResponseNonce() == "" {
+		for name, v := range req.GetInitialResourceVersions() {
+			st.lsent[name] = v
+		}
+	}
+	st.mu.Unlock()
+	if req.GetResponseNonce() == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d := req.GetErrorDetail(); d != nil {
+		s.Stats.Nacks.Add(1)
+		s.rejected, s.rejectMsg = version, d.GetMessage()
+		s.log.Error("envoy rejected the listeners", "version", version, "error", d.GetMessage())
+		return
+	}
+	s.Stats.Acks.Add(1)
+	if version != "" {
+		s.acked = version
+	}
+}
+
+// pushListeners sends the listeners that differ from what this stream holds.
+func (st *stream) pushListeners() error {
+	s := st.s
+	s.mu.Lock()
+	version, current := s.lversion, s.listeners
+	s.mu.Unlock()
+	if version == "" {
+		return nil // nothing set yet; Envoy waits
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	resp := &discoveryv3.DeltaDiscoveryResponse{TypeUrl: ListenerTypeURL, SystemVersionInfo: version}
+	for name, r := range current {
+		if st.lsent[name] != r.GetVersion() {
+			resp.Resources = append(resp.Resources, r)
+		}
+	}
+	for name := range st.lsent {
+		if _, ok := current[name]; !ok {
+			resp.RemovedResources = append(resp.RemovedResources, name)
+		}
+	}
+	if len(resp.Resources) == 0 && len(resp.RemovedResources) == 0 {
+		return nil
+	}
+	sort.Slice(resp.Resources, func(i, j int) bool { return resp.Resources[i].GetName() < resp.Resources[j].GetName() })
+	sort.Strings(resp.RemovedResources)
+	if err := st.sendLocked(resp); err != nil {
+		return err
+	}
+	for _, r := range resp.Resources {
+		st.lsent[r.GetName()] = r.GetVersion()
+	}
+	for _, n := range resp.RemovedResources {
+		delete(st.lsent, n)
+	}
+	st.nonces[resp.GetNonce()] = version
+	s.Stats.ListenerPush.Add(1)
+	return nil
+}
+
+// onSecretRequest answers every name asked for. Names Envoy already holds
+// from an earlier stream are adopted, not rate limited.
+func (st *stream) onSecretRequest(req *discoveryv3.DeltaDiscoveryRequest) {
+	s := st.s
+	if d := req.GetErrorDetail(); d != nil {
+		s.Stats.Nacks.Add(1)
+		s.log.Warn("envoy rejected secrets", "nonce", req.GetResponseNonce(), "error", d.GetMessage())
+	} else if req.GetResponseNonce() != "" {
+		s.Stats.Acks.Add(1)
+	}
+	if gone := req.GetResourceNamesUnsubscribe(); len(gone) > 0 {
+		st.mu.Lock()
+		for _, n := range gone {
+			delete(st.leaves, n)
+		}
+		st.mu.Unlock()
+	}
+	held := req.GetInitialResourceVersions()
+	if len(held) > 0 {
+		names := make([]string, 0, len(held))
+		for n := range held {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		go st.adopt(names, held)
+	}
+	for _, name := range req.GetResourceNamesSubscribe() {
+		if _, ok := held[name]; ok {
+			continue // adopted above
+		}
+		go st.answer(name)
+	}
+}
+
+// answer sends a leaf for name, or refuses it. It never leaves an ask
+// unanswered: a stream that ends first has no one left to answer.
+func (st *stream) answer(name string) {
+	leaf, err := st.s.minter.Get(st.ctx, name)
+	if err != nil {
+		if st.ctx.Err() != nil {
+			return
+		}
+		st.refuse([]string{name}, err)
+		return
+	}
+	st.sendLeaves([]named{{name, leaf}}, false)
+}
+
+// adopt takes the names Envoy kept across a reconnect. A name whose version
+// is current is left as Envoy holds it.
+func (st *stream) adopt(names []string, held map[string]string) {
+	var out []named
+	var refused []string
+	var why error
+	for _, name := range names {
+		leaf, err := st.s.minter.Adopt(name)
+		switch {
+		case errors.Is(err, ca.ErrNoIntermediate):
+			// Envoy's copy keeps serving; Maintain adopts it once there is
+			// an intermediate.
+			st.mu.Lock()
+			st.leaves[name] = held[name]
+			st.mu.Unlock()
+		case err != nil:
+			refused, why = append(refused, name), err
+		case version(leaf) == held[name]:
+			st.mu.Lock()
+			st.leaves[name] = held[name]
+			st.mu.Unlock()
+		default:
+			out = append(out, named{name, leaf})
+		}
+	}
+	if len(refused) > 0 {
+		st.refuse(refused, why)
+	}
+	st.sendLeaves(out, false)
+}
+
+type named struct {
+	name string
+	leaf ca.Leaf
+}
+
+func (st *stream) refuse(names []string, why error) {
+	for i := 0; i < len(names); i += maxPerResponse {
+		chunk := names[i:min(i+maxPerResponse, len(names))]
+		st.mu.Lock()
+		for _, n := range chunk {
+			delete(st.leaves, n)
+		}
+		err := st.sendLocked(&discoveryv3.DeltaDiscoveryResponse{TypeUrl: SecretTypeURL, RemovedResources: chunk})
+		st.mu.Unlock()
+		if err != nil {
+			return
+		}
+		st.s.Stats.Refused.Add(int64(len(chunk)))
+	}
+	st.s.log.Debug("refused names", "names", len(names), "first", names[0], "reason", why.Error())
+}
+
+func (st *stream) sendLeaves(leaves []named, renewal bool) {
+	for i := 0; i < len(leaves); i += maxPerResponse {
+		chunk := leaves[i:min(i+maxPerResponse, len(leaves))]
+		resp := &discoveryv3.DeltaDiscoveryResponse{TypeUrl: SecretTypeURL}
+		for _, l := range chunk {
+			res, err := secretResource(l.name, l.leaf)
+			if err != nil {
+				st.s.log.Error("encode secret", "name", l.name, "error", err)
+				continue
+			}
+			resp.Resources = append(resp.Resources, res)
+		}
+		st.mu.Lock()
+		err := st.sendLocked(resp)
+		if err == nil {
+			for _, r := range resp.Resources {
+				st.leaves[r.GetName()] = r.GetVersion()
+			}
+		}
+		st.mu.Unlock()
+		if err != nil {
+			return
+		}
+		if renewal {
+			st.s.Stats.Renewed.Add(int64(len(resp.Resources)))
+		} else {
+			st.s.Stats.Answered.Add(int64(len(resp.Resources)))
+		}
+	}
+}
+
+// remove tells Envoy the names are gone.
+func (st *stream) remove(names []string) {
+	st.mu.Lock()
+	var held []string
+	for _, n := range names {
+		if _, ok := st.leaves[n]; ok {
+			held = append(held, n)
+			delete(st.leaves, n)
+		}
+	}
+	st.mu.Unlock()
+	for i := 0; i < len(held); i += maxPerResponse {
+		chunk := held[i:min(i+maxPerResponse, len(held))]
+		if st.send(&discoveryv3.DeltaDiscoveryResponse{TypeUrl: SecretTypeURL, RemovedResources: chunk}) != nil {
+			return
+		}
+	}
+}
+
+// renew pushes every leaf whose version moved on since it was sent. A name
+// held from before a reconnect and not cached yet is adopted here.
+func (st *stream) renew() {
+	st.mu.Lock()
+	sent := make(map[string]string, len(st.leaves))
+	for n, v := range st.leaves {
+		sent[n] = v
+	}
+	st.mu.Unlock()
+	names := make([]string, 0, len(sent))
+	for n := range sent {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var out []named
+	var refused []string
+	var why error
+	for _, name := range names {
+		leaf, ok, err := st.s.minter.Current(name)
+		if !ok {
+			leaf, err = st.s.minter.Adopt(name)
+			if err != nil && !errors.Is(err, ca.ErrNoIntermediate) {
+				refused, why = append(refused, name), err
+				continue
+			}
+		}
+		if err != nil {
+			continue // no intermediate: what Envoy holds keeps serving
+		}
+		if version(leaf) != sent[name] {
+			out = append(out, named{name, leaf})
+		}
+	}
+	if len(refused) > 0 {
+		st.refuse(refused, why)
+	}
+	st.sendLeaves(out, true)
+}
+
+// version names one leaf: its serial, or its expiry when it has none.
+func version(leaf ca.Leaf) string {
+	if leaf.Serial != "" {
+		return leaf.Serial
+	}
+	return strconv.FormatInt(leaf.NotAfter.UnixNano(), 10)
+}
+
+func secretResource(name string, leaf ca.Leaf) (*discoveryv3.Resource, error) {
+	sec := &tlsv3.Secret{
+		Name: name,
+		Type: &tlsv3.Secret_TlsCertificate{TlsCertificate: &tlsv3.TlsCertificate{
+			CertificateChain: &corev3.DataSource{Specifier: &corev3.DataSource_InlineBytes{InlineBytes: leaf.CertPEM}},
+			PrivateKey:       &corev3.DataSource{Specifier: &corev3.DataSource_InlineBytes{InlineBytes: leaf.KeyPEM}},
+		}},
+	}
+	a, err := anypb.New(sec)
+	if err != nil {
+		return nil, err
+	}
+	return &discoveryv3.Resource{Name: name, Version: version(leaf), Resource: a}, nil
+}
