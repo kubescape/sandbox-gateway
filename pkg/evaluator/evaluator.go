@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/kubescape/sandbox-gateway/pkg/jsonscan"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
@@ -42,24 +43,34 @@ func New(r Registry) *Evaluator {
 }
 
 // Classify names the provider from the host and reads the model from the path
-// or from the body's top-level model field.
+// or from the body's top-level model field. A model that is present but
+// cannot be read (a body that is not JSON, fails to read, or has a model that
+// is not a string or is too long) gives hasModel with an empty model.
 func (e *Evaluator) Classify(host, path string, body io.Reader) (provider, model string, hasModel bool) {
 	ep, ok := e.registry.Endpoint(normalizeHost(host))
 	if !ok {
 		return "", "", false
 	}
 	if m, ok := e.registry.PathModel(ep.Provider, path); ok {
-		return ep.Provider, m, true
+		if m = strings.TrimSpace(m); m != "" {
+			return ep.Provider, m, true
+		}
 	}
 	if body == nil {
 		return ep.Provider, "", false
 	}
-	// A body cut short still yields the fields read before the cut.
-	fields, _ := jsonscan.Fields(body, maxModelLen, modelField)
-	if m := fields[modelField]; m != "" {
-		return ep.Provider, m, true
+	res, err := jsonscan.Scan(body, maxModelLen, modelField)
+	m, read := res.Fields[modelField]
+	switch {
+	case res.Empty && err == nil:
+		return ep.Provider, "", false
+	case err != nil || res.NotObject || (res.Present[modelField] && !read):
+		return ep.Provider, "", true
 	}
-	return ep.Provider, "", false
+	if m = strings.TrimSpace(m); m == "" {
+		return ep.Provider, "", false
+	}
+	return ep.Provider, m, true
 }
 
 // hit is the rule or default that decides.
@@ -83,7 +94,7 @@ func (e *Evaluator) Evaluate(_ context.Context, r plugin.Request) plugin.Verdict
 	for _, s := range active {
 		for i := range s.HTTP.Rules {
 			rule := &s.HTTP.Rules[i]
-			if !req.matches(&rule.Target) {
+			if !req.matches(&rule.Target, rule.Action == v1alpha1.ActionDeny) {
 				continue
 			}
 			h := hit{s: s, action: string(rule.Action), mode: ruleMode(rule, s), rule: rule.Name}
@@ -160,7 +171,7 @@ func activeSections(sections []plugin.PolicySection) []*plugin.PolicySection {
 
 func (r request) excepted(except []v1alpha1.HTTPException) bool {
 	for _, e := range except {
-		if r.matches(e.Target) {
+		if r.matches(e.Target, false) {
 			return true
 		}
 	}

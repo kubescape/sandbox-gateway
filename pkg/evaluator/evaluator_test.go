@@ -2,6 +2,8 @@ package evaluator
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/url"
 	"strings"
 	"testing"
@@ -22,7 +24,7 @@ func (fakeRegistry) Endpoint(host string) (Endpoint, bool) {
 		return Endpoint{Provider: "openai"}, true
 	case strings.HasPrefix(host, "bedrock-runtime.") && strings.HasSuffix(host, ".amazonaws.com"):
 		region := strings.TrimSuffix(strings.TrimPrefix(host, "bedrock-runtime."), ".amazonaws.com")
-		return Endpoint{Provider: "bedrock", Region: region, Regional: true}, true
+		return Endpoint{Provider: "bedrock", Region: region, Regional: true, AccountScoped: true}, true
 	}
 	return Endpoint{}, false
 }
@@ -498,5 +500,104 @@ func TestNoHTTPSectionIsNotActive(t *testing.T) {
 	for _, order := range [][]plugin.PolicySection{{empty, p}, {p, empty}} {
 		check(t, evaluate(t, "example.com", "/", ``, order...),
 			want{plugin.ActionAllow, plugin.ModeAudit, "default/other", "p", false})
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("encoded") }
+
+func TestUnreadableModel(t *testing.T) {
+	t.Parallel()
+	managed := section(t, "managed", "audit", designHTTP)
+	noOpus := section(t, "no-opus", "enforce", `
+default: {llm: allow, mcp: allow, other: allow}
+rules:
+  - {name: no-opus, target: {llm: {model: ["claude-opus-*"]}}, action: deny}
+`)
+	confined := want{plugin.ActionDeny, plugin.ModeAudit, confine, "managed", true}
+	passes := want{plugin.ActionAllow, plugin.ModeAudit, models, "managed", false}
+	opusDenied := want{plugin.ActionDeny, plugin.ModeEnforce, "no-opus", "no-opus", false}
+	opusPasses := want{plugin.ActionAllow, plugin.ModeEnforce, "default/llm", "no-opus", false}
+	long := `{"model":"claude-` + strings.Repeat("x", maxModelLen) + `"}`
+	tests := []struct {
+		name, host, path string
+		body             io.Reader
+		unknown          bool
+		managed, opus    want
+	}{
+		{"model not a string", "api.anthropic.com", "/v1/messages", strings.NewReader(`{"model":42}`), true, confined, opusDenied},
+		{"model over the length cap", "api.anthropic.com", "/v1/messages", strings.NewReader(long), true, confined, opusDenied},
+		{"body not JSON", "api.anthropic.com", "/v1/messages", strings.NewReader("\x1f\x8b\x08\x00"), true, confined, opusDenied},
+		{"body cut short", "api.anthropic.com", "/v1/messages", strings.NewReader(`{"model":"claude-3"`), true, confined, opusDenied},
+		{"body that fails to read", "api.anthropic.com", "/v1/messages", failingReader{}, true, confined, opusDenied},
+		{"no body: judged on provider", "api.anthropic.com", "/v1/models", nil, false, passes, opusPasses},
+		{"empty body: judged on provider", "api.anthropic.com", "/v1/models", strings.NewReader(""), false, passes, opusPasses},
+		{"blank model is no model", "api.anthropic.com", "/v1/messages", strings.NewReader(`{"model":"  "}`), false, passes, opusPasses},
+		{"JSON with no model", "api.anthropic.com", "/v1/files", strings.NewReader(`{"purpose":"x"}`), false, passes, opusPasses},
+		{"model in the path wins over an unreadable body", "bedrock-runtime.us-east-1.amazonaws.com",
+			"/model/anthropic.claude-3/invoke", failingReader{}, false, passes, opusPasses},
+	}
+	e := New(fakeRegistry{})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, model, has := e.Classify(tt.host, tt.path, tt.body)
+			if got := has && model == ""; got != tt.unknown {
+				t.Fatalf("Classify gave model %q hasModel %v, want unknown=%v", model, has, tt.unknown)
+			}
+			if model != strings.TrimSpace(model) {
+				t.Errorf("model %q not trimmed", model)
+			}
+			for _, c := range []struct {
+				s plugin.PolicySection
+				w want
+			}{{managed, tt.managed}, {noOpus, tt.opus}} {
+				v := e.Evaluate(context.Background(), plugin.Request{Host: tt.host, Path: tt.path, Model: model, HasModel: has,
+					Sections: []plugin.PolicySection{c.s}})
+				check(t, v, c.w)
+			}
+		})
+	}
+}
+
+func TestAccountScoping(t *testing.T) {
+	t.Parallel()
+	p := section(t, "p", "enforce", `
+default: {llm: deny, mcp: deny, other: allow}
+rules:
+  - {name: acct, target: {llm: {provider: [anthropic, bedrock], account: ["123456789012"]}}, action: allow}
+`)
+	d := section(t, "d", "enforce", `
+default: {llm: allow, mcp: allow, other: allow}
+rules:
+  - {name: not-this-account, target: {llm: {account: ["999999999999"]}}, action: deny}
+`)
+	arn := func(account string) string {
+		return "/model/" + url.PathEscape("arn:aws:bedrock:us-east-1:"+account+":inference-profile/us.anthropic.claude-3") + "/invoke"
+	}
+	allowed := want{plugin.ActionAllow, plugin.ModeEnforce, "acct", "p", false}
+	denied := want{plugin.ActionDeny, plugin.ModeEnforce, "default/llm", "p", false}
+	accountDeny := want{plugin.ActionDeny, plugin.ModeEnforce, "not-this-account", "d", false}
+	passes := want{plugin.ActionAllow, plugin.ModeEnforce, "default/llm", "d", false}
+	bedrock := "bedrock-runtime.us-east-1.amazonaws.com"
+	tests := []struct {
+		name, host, path, body string
+		allow, deny            want
+	}{
+		{"account does not apply to anthropic", "api.anthropic.com", "/v1/messages", `{"model":"claude-3"}`, allowed, passes},
+		{"bedrock ARN in the account", bedrock, arn("123456789012"), ``, allowed, passes},
+		{"bedrock ARN in another account", bedrock, arn("555555555555"), ``, denied, passes},
+		{"bedrock ARN in the denied account", bedrock, arn("999999999999"), ``, denied, accountDeny},
+		{"bedrock model with no account is unknown", bedrock, "/model/anthropic.claude-3/invoke", ``, denied, accountDeny},
+		{"bedrock unreadable model is unknown", bedrock, "/converse", `{"model":7}`, denied, accountDeny},
+		{"bedrock listing: no model, account does not apply", bedrock, "/foundation-models", ``, allowed, passes},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			check(t, evaluate(t, tt.host, tt.path, tt.body, p), tt.allow)
+			check(t, evaluate(t, tt.host, tt.path, tt.body, d), tt.deny)
+		})
 	}
 }

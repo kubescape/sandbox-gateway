@@ -15,7 +15,6 @@ package processor
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"log/slog"
 	"os"
@@ -111,12 +110,12 @@ func Run(o Options) {
 }
 
 func readCaptureConfig(path string) (capture.Config, error) {
-	var c capture.Config
-	b, err := os.ReadFile(path) //nolint:gosec // an operator-given path
+	f, err := os.Open(path) //nolint:gosec // an operator-given path
 	if err != nil {
-		return c, err
+		return capture.Config{}, err
 	}
-	return c, json.Unmarshal(b, &c)
+	defer func() { _ = f.Close() }()
+	return capture.ParseConfig(f)
 }
 
 // chooseEvaluator picks a registered evaluator, else the rule evaluator when

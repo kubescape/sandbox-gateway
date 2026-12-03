@@ -5,6 +5,11 @@
 package capture
 
 import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -91,15 +96,19 @@ func NewPolicy(cfg Config, mask MaskFunc) *Policy {
 }
 
 func defaultMask(cfg Config) MaskFunc {
-	var names []string
+	names := map[string]struct{}{}
 	if cfg.MaskKnownCredentialHeaders == nil || *cfg.MaskKnownCredentialHeaders {
-		names = append(names, KnownCredentialHeaders...)
+		for _, h := range KnownCredentialHeaders {
+			names[h] = struct{}{}
+		}
 	}
 	for _, h := range cfg.ExtraCredentialHeaders {
-		names = append(names, strings.ToLower(strings.TrimSpace(h)))
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			names[h] = struct{}{}
+		}
 	}
 	return func(name, value string) string {
-		if slices.Contains(names, strings.ToLower(name)) {
+		if _, ok := names[strings.ToLower(name)]; ok {
 			return "[masked]"
 		}
 		return value
@@ -112,7 +121,7 @@ func (p *Policy) Level(protocol, host, path string) Level {
 	if p == nil {
 		return LevelNone
 	}
-	host = strings.ToLower(host)
+	host = normalizeHost(host)
 	for _, r := range p.cfg.Rules {
 		if r.matches(protocol, host, path) {
 			return validLevel(r.Level)
@@ -134,16 +143,40 @@ func validLevel(l Level) Level {
 func (p *Policy) headerBlock(start string, h http.Header) []byte {
 	var b strings.Builder
 	b.WriteString(start + "\r\n")
-	keys := make([]string, 0, len(h))
-	for k := range h {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(h)) {
 		for _, v := range h[k] {
 			b.WriteString(k + ": " + p.mask(k, v) + "\r\n")
 		}
 	}
 	b.WriteString("\r\n")
 	return []byte(b.String())
+}
+
+// normalizeHost drops a port and a trailing dot, and lowers the case.
+func normalizeHost(h string) string {
+	h = strings.TrimSpace(h)
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+// ParseConfig reads a capture config and refuses unknown fields and levels.
+func ParseConfig(r io.Reader) (Config, error) {
+	var c Config
+	d := json.NewDecoder(r)
+	d.DisallowUnknownFields()
+	if err := d.Decode(&c); err != nil {
+		return c, fmt.Errorf("capture config: %w", err)
+	}
+	known := func(l Level) bool { return l == LevelNone || l == LevelHeaders || l == LevelFull }
+	if c.DefaultLevel != "" && !known(c.DefaultLevel) {
+		return c, fmt.Errorf("capture config: unknown defaultLevel %q", c.DefaultLevel)
+	}
+	for i, rule := range c.Rules {
+		if !known(rule.Level) {
+			return c, fmt.Errorf("capture config: rule %d: unknown level %q", i, rule.Level)
+		}
+	}
+	return c, nil
 }

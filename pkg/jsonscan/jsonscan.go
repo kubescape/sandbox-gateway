@@ -24,10 +24,28 @@ const readBuf = 32 << 10
 // Fields checks structure only as far as it needs to find the keys. It is not a
 // validator.
 func Fields(r io.Reader, maxValue int, keys ...string) (map[string]string, error) {
-	s := scanner{want: make(map[string]bool, len(keys)), max: maxValue, out: map[string]string{}}
+	res, err := Scan(r, maxValue, keys...)
+	return res.Fields, err
+}
+
+// Result is what Scan found.
+type Result struct {
+	Fields    map[string]string // as Fields returns them
+	Present   map[string]bool   // named keys present at the top level, whatever their value
+	Empty     bool              // the document is empty or only whitespace
+	NotObject bool              // the document does not start with '{'
+}
+
+// Scan is Fields with what the scanner saw besides the fields. A key in
+// Present but not in Fields has a value that is not a string or is too long.
+func Scan(r io.Reader, maxValue int, keys ...string) (Result, error) {
+	s := scanner{want: make(map[string]bool, len(keys)), max: maxValue, out: map[string]string{}, seen: map[string]bool{}}
 	for _, k := range keys {
 		s.want[k] = true
 		s.maxKey = max(s.maxKey, len(k))
+	}
+	result := func() Result {
+		return Result{Fields: s.out, Present: s.seen, Empty: !s.started && !s.notObject, NotObject: s.notObject}
 	}
 	buf := make([]byte, readBuf)
 	for {
@@ -37,12 +55,12 @@ func Fields(r io.Reader, maxValue int, keys ...string) (map[string]string, error
 		}
 		if err == io.EOF {
 			if s.started && !s.done {
-				return s.out, io.ErrUnexpectedEOF
+				return result(), io.ErrUnexpectedEOF
 			}
-			return s.out, nil
+			return result(), nil
 		}
 		if err != nil {
-			return s.out, err
+			return result(), err
 		}
 	}
 }
@@ -58,6 +76,7 @@ type scanner struct {
 	max    int
 	maxKey int
 	out    map[string]string
+	seen   map[string]bool
 
 	started, notObject, done bool
 	depth                    int
@@ -108,6 +127,7 @@ func (s *scanner) step(c byte) {
 			s.valuePending = false
 			if s.matched {
 				delete(s.out, s.key)
+				s.seen[s.key] = true
 				s.capture, s.limit = capValue, s.max
 			}
 		}
@@ -138,6 +158,7 @@ func (s *scanner) otherValue() {
 		s.valuePending = false
 		if s.matched {
 			delete(s.out, s.key)
+			s.seen[s.key] = true
 		}
 	}
 }

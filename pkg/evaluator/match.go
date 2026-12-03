@@ -30,16 +30,21 @@ type request struct {
 	endpoint Endpoint
 	provider bool // the host is a model provider endpoint
 	hasModel bool
-	models   []string // the spellings a model entry may match
-	account  string   // from a model ARN
+	// unknownModel: the request carries a model that could not be read.
+	unknownModel bool
+	models       []string // the spellings a model entry may match
+	account      string   // from a model ARN; empty is unknown
 }
 
 func (e *Evaluator) newRequest(host, method, path string, headers http.Header, model string, hasModel bool) request {
 	host = normalizeHost(host)
 	ep, ok := e.registry.Endpoint(host)
 	r := request{host: host, method: method, path: path, headers: headers, endpoint: ep, provider: ok, hasModel: hasModel}
-	if hasModel {
-		raw := strings.ToLower(strings.TrimSpace(model))
+	raw := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case hasModel && raw == "":
+		r.unknownModel = true
+	case hasModel:
 		spellings, account := e.registry.ModelSpellings(ep.Provider, host, raw)
 		r.models = append([]string{raw}, spellings...)
 		r.account = account
@@ -57,13 +62,15 @@ func (r request) trafficClass() string {
 
 // matches reports whether every predicate of t holds. A target with no
 // predicate this gateway knows matches nothing, so it never widens a rule.
-func (r request) matches(t *v1alpha1.HTTPTarget) bool {
+// An unknown model or account satisfies a deny's target and nothing else.
+func (r request) matches(t *v1alpha1.HTTPTarget, deny bool) bool {
 	if t == nil {
 		return false
 	}
+	matchLLM := func(t *v1alpha1.HTTPTarget) (bool, bool) { return r.matchLLM(t, deny) }
 	applied := false
 	for _, p := range []func(*v1alpha1.HTTPTarget) (applies, ok bool){
-		r.matchDestClass, r.matchHost, r.matchLLM,
+		r.matchDestClass, r.matchHost, matchLLM,
 		// method, path and header predicates go here.
 	} {
 		applies, ok := p(t)
@@ -90,8 +97,9 @@ func (r request) matchHost(t *v1alpha1.HTTPTarget) (bool, bool) {
 }
 
 // matchLLM: model applies only to a request that carries one, region only to a
-// regional endpoint. An llm target none of whose parts applies matches nothing.
-func (r request) matchLLM(t *v1alpha1.HTTPTarget) (bool, bool) {
+// regional endpoint, account only to an account-scoped provider and a request
+// with a model. An llm target none of whose parts applies matches nothing.
+func (r request) matchLLM(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
 	l := t.LLM
 	if l == nil || len(l.Provider)+len(l.Region)+len(l.Account)+len(l.Model) == 0 {
 		return false, false
@@ -100,22 +108,24 @@ func (r request) matchLLM(t *v1alpha1.HTTPTarget) (bool, bool) {
 		return true, false
 	}
 	applied := false
-	check := func(list []string, applies bool, f func(string) bool) bool {
+	check := func(list []string, applies, unknown bool, f func(string) bool) bool {
 		if len(list) == 0 || !applies {
 			return true
 		}
 		applied = true
+		if unknown {
+			return deny
+		}
 		return slices.ContainsFunc(list, f)
 	}
-	ok := check(l.Provider, true, func(p string) bool { return strings.EqualFold(p, r.endpoint.Provider) }) &&
-		check(l.Region, r.endpoint.Regional || r.endpoint.Region != "", func(g string) bool {
+	ok := check(l.Provider, true, false, func(p string) bool { return strings.EqualFold(p, r.endpoint.Provider) }) &&
+		check(l.Region, r.endpoint.Regional || r.endpoint.Region != "", false, func(g string) bool {
 			return r.endpoint.Region != "" && glob(g, r.endpoint.Region)
 		}) &&
-		check(l.Account, true, func(a string) bool { return r.account != "" && a == r.account }) &&
-		check(l.Model, r.hasModel, r.matchModel)
+		check(l.Account, r.endpoint.AccountScoped && r.hasModel, r.account == "", func(a string) bool { return a == r.account }) &&
+		check(l.Model, r.hasModel, r.unknownModel, r.matchModel)
 	return true, ok && applied
 }
-
 func (r request) matchModel(pattern string) bool {
 	return slices.ContainsFunc(r.models, func(m string) bool { return m != "" && glob(pattern, m) })
 }

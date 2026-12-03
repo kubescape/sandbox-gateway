@@ -93,7 +93,7 @@ func (p *Policy) Begin(id, protocol, host, method, path string, w plugin.Workloa
 		return nil
 	}
 	return &Recorder{p: p, ended: map[Direction]bool{}, now: time.Now, tx: Transaction{
-		ID: id, Workload: w, Protocol: protocol, Host: host, Method: method, Path: path, Level: l,
+		ID: id, Workload: w, Protocol: protocol, Host: normalizeHost(host), Method: method, Path: path, Level: l,
 	}}
 }
 

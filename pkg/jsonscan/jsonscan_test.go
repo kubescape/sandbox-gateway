@@ -204,3 +204,25 @@ func TestConstantMemory(t *testing.T) {
 		t.Fatalf("allocated %d bytes scanning a 30 MiB body, want under 1 MiB", alloc)
 	}
 }
+
+func TestScanReportsWhatItSaw(t *testing.T) {
+	tests := []struct {
+		doc                    string
+		model                  string
+		present, empty, notObj bool
+	}{
+		{`{"model":"m"}`, "m", true, false, false},
+		{`{"stream":true}`, "", false, false, false},
+		{`{"model":42}`, "", true, false, false},
+		{`{"model":"` + strings.Repeat("x", 20) + `"}`, "", true, false, false},
+		{"  \n", "", false, true, false},
+		{"", "", false, true, false},
+		{"\x1f\x8b\x08", "", false, false, true},
+	}
+	for _, tt := range tests {
+		res, _ := Scan(strings.NewReader(tt.doc), 10, "model")
+		if res.Fields["model"] != tt.model || res.Present["model"] != tt.present || res.Empty != tt.empty || res.NotObject != tt.notObj {
+			t.Errorf("Scan(%q) = %+v", tt.doc, res)
+		}
+	}
+}

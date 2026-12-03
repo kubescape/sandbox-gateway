@@ -183,9 +183,12 @@ type Record struct {
 	Path          string    `json:"path,omitempty"`
 	Protocol      string    `json:"protocol,omitempty"` // request.protocol from Envoy
 	// Provider and Model are what the evaluator's Classify returned.
-	Provider string   `json:"provider,omitempty"`
-	Model    string   `json:"model,omitempty"`
-	Verdict  *Verdict `json:"verdict,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	// ModelUnreadable: the request to a model provider carries a model that
+	// could not be read, such as one in an encoded body.
+	ModelUnreadable bool     `json:"model_unreadable,omitempty"`
+	Verdict         *Verdict `json:"verdict,omitempty"`
 	// WouldDeny is a deny verdict in audit mode: the request passed.
 	WouldDeny bool `json:"would_deny,omitempty"`
 	// Degraded marks a request decided without a full evaluation.
@@ -589,9 +592,6 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			return reject(reason), nil
 		}
 		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
-		t.capture = s.cfg.Capture.Begin(t.rec.TransactionID, h[":scheme"], normalizeHost(t.rec.Authority),
-			t.rec.Method, t.rec.Path, t.workload())
-		t.capture.Headers(capture.Request, t.rec.Method+" "+t.rec.Path, withHost(t.headers, t.rec.Authority))
 		if v.RequestHeaders.GetEndOfStream() {
 			t.reqEOSAt = time.Now()
 		}
@@ -602,16 +602,22 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 				RequestHeaders: &extprocv3.HeadersResponse{}},
 			DynamicMetadata: auditMetadata(identityFields(t.rec.Identity))}
 		pre := s.policyStage(t)
-		switch {
-		case pre.Block:
+		if pre.Block {
 			// Known before any body: a host no policy decrypts (decision 5),
 			// or a deny pod with nothing cached. Refused at the headers, so
 			// none of the request reaches the provider. The provider is not
-			// known yet, so the answer is the framework's own 403.
+			// known yet, so the answer is the framework's own 403. Nothing
+			// is captured.
 			t.rec.Verdict = &Verdict{Action: plugin.ActionDeny, Mode: plugin.ModeEnforce, Rule: pre.Rule}
 			t.rec.Ended = "denied"
 			return immediate(frameworkDeny(), s.auditMeta(t)), nil
-		case !pre.CallEvaluate:
+		}
+		if s.cfg.Exporter != nil {
+			t.capture = s.cfg.Capture.Begin(t.rec.TransactionID, h[":scheme"], t.rec.Authority,
+				t.rec.Method, t.rec.Path, t.workload())
+			t.capture.Headers(capture.Request, t.rec.Method+" "+t.rec.Path, withHost(t.headers, t.rec.Authority))
+		}
+		if !pre.CallEvaluate {
 			resp.DynamicMetadata = s.auditMeta(t)
 			return resp, nil
 		}

@@ -96,7 +96,7 @@ Every call into the evaluator is bounded, because Go cannot stop a function that
 
 The watchdog ends a response whose chunk takes longer than `-chunk-budget` with the evaluator's `StreamError` frame and end of stream. With no evaluator, or a `StreamError` that cannot answer in 200 ms, the stream ends with no frame.
 
-The record carries `provider`, `model`, the `verdict` (action, mode, rule, origin, policy uid and revision), `would_deny`, `degraded` and `evaluator_error`, which says which call failed and how. The access log shows `rule_id`, `action`, `mode`, `would_deny`, `degraded` and `model`.
+The record carries `provider`, `model`, `model_unreadable`, the `verdict` (action, mode, rule, origin, policy uid and revision), `would_deny`, `degraded` and `evaluator_error`, which says which call failed and how. The access log shows `rule_id`, `action`, `mode`, `would_deny`, `degraded` and `model`.
 
 ## Rule evaluator
 
@@ -104,7 +104,7 @@ The record carries `provider`, `model`, the `verdict` (action, mode, rule, origi
 
 1. Objects whose `spec.mode` is `"off"`, and objects with no `http` section, decide nothing; with only those, the verdict is empty and the request passes. `"off"` is the kill switch.
 2. A deny rule that matches and whose own `except` list does not lift it wins. Across objects an enforce deny beats an audit deny, then the first found. No allow, from any object, cancels a deny. The most limiting verdict wins, so an audit deny with no matching allow gives way to an enforce default deny from another object.
-3. Otherwise the first matching allow, which beats every default.
+3. Otherwise the first matching allow, which beats every default. Allows are a union across objects, as in the kernel sections: an allow in an audit-mode object lifts an enforce-mode object's default deny, and an audit deny that also matches then stands over that default.
 4. Otherwise the section default for the traffic class: `llm` for a model provider endpoint, `other` for the rest (`mcp` is not classified yet). Across objects the most limiting default wins: an enforce deny, then an audit deny, then `audit`, then `allow`. `audit` and `allow` both pass. The rule is `default/<class>`.
 
 A rule's mode is its own `mode`, else `spec.mode` (audit when unset). A default has no mode and runs at `spec.mode`. A deny in audit mode passes with `would_deny`.
@@ -117,18 +117,20 @@ A target's predicates are ANDed and the entries of each list ORed. A target with
 | `destClass` | `modelProvider`: a host the provider registry names as a model inference endpoint |
 | `llm.provider` | the registry's provider slug for the host |
 | `llm.region` | the host's region, `*` globs allowed. Applies only to a regional endpoint, so it is skipped on a provider with no regions |
-| `llm.account` | the account of a model ARN |
+| `llm.account` | the account a model id names, such as the account of a Bedrock model ARN. Applies only to an account-scoped provider and a request that carries a model, so it is skipped on Anthropic and on a Bedrock model listing |
 | `llm.model` | any spelling the registry gives for the model, `*` globs allowed. Applies only to a request that carries a model |
 
-An `llm` target none of whose parts applies matches nothing. So a request to a model provider with no model, such as a model listing, is judged on provider and region: an exception `{provider: [anthropic], model: ["claude-*"]}` lifts a deny for `GET /v1/models` on `api.anthropic.com`, and a deny on `{model: [...]}` alone does not apply to it. `method`, `path` and `header` predicates are not in the CRD yet; the matcher has a place for each.
+An `llm` target none of whose parts applies matches nothing. So a request to a model provider with no model, such as a model listing, is judged on provider and region: an exception `{provider: [anthropic], model: ["claude-*"]}` lifts a deny for `GET /v1/models` on `api.anthropic.com`, and a deny on `{model: [...]}` alone does not apply to it.
 
-`Classify` takes the provider from the host, the model from the path where the registry says the provider puts it there (Bedrock), else from the top-level `model` field of the JSON body, read in constant memory.
+A model that is present but cannot be read is not the same as no model. Its model is unknown: a body sent with a `Content-Encoding` other than `identity`, a body that is not JSON or fails to read, or a `model` that is not a string or is longer than 512 bytes. An unknown model never satisfies the `model` part of an exception or an allow, so a deny with an except `{provider, model}` still blocks it, while a deny on `{model: [...]}` does match it. On an account-scoped provider, a model that names no account, or an unknown model, has an unknown account, which follows the same rule for `account`. A model the path carries (Bedrock) is read from the path whatever the body holds. The record marks an unknown model with `model_unreadable`. `method`, `path` and `header` predicates are not in the CRD yet; the matcher has a place for each.
+
+`Classify` takes the provider from the host, the model from the path where the registry says the provider puts it there (Bedrock), else from the top-level `model` field of the JSON body, read in constant memory and trimmed; a blank model is no model. It reports an unreadable model as `hasModel` with an empty model. The processor gives `Classify` a body that fails to read when the request has a content encoding.
 
 The provider knowledge comes through the `Registry` interface:
 
 | Method | Returns |
 |---|---|
-| `Endpoint(host)` | the provider slug, the region the host names, and whether the provider is regional; `ok` is false for any host that is not a model inference endpoint |
+| `Endpoint(host)` | the provider slug, the region the host names, whether the provider is regional, and whether its model ids can name an account (`AccountScoped`); `ok` is false for any host that is not a model inference endpoint |
 | `PathModel(provider, path)` | the model a path carries |
 | `ModelSpellings(provider, host, model)` | the forms of a model id an entry may match, and the account a model ARN names |
 
@@ -140,7 +142,9 @@ The provider knowledge comes through the `Registry` interface:
 
 ## Capture
 
-The processor records what it decrypts as the capture config asks (`pkg/capture`). It reads the config from the JSON file `-capture-config` at start; with none it records nothing. The fields it reads are those of the capture config document: `defaultLevel`, `rules` (first match wins on `protocol`, `host` or a subdomain of it, `hostPrefix`, `hostSuffix` and `pathContains`), `maskKnownCredentialHeaders`, `extraCredentialHeaders`, `maxFragmentBytes` (default 64 KiB) and `maxTransactionBytes` (default 1 MiB). An empty or unknown level is `none`.
+The processor records what it decrypts as the capture config asks (`pkg/capture`). It reads the config from the JSON file `-capture-config` at start, and refuses to start on an unknown field or an unknown level; with none it records nothing. The fields it reads are those of the capture config document: `defaultLevel`, `rules` (first match wins on `protocol`, `host` or a subdomain of it, `hostPrefix`, `hostSuffix` and `pathContains`), `maskKnownCredentialHeaders`, `extraCredentialHeaders`, `maxFragmentBytes` (default 64 KiB) and `maxTransactionBytes` (default 1 MiB). An empty `defaultLevel` is `none`. Rules match on the host lowercased, without a port or a trailing dot.
+
+Capture starts only once the policy stage lets the request through, so a request refused at the headers (such as `framework.host-not-decrypted`) records and exports nothing. With no exporter nothing is recorded.
 
 | Level | Recorded |
 |---|---|

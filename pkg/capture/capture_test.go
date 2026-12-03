@@ -33,6 +33,9 @@ func TestLevel(t *testing.T) {
 		{"http", "db.ns.svc", "/", LevelFull},
 		{"https", "db.ns.svc", "/", LevelHeaders},
 		{"https", "bogus.example", "/", LevelNone},
+		{"https", "api.anthropic.com:443", "/v1/messages", LevelFull},
+		{"https", "api.anthropic.com.", "/v1/messages", LevelFull},
+		{"http", "db.ns.svc.:8080", "/", LevelFull},
 	}
 	for _, tt := range tests {
 		if got := p.Level(tt.protocol, tt.host, tt.path); got != tt.want {
@@ -51,8 +54,8 @@ func TestLevel(t *testing.T) {
 func TestMasking(t *testing.T) {
 	t.Parallel()
 	h := http.Header{}
-	h.Set("Authorization", "Bearer sk-secret")
-	h.Set("X-Custom-Token", "tok-secret")
+	h.Set("Authorization", "Bearer fake-token-a")
+	h.Set("X-Custom-Token", "fake-token-b")
 	h.Set("Content-Type", "application/json")
 	no := false
 	tests := []struct {
@@ -60,9 +63,9 @@ func TestMasking(t *testing.T) {
 		cfg          Config
 		masked, kept []string
 	}{
-		{"default", Config{ExtraCredentialHeaders: []string{"x-custom-token"}}, []string{"sk-secret", "tok-secret"}, []string{"application/json"}},
+		{"default", Config{ExtraCredentialHeaders: []string{"x-custom-token"}}, []string{"fake-token-a", "fake-token-b"}, []string{"application/json"}},
 		{"known off, extra still masked", Config{MaskKnownCredentialHeaders: &no, ExtraCredentialHeaders: []string{"X-Custom-Token"}},
-			[]string{"tok-secret"}, []string{"sk-secret"}},
+			[]string{"fake-token-b"}, []string{"fake-token-a"}},
 	}
 	for _, tt := range tests {
 		tt.cfg.DefaultLevel = LevelHeaders
@@ -156,4 +159,37 @@ func TestNilRecorder(t *testing.T) {
 func TestLogWithNilLogger(t *testing.T) {
 	t.Parallel()
 	Log{}.Export(context.Background(), Transaction{ID: "x", Fragments: []Fragment{{Data: []byte("a")}}})
+}
+
+func TestBeginNormalizesHost(t *testing.T) {
+	t.Parallel()
+	r := NewPolicy(Config{DefaultLevel: LevelHeaders}, nil).Begin("id", "https", "API.Example.com.:443", "GET", "/", plugin.Workload{})
+	if tx, _ := r.Finish(); tx.Host != "api.example.com" {
+		t.Errorf("host %q", tx.Host)
+	}
+}
+
+func TestParseConfig(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		doc, err string
+	}{
+		{`{"defaultLevel":"full","rules":[{"host":"a.example","level":"none"}],"maxFragmentBytes":10}`, ""},
+		{`{}`, ""},
+		{`{"default_level":"full"}`, "unknown field"},
+		{`{"rules":[{"host":"a","levle":"full"}]}`, "unknown field"},
+		{`{"defaultLevel":"header"}`, "unknown defaultLevel"},
+		{`{"rules":[{"host":"a","level":"everything"}]}`, "unknown level"},
+		{`{"rules":[{"host":"a"}]}`, "unknown level"},
+		{`not json`, "capture config"},
+	}
+	for _, tt := range tests {
+		_, err := ParseConfig(strings.NewReader(tt.doc))
+		switch {
+		case tt.err == "" && err != nil:
+			t.Errorf("%s: %v", tt.doc, err)
+		case tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)):
+			t.Errorf("%s: error %v, want %q", tt.doc, err, tt.err)
+		}
+	}
 }
