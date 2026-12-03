@@ -129,6 +129,7 @@ Overload settings are not configured yet. Envoy's global request shedding also a
 - A leaf lives one hour (`-leaf-ttl`) and is re-minted once it is past half of that. The maintenance pass asks for each cached leaf every minute and pushes the ones that changed, so a leaf is renewed well before it expires. Envoy never asks again on its own.
 - A leaf's chain is the leaf and the intermediate. Pods trust the root.
 - Replacing the intermediate drops every leaf. The maintenance pass that the replacement triggers mints them again and pushes them at once.
+- Once the intermediate has expired, no leaf is minted or handed out (`ca.ErrIntermediateExpired`), cached ones included. New asks are refused, and the maintenance pass sends every name a stream holds in `removed_resources`, so Envoy never serves an expired leaf. With a new intermediate, the next ask for a name mints it again.
 - `Authority.State` reports `CanDecrypt` (false when there is no intermediate, or the one held has less than one leaf lifetime left), `ValidUntil` (the earliest expiry among the leaves held and the intermediate) and the root's SHA-256 fingerprint. The leaves held are exactly the cached names.
 
 ### The intermediate from the operator
@@ -260,6 +261,7 @@ Pods the view leaves out:
 | `nodeController.up` | true only while a stream is open |
 | Renewal | nothing is pushed before half the leaf's life; past it the new leaf is pushed with a later expiry |
 | A new intermediate | every cached leaf is pushed again |
+| An expired intermediate | past its expiry the maintenance pass refuses every held name, and new and cached asks are refused; a new intermediate serves again. Negative control: an hour before expiry nothing is refused. `internal/ca` also checks that a second before expiry still mints and expiry itself does not |
 | In-cluster names | `svc`, `cluster.local` and names under them are refused and counted. Negative control: look-alikes such as `svc.example.com` and `xcluster.local` are minted |
 | Reconnects | held names are adopted without the rate limit; a held name whose version is current is not sent again but is still renewed |
 | Listeners | nothing before the first set; deltas with `removed_resources`; ACK and NACK tracked; a reconnecting Envoy gets only what it lacks |

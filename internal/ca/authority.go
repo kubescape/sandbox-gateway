@@ -23,6 +23,10 @@ import (
 // with.
 var ErrNoIntermediate = errors.New("ca: no intermediate certificate yet")
 
+// ErrIntermediateExpired is returned once the intermediate has no time left;
+// no leaf is minted or handed out until a new one is installed.
+var ErrIntermediateExpired = errors.New("ca: the intermediate certificate has expired")
+
 // Authority holds the node's intermediate CA and the leaves signed with it.
 //
 // The intermediate's key stays in this process's memory. Leaves are kept per
@@ -96,6 +100,9 @@ func (a *Authority) Leaf(name string) (Leaf, error) {
 		return Leaf{}, ErrNoIntermediate
 	}
 	now := a.now()
+	if !now.Before(a.inter.NotAfter) {
+		return Leaf{}, ErrIntermediateExpired
+	}
 	if l, ok := a.leaves[name]; ok && now.Before(l.NotAfter.Add(-a.leafTTL/2)) {
 		return l, nil
 	}
