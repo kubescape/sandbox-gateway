@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -39,13 +40,15 @@ type flight struct {
 
 // hostCache wraps a resolver with a short TTL, LRU-bounded cache.
 type hostCache struct {
-	resolve  ResolveFunc
-	now      func() time.Time
-	max      int
-	mu       sync.Mutex
-	entries  map[string]*list.Element // of *resolved
-	lru      *list.List               // most recently used at the front
-	inflight map[string]*flight
+	resolve ResolveFunc
+	now     func() time.Time
+	max     int
+	// clusterDomain qualifies name.ns and name.ns.svc hosts.
+	clusterDomain string
+	mu            sync.Mutex
+	entries       map[string]*list.Element // of *resolved
+	lru           *list.List               // most recently used at the front
+	inflight      map[string]*flight
 }
 
 func newHostCache(r ResolveFunc, now func() time.Time) *hostCache {
@@ -55,7 +58,8 @@ func newHostCache(r ResolveFunc, now func() time.Time) *hostCache {
 	if now == nil {
 		now = time.Now
 	}
-	return &hostCache{resolve: r, now: now, max: maxCachedHosts,
+	conf, _ := os.ReadFile("/etc/resolv.conf")
+	return &hostCache{resolve: r, now: now, max: maxCachedHosts, clusterDomain: clusterDomainFrom(string(conf)),
 		entries: map[string]*list.Element{}, lru: list.New(), inflight: map[string]*flight{}}
 }
 
@@ -122,9 +126,10 @@ func (c *hostCache) run(host string, f *flight) {
 // hostUnverified reports whether Host cannot be tied to the connection. On
 // the TLS chain Host must equal the SNI. On the plain HTTP chain the original
 // destination must be among the addresses Host resolves to; an IP Host must
-// equal it. A short name (one that needs the pod's search domains) to a private
-// or in-cluster destination is unverified without a lookup. With neither an SNI
-// nor a destination there is nothing to check.
+// equal it. Toward a private destination, a single label depends on the pod's
+// namespace and stays unverified; name.ns and name.ns.svc are also tried in
+// their cluster-qualified form. With neither an SNI nor a destination there is
+// nothing to check.
 func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destination string) bool {
 	host := hostOnly(authority)
 	if sni != "" {
@@ -141,19 +146,53 @@ func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destinat
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.Unmap() != want
 	}
-	if host == "" || (privateAddr(want) && searchDependent(host)) {
+	if host == "" {
 		return true
 	}
-	addrs, err := c.lookup(ctx, host)
-	if err != nil {
+	if !privateAddr(want) {
+		return !c.resolvesTo(ctx, host, want)
+	}
+	switch dots := strings.Count(host, "."); {
+	case dots == 0:
 		return true
+	case strings.HasSuffix(host, ".svc"):
+		return !c.resolvesTo(ctx, host+"."+c.clusterDomain, want)
+	case dots == 1:
+		return !c.resolvesTo(ctx, host, want) && !c.resolvesTo(ctx, host+".svc."+c.clusterDomain, want)
+	}
+	return !c.resolvesTo(ctx, host, want)
+}
+
+// resolvesTo reports whether want is among the addresses name resolves to.
+func (c *hostCache) resolvesTo(ctx context.Context, name string, want netip.Addr) bool {
+	addrs, err := c.lookup(ctx, name)
+	if err != nil {
+		return false
 	}
 	for _, a := range addrs {
 		if a.Unmap() == want {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// clusterDomainFrom takes the cluster domain from a resolv.conf search list
+// (the suffix after "svc."), or cluster.local.
+func clusterDomainFrom(resolvConf string) string {
+	for _, line := range strings.Split(resolvConf, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || f[0] != "search" {
+			continue
+		}
+		for _, d := range f[1:] {
+			d = strings.ToLower(strings.TrimSuffix(d, "."))
+			if strings.HasPrefix(d, "svc.") && len(d) > len("svc.") {
+				return d[len("svc."):]
+			}
+		}
+	}
+	return "cluster.local"
 }
 
 // cgnat is the shared address space some clusters use for pods and services.
@@ -162,13 +201,6 @@ var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 // privateAddr reports whether a is not publicly routable, as in-cluster and private destinations are.
 func privateAddr(a netip.Addr) bool {
 	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || cgnat.Contains(a)
-}
-
-// searchDependent reports whether a name resolves only through the pod's search
-// domains: a single label, name.ns, or a name ending in .svc.
-func searchDependent(host string) bool {
-	dots := strings.Count(host, ".")
-	return dots <= 1 || strings.HasSuffix(host, ".svc")
 }
 
 // hostOnly drops a port, IPv6 brackets and a trailing dot, and lowers the case.
