@@ -29,17 +29,23 @@ const maxModelLen = 512
 // Evaluator implements plugin.Evaluator. It holds no request state.
 type Evaluator struct {
 	registry Registry
+	shapes   ErrorShapes
 }
 
 var _ plugin.Evaluator = (*Evaluator)(nil)
 
 // New returns an evaluator. With a nil registry no host is a model provider,
 // so destClass and llm targets match nothing and every request is class other.
+// A registry that implements ErrorShapes gives the deny and stream answers.
 func New(r Registry) *Evaluator {
 	if r == nil {
 		r = noRegistry{}
 	}
-	return &Evaluator{registry: r}
+	shapes, ok := r.(ErrorShapes)
+	if !ok {
+		shapes = noShapes{}
+	}
+	return &Evaluator{registry: r, shapes: shapes}
 }
 
 // Classify names the provider from the host and reads the model from the path
@@ -144,11 +150,14 @@ func FailPosture(sections []plugin.PolicySection) v1alpha1.HTTPUnavailable {
 	return v1alpha1.HTTPUnavailableAllow
 }
 
-// DenyResponse is a JSON 403 that names the rule.
-func (*Evaluator) DenyResponse(_ string, v plugin.Verdict) (int, http.Header, []byte) {
+// DenyResponse is the provider's own 403 naming the rule, else a generic JSON 403.
+func (e *Evaluator) DenyResponse(provider string, v plugin.Verdict) (int, http.Header, []byte) {
 	msg := "request blocked by the sandbox policy"
 	if v.Rule != "" {
 		msg += " (rule " + v.Rule + ")"
+	}
+	if st, h, body, ok := e.shapes.DenyResponse(provider, msg); ok {
+		return st, h, body
 	}
 	body, _ := json.Marshal(map[string]any{"error": map[string]string{"type": "sandbox_policy_denied", "message": msg}})
 	h := http.Header{}
@@ -156,8 +165,11 @@ func (*Evaluator) DenyResponse(_ string, v plugin.Verdict) (int, http.Header, []
 	return http.StatusForbidden, h, body
 }
 
-// StreamError gives no frame: the stream just ends.
-func (*Evaluator) StreamError(string, string) []byte { return nil }
+// StreamError is the provider's own frame; with none the stream just ends.
+func (e *Evaluator) StreamError(provider, reason string) []byte {
+	frame, _ := e.shapes.StreamError(provider, "stream ended by the sandbox gateway: "+reason)
+	return frame
+}
 
 // activeSections drops objects in mode "off" and those with no http section.
 func activeSections(sections []plugin.PolicySection) []*plugin.PolicySection {

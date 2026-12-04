@@ -9,7 +9,7 @@ scope: repo
 
 The processor is the gateway's Envoy external processor (`ext_proc`). Envoy sends it every decrypted request and response in `FULL_DUPLEX_STREAMED` mode, so the processor sees each body chunk and returns the bytes Envoy forwards. It works out which pod sent the request, hands the request to the evaluator and enforces its verdict, parses the streamed response, and writes one record per transaction.
 
-The program is `pkg/processor.Run(Options)`; `cmd/processor` calls `Main()`, which is `Run` with no provider registry, so no evaluator, and the logging exporter. The wiring is `internal/app`, the server `internal/extproc`, the rule evaluator `pkg/evaluator` and the capture recorder `pkg/capture`.
+The program is `pkg/processor.Run(Options)`; `cmd/processor` calls `Main()`, which is `Run` with the provider registry in `pkg/providers` and the logging exporter. The wiring is `internal/app`, the server `internal/extproc`, the rule evaluator `pkg/evaluator` and the capture recorder `pkg/capture`.
 
 ## Who sent the request
 
@@ -75,7 +75,7 @@ The processor opens both maps read-only at start and exits if either is missing 
 
 The processor decides nothing itself. An evaluator does, through the interface in `pkg/plugin` (contract C6): `Classify` names the provider and model from the host, the path and the body; `Evaluate` returns a verdict; `DenyResponse` and `StreamError` give the provider-shaped answers for a blocked request and for a stream ended by the watchdog.
 
-The processor uses the rule evaluator in `pkg/evaluator` (see "Rule evaluator") when the build passes a provider registry in `Options.Registry`. A build may replace it by registering another evaluator with `plugin.Register` from an `init` function. A build with neither, `cmd/processor` included, has no evaluator: it passes every request, nothing is held, classified or evaluated, and the start-up log, `/stats` and the health path report `"evaluator":"unavailable"`.
+The processor uses the rule evaluator in `pkg/evaluator` (see "Rule evaluator") when the build passes a provider registry in `Options.Registry`. A build may replace it by registering another evaluator with `plugin.Register` from an `init` function. A build with neither has no evaluator: it passes every request, nothing is held, classified or evaluated, and the start-up log, `/stats` and the health path report `"evaluator":"unavailable"`.
 
 With an evaluator, one request goes like this:
 
@@ -136,11 +136,44 @@ The provider knowledge comes through the `Registry` interface:
 | `PathModel(provider, path)` | the model a path carries |
 | `ModelSpellings(provider, host, model)` | the forms of a model id an entry may match, and the account a model ARN names |
 
-`processor.Run` takes the registry in `Options.Registry`. Without one the rule evaluator is not installed, since its `destClass` and `llm` targets would silently match nothing: the processor runs with no evaluator, logs a warning and reports the evaluator as unavailable. `evaluator.New(nil)` itself treats no host as a model provider, so every request is class `other`.
+A registry that also implements `ErrorShapes` gives the provider's own answers: `DenyResponse(provider, message)` for a blocked request and `StreamError(provider, message)` for the frame that ends a stream, each with `ok` false for a provider it has no shape for. Without it, or without a shape, a blocked request gets a generic JSON 403 and a cut stream ends with no frame.
+
+`processor.Run` takes the registry in `Options.Registry`; `Main` passes `pkg/providers.Registry` (see "Provider registry and error shapes"). Without one the rule evaluator is not installed, since its `destClass` and `llm` targets would silently match nothing: the processor runs with no evaluator, logs a warning and reports the evaluator as unavailable. `evaluator.New(nil)` itself treats no host as a model provider, so every request is class `other`.
 
 `evaluator.FailPosture` merges `onUnavailable` across the covering objects, `deny` winning and `"off"` objects not counting. The processor does not use it: the posture it acts on comes from the `bindings` table (see below).
 
-`DenyResponse` is a JSON 403 that names the rule; `StreamError` gives no frame. Provider-shaped errors are later work.
+## Provider registry and error shapes
+
+`pkg/providers.Registry` is the registry `Main` uses. It adapts armoapi-go's `armotypes/aiproviders`, the public list of hosted model providers:
+
+- `Endpoint` is `ClassifyGatewayEndpoint`: only inference hosts (and the SageMaker runtime) are model providers, not control planes, self-hosted gateways or LLMOps tools. The provider is the policy slug (`anthropic`, `openai`, `azure-openai`, `bedrock`, ...). Bedrock, SageMaker, Google and watsonx are regional; Bedrock is account-scoped.
+- `PathModel` reads the Bedrock model id and the Gemini and Vertex AI model from the path, and takes the Azure OpenAI deployment as the model, since Azure serves the deployment whatever the body says.
+- `ModelSpellings` gives the id, its normalized identity (`anthropic.claude-sonnet-4-5`), that without the vendor, and with the snapshot date, the base model of a Bedrock custom model, and the account of a model ARN.
+
+`DenyResponse` and `StreamError` answer in the provider's own shape, with the message `request blocked by the sandbox policy (rule <rule>)` or `stream ended by the sandbox gateway: <reason>`:
+
+| Provider | Blocked request | Stream cut by the gateway |
+|---|---|---|
+| `anthropic` | 403, `{"type":"error","error":{"type":"permission_error",...}}`, `x-should-retry: false` | SSE `event: error` with an `api_error` |
+| `openai`, `azure-openai` and the OpenAI-compatible APIs (`xai`, `deepseek`, `groq`, `perplexity`, `together`, `fireworks`, `openrouter`, `anyscale`, `deepinfra`) | 403, `{"error":{"type":"permission_denied","code":"sandbox_policy_denied",...}}`, `x-should-retry: false` | SSE `data:` line with an `error` object |
+| `bedrock`, `sagemaker` | 403, `x-amzn-ErrorType: AccessDeniedException`, `{"message":...}` | event-stream message, `:message-type: exception`, `:exception-type: internalServerException` |
+| anything else, and hosts that are no model provider | 403, `{"error":{"type":"sandbox_policy_denied",...}}` | no frame: the stream just ends |
+
+The stream frame is appended to whatever the response has sent so far, so a cut non-streaming response ends in a body its SDK cannot parse.
+
+What the SDKs do with these shapes, each with its default retry policy, against `test/spike/deny-shapes` (2026-12-04, local, no provider called):
+
+| SDK | Blocked request | Stream cut |
+|---|---|---|
+| Python `anthropic` 2.17.0 | `PermissionDeniedError`, 1 request | `APIStatusError` with the message |
+| Python `openai` 3.63.0 (Chat Completions and Responses) | `PermissionDeniedError`, 1 request | `APIError` with the message |
+| Python `boto3` 1.44.18, standard retries (`invoke_model`, `converse`, SageMaker `invoke_endpoint`) | `AccessDeniedException`, 1 request | `EventStreamError` (`internalServerException`), from both `invoke_model_with_response_stream` and `converse_stream` |
+| Node `@anthropic-ai/sdk` 1.17.0 | `PermissionDeniedError`, 1 request | `APIError` |
+| Node `openai` 7.69.0 (Chat Completions and Responses) | `PermissionDeniedError`, 1 request | `APIError` |
+| Node `@aws-sdk/client-bedrock-runtime` 3.1184.0 | `AccessDeniedException`, 1 request | `InternalServerException`, from both stream APIs |
+| Go `anthropic-sdk-go`, `openai-go` v3, `aws-sdk-go-v2` `bedrockruntime` | the permission error, 1 request | an error from the stream, after the events before it |
+
+A 500 from the same mock was sent 3 times by both Anthropic SDKs, which shows the request count sees retries. The Go row is `pkg/providers/sdk_test.go`, which runs with the unit tests. `test/spike/deny-shapes/run.sh` reruns the Python and Node rows; see `docs/spikes/2026-12-04-deny-shapes.md`.
 
 ## Capture
 
@@ -243,7 +276,7 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 
 ## Testing
 
-`go test -race ./...` covers the packages. `internal/extproc` tests the evaluator seam against a fake evaluator whose calls can be made to stall or panic. The pinned-map test in `internal/conntable` needs root and runs as root in CI.
+`go test -race ./...` covers the packages. `internal/extproc` tests the evaluator seam against a fake evaluator whose calls can be made to stall or panic. The pinned-map test in `internal/conntable` needs root and runs as root in CI. `pkg/providers` runs the rule evaluator with the real registry (an unapproved model on a provider host that a host allow also names is denied, a request with no model is judged on provider and region), and the Go provider SDKs against each deny and stream-error shape.
 
 `TestThirtyMiBPromptUnder16MiB` sends a 30 MiB prompt in 64 KiB chunks through an enforce-mode evaluator that scans the whole body with `jsonscan`. The processor runs in a child process, so the test client's own allocations are not counted, and samples its heap every millisecond. Its live heap (what each GC finds still reachable) must grow by less than 16 MiB. The 16 MiB budget is a budget for live heap, the memory the processor holds on to. On a laptop it grows by about 11 MiB, most of it gRPC's buffer pool, and by 10 to 12 MiB for prompts from 10 to 60 MiB, so the body is streamed, not held. The peak `HeapAlloc` is about 22 MiB over a 1 MiB base and is only logged: it also counts each chunk's short-lived copies (gRPC's receive buffer and protobuf's copy of the body) until the next GC, so it measures GC pacing, which `GOGC` and `GOMEMLIMIT` set, rather than what the processor keeps.
 
@@ -251,7 +284,7 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 
 `SDK=1 test/integration/run.sh` (CI job "SDK streams") runs the stack with `-remove-first-tool` and a policy that decrypts both hosts, then streams three mock scenarios with the provider SDKs through Envoy as `it-pod`, trusting only the gateway CA. With no redirect in the stack, each client sends its connections to the providers' hosts on port 443 to Envoy's redirect listener itself, keeping the provider's URL, SNI and Host. The SDKs are Python `anthropic` 2.6.0 and `openai` 3.46.0, Node `@anthropic-ai/sdk` 1.6.0 and `openai` 7.53.0, each with the raw event iterator and the stream helper (`test/sdk`). The scenarios are Anthropic text, tool, text (`s4-a-text-tool-text`), an OpenAI chat response with two tool calls (`s4-o-baseline`), and a Responses function call followed by a message (`s4-r-baseline`). It also streams `s4-a-trailers` with streamcheck: the tool is removed, the last event's blank line is a lone CR, and the body ends in an HTTP trailer (the generated Envoy config enables trailers on the mock's cluster). The processor must forward the event the editor still holds before it answers the trailers. `test/sdk/check.py` requires that no SDK raises, that the removed call is gone and the remaining indexes run from 0, that Anthropic's second text block (index 2 upstream) arrives as index 1 with the stop reason still `tool_use`, that Responses sequence numbers stay contiguous, and that no helper's final object holds the removed item.
 
-`test/smoke/run.sh` (CI job "Processor image smoke") runs the shipped image itself in kind: as its own user, against empty `conns` and `bindings` maps pinned in the node's bpffs (`test/smoke/pinmaps`), with a service account against a real API server and the storage CRDs. The account starts with no RBAC, so the health path must answer 503; once a ClusterRole with `list` and `watch` on both kinds is bound to it, the informers sync and it must answer 200 with `"evaluator":"unavailable"`. The same image with no maps must exit with "open the connection tables". The processor opens the maps as a non-root user with no capabilities. A kernel that refuses `bpf()` to unprivileged users (`kernel.unprivileged_bpf_disabled` on older kernels) would need `CAP_BPF` for it; the smoke job shows what the CI runner's kernel allows.
+`test/smoke/run.sh` (CI job "Processor image smoke") runs the shipped image itself in kind: as its own user, against empty `conns` and `bindings` maps pinned in the node's bpffs (`test/smoke/pinmaps`), with a service account against a real API server and the storage CRDs. The account starts with no RBAC, so the health path must answer 503; once a ClusterRole with `list` and `watch` on both kinds is bound to it, the informers sync and it must answer 200 with `"evaluator":"available"`, since the shipped build has the provider registry. The same image with no maps must exit with "open the connection tables". The processor opens the maps as a non-root user with no capabilities. A kernel that refuses `bpf()` to unprivileged users (`kernel.unprivileged_bpf_disabled` on older kernels) would need `CAP_BPF` for it; the smoke job shows what the CI runner's kernel allows.
 
 ### Latency
 
