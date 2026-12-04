@@ -1,6 +1,7 @@
 package xds
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -181,15 +182,21 @@ func TestRunEnvoyRefusesWithoutALimit(t *testing.T) {
 	for _, tt := range []struct {
 		name, file, value string
 		env               []string
+		says              string
 	}{
-		{"no cgroup file", "", "", nil},
-		{"cgroup v2 unlimited", "memory.max", "max", nil},
-		{"cgroup v1 unlimited", "memory/memory.limit_in_bytes", "9223372036854771712", nil},
-		{"given over the limit", "memory.max", "1000000000", []string{"ENVOY_MAX_HEAP_BYTES=1000000000"}},
-		{"given garbage", "memory.max", "max", []string{"ENVOY_MAX_HEAP_BYTES=1g"}},
+		{"no cgroup file", "", "", nil, "no container memory limit"},
+		{"cgroup v2 unlimited", "memory.max", "max", nil, "no container memory limit"},
+		{"cgroup v1 unlimited", "memory/memory.limit_in_bytes", "9223372036854771712", nil, "no container memory limit"},
+		{"given over the limit", "memory.max", "1000000000", []string{"ENVOY_MAX_HEAP_BYTES=1000000000"}, "not under the memory limit"},
+		{"given garbage", "memory.max", "max", []string{"ENVOY_MAX_HEAP_BYTES=1g"}, "bad heap limit"},
+		{"share not a number", "memory.max", "1000000000", []string{"ENVOY_HEAP_PERCENT=8o"}, "is not a whole number"},
+		{"share of 100", "memory.max", "1000000000", []string{"ENVOY_HEAP_PERCENT=100"}, "not between 1 and 99"},
+		{"share of 0", "memory.max", "1000000000", []string{"ENVOY_HEAP_PERCENT=0"}, "not between 1 and 99"},
 	} {
-		if _, _, err := runEnvoy(t, tt.file, tt.value, tt.env...); err == nil {
-			t.Errorf("%s: Envoy started", tt.name)
+		_, _, err := runEnvoy(t, tt.file, tt.value, tt.env...)
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), tt.says) {
+			t.Errorf("%s: got %v, want a refusal that says %q", tt.name, err, tt.says)
 		}
 	}
 }

@@ -643,7 +643,7 @@ func TestOverloadResponse(t *testing.T) {
 		{"no registry", nil, "api.p.example"},
 	} {
 		st, h, body := OverloadResponse(tt.r, tt.host)
-		if st != http.StatusServiceUnavailable || h.Get("Content-Type") != "application/json" || !strings.Contains(string(body), "sandbox_gateway_overloaded") {
+		if st != http.StatusServiceUnavailable || h.Get("Content-Type") != "application/json" || h.Get("Retry-After") != "2" || !strings.Contains(string(body), "sandbox_gateway_overloaded") {
 			t.Errorf("%s: %d %v %s", tt.name, st, h, body)
 		}
 	}

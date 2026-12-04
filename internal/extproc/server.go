@@ -336,7 +336,8 @@ type txn struct {
 	track              streamfmt.Tracker // items and stop reason of the response stream
 	eosSent            bool
 	emitted            bool
-	admitted           bool // holds a slot in the limits until the transaction ends
+	admitted           bool   // holds a slot in the limits until the transaction ends
+	admittedPod        uint32 // the binding that slot belongs to
 
 	// Shared with the watchdog goroutine.
 	provider      atomic.Value // string: the provider Classify named
@@ -418,7 +419,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	t := &txn{ctx: ctx}
 	defer func() {
 		if t.admitted {
-			s.limits.release(t.rec.Identity.BindingID)
+			s.limits.release(t.admittedPod)
 		}
 	}()
 	// Whatever way the transaction ends, an evaluation still running is
@@ -632,7 +633,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			if reason := s.limits.acquire(t.rec.Identity.BindingID); reason != "" {
 				return s.shedResponse(t, reason), nil
 			}
-			t.admitted = true
+			t.admitted, t.admittedPod = true, t.rec.Identity.BindingID
 		}
 		// Only an attributed connection may cost a DNS lookup.
 		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)

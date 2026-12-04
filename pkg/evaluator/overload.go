@@ -22,6 +22,7 @@ func OverloadResponse(r Registry, host string) (status int, headers http.Header,
 	body, _ = json.Marshal(map[string]any{"error": map[string]string{"type": "sandbox_gateway_overloaded", "message": OverloadMessage}})
 	h := http.Header{}
 	h.Set("Content-Type", "application/json")
+	h.Set("Retry-After", "2")
 	return http.StatusServiceUnavailable, h, body
 }
 

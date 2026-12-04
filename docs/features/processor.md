@@ -183,7 +183,7 @@ A 500 from the same mock was sent 3 times by both Anthropic SDKs, which shows th
 | `openai`, `azure-openai` and the OpenAI-compatible APIs | 503, `{"error":{"type":"server_error","code":"sandbox_gateway_overloaded",...}}`, `x-should-retry: true` | Python and Node `InternalServerError`; Go an error with status 503 and that code |
 | `bedrock` | 503, `x-amzn-ErrorType: ServiceUnavailableException`, `{"message":...}` | `ServiceUnavailableException` (boto3 `invoke_model`, `converse_stream`; Node `InvokeModel`; Go `InvokeModel`) |
 | `sagemaker` | 503, `x-amzn-ErrorType: ServiceUnavailable`, `{"Message":...}` | boto3 `ServiceUnavailable` |
-| any other model provider | 503, `{"error":{"type":"sandbox_gateway_overloaded",...}}` | not tested; a 503 is retried by the SDKs above |
+| any other model provider | 503, `{"error":{"type":"sandbox_gateway_overloaded",...}}`, `Retry-After: 2` | not tested; a 503 is retried by the SDKs above |
 
 The Anthropic and OpenAI SDKs (Python, Node, Go) and the Node AWS SDK waited the 2 seconds before each retry; boto3 and aws-sdk-go-v2 ignore `Retry-After` and use their own backoff.
 

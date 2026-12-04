@@ -122,6 +122,7 @@ type Writer struct {
 	MinGap time.Duration
 	Now    func() time.Time
 
+	buildMu  sync.Mutex // one Build at a time
 	mu       sync.Mutex
 	last     *v1alpha1.GatewayNodeStatus // as written last, without observedAt
 	lastAt   time.Time
@@ -133,6 +134,9 @@ type Writer struct {
 
 // Build reads every source and returns the status as of now.
 func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
+	// Run and the debug server both build; reads in order keep the shed count's baseline right.
+	w.buildMu.Lock()
+	defer w.buildMu.Unlock()
 	now := w.now()
 	st := v1alpha1.GatewayNodeStatus{
 		Processor:  v1alpha1.GatewayProcessorStatus{Evaluator: v1alpha1.GatewayEvaluatorUnavailable},
@@ -143,6 +147,8 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 	}
 	if stats, err := w.Sources.Stats(ctx, overloadFilter); err == nil {
 		st.Overloaded = w.envoyOverloaded(stats, now)
+	} else {
+		st.Overloaded = w.latched(now) // a failed read keeps a recent shed
 	}
 	p := w.Sources.Processor(ctx)
 	st.Overloaded = st.Overloaded || p.Overloaded
@@ -173,7 +179,9 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 
 // envoyOverloaded is true while an action that sheds is active, or for
 // OverloadedFor after Envoy's shed-request count rose. The first read only
-// takes the count, so a count from before a restart is not a new shed.
+// takes the count, so a count from before a node controller restart is not a
+// new shed. A count that fell is an Envoy restart: anything above zero since
+// is a new shed.
 func (w *Writer) envoyOverloaded(stats map[string]int64, now time.Time) bool {
 	active := false
 	var closes int64
@@ -186,12 +194,19 @@ func (w *Writer) envoyOverloaded(stats map[string]int64, now time.Time) bool {
 		}
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.read && closes > w.closes {
+	if w.read && (closes > w.closes || (closes < w.closes && closes > 0)) {
 		w.shedAt = now
 	}
 	w.closes, w.read = closes, true
-	return active || (!w.shedAt.IsZero() && now.Sub(w.shedAt) < OverloadedFor)
+	w.mu.Unlock()
+	return active || w.latched(now)
+}
+
+// latched is true for OverloadedFor after the last shed Envoy request seen.
+func (w *Writer) latched(now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.shedAt.IsZero() && now.Sub(w.shedAt) < OverloadedFor
 }
 
 func (w *Writer) now() time.Time {

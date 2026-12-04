@@ -170,3 +170,14 @@ func TestShedInTheVerdictRecord(t *testing.T) {
 		t.Fatalf("C7 record: %+v", c7)
 	}
 }
+
+// The slot goes back to the binding that took it, even if a later set of
+// headers on the stream names another.
+func TestTheSlotGoesBackToItsOwnBinding(t *testing.T) {
+	first, h := start(t, Config{Conns: twoPods(), MaxPodRequests: 1, Providers: providers.Registry{}})
+	admitted(t, headersFrom(t, first, testSource))
+	admitted(t, headersFrom(t, first, otherSource))
+	must(t, first.CloseSend())
+	h.waitRecords(t, 1)
+	eventually(t, h, "the first binding's slot was not released")
+}

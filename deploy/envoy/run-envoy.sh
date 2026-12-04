@@ -24,10 +24,21 @@ case "$limit" in '' | max | *[!0-9]*) limit= ;; esac
 # cgroup v1 reports no limit as a number near 2^63.
 if [ ${#limit} -ge 19 ]; then limit=; fi
 
+percent=${ENVOY_HEAP_PERCENT:-80}
+case "$percent" in '' | *[!0-9]*)
+  echo "run-envoy: ENVOY_HEAP_PERCENT '$percent' is not a whole number" >&2
+  exit 1
+  ;;
+esac
+if [ "$percent" -lt 1 ] || [ "$percent" -gt 99 ]; then
+  echo "run-envoy: ENVOY_HEAP_PERCENT $percent is not between 1 and 99" >&2
+  exit 1
+fi
+
 if [ -n "${ENVOY_MAX_HEAP_BYTES:-}" ]; then
   heap=$ENVOY_MAX_HEAP_BYTES
 elif [ -n "$limit" ]; then
-  heap=$((limit / 100 * ${ENVOY_HEAP_PERCENT:-80}))
+  heap=$((limit / 100 * percent))
 else
   echo "run-envoy: no container memory limit; set one, or ENVOY_MAX_HEAP_BYTES" >&2
   exit 1
@@ -44,7 +55,7 @@ fi
 
 out=${ENVOY_RENDERED:-/run/sandbox-gateway/envoy.yaml}
 sed "s/^\( *max_heap_size_bytes:\) [0-9]*\(.*\)$/\1 $heap\2/" "${ENVOY_BOOTSTRAP:-/etc/envoy/envoy.yaml}" >"$out"
-if ! grep -q "max_heap_size_bytes: $heap\( \|$\)" "$out"; then
+if ! grep -Eq "max_heap_size_bytes: $heap( |$)" "$out"; then
   echo "run-envoy: the bootstrap has no max_heap_size_bytes" >&2
   exit 1
 fi
