@@ -375,8 +375,9 @@ func TestWatchdogUnderFiveSecondsAtDefault(t *testing.T) {
 	}
 }
 
-// stallResponse runs a request through and stalls its second response chunk.
-func stallResponse(t *testing.T, cfg Config) *extprocv3.StreamedBodyResponse {
+// stallResponse runs a request through, answers with contentType (none when
+// empty) and stalls the second response chunk.
+func stallResponse(t *testing.T, cfg Config, contentType string) *extprocv3.StreamedBodyResponse {
 	t.Helper()
 	cfg.Faults = Faults{StallAfterChunks: 1}
 	cfg.ChunkBudget = testBudget
@@ -388,6 +389,11 @@ func stallResponse(t *testing.T, cfg Config) *extprocv3.StreamedBodyResponse {
 	sendHeaders(t, st)
 	sendBody(t, st, reqBody, true)
 	recv(t, st)
+	if contentType != "" {
+		must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{Headers: hdrs(":status", "200", "content-type", contentType)}}}))
+		recv(t, st)
+	}
 	for i := 0; i < 2; i++ {
 		must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseBody{
 			ResponseBody: &extprocv3.HttpBody{Body: []byte(respSSE[i])}}}))
@@ -396,8 +402,28 @@ func stallResponse(t *testing.T, cfg Config) *extprocv3.StreamedBodyResponse {
 	return recv(t, st).GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
 }
 
+// The stream-error frame goes only on a streaming response: a stalled JSON
+// body ends with no frame, so its client is not handed SSE bytes mid-JSON.
+func TestWatchdogFrameOnlyOnStreams(t *testing.T) {
+	for _, tt := range []struct {
+		contentType string
+		frame       bool
+	}{
+		{"text/event-stream; charset=utf-8", true},
+		// The body is SSE text, so event-stream decoding fails and no frame follows (holdback_test has valid frames).
+		{"application/vnd.amazon.eventstream", false},
+		{"application/json", false},
+		{"", false},
+	} {
+		sr := stallResponse(t, Config{Evaluator: allowAll()}, tt.contentType)
+		if !sr.GetEndOfStream() || (len(sr.GetBody()) > 0) != tt.frame {
+			t.Errorf("%q: eos=%v body=%q, want frame=%v", tt.contentType, sr.GetEndOfStream(), sr.GetBody(), tt.frame)
+		}
+	}
+}
+
 func TestWatchdogNoEvaluatorEndsStream(t *testing.T) {
-	sr := stallResponse(t, Config{})
+	sr := stallResponse(t, Config{}, "text/event-stream")
 	if !sr.GetEndOfStream() || len(sr.GetBody()) != 0 {
 		t.Fatalf("eos=%v body=%q", sr.GetEndOfStream(), sr.GetBody())
 	}
@@ -407,7 +433,7 @@ func TestStalledStreamErrorEndsStream(t *testing.T) {
 	stall := release(t)
 	f := allowAll()
 	f.streamErrHook = func() { <-stall }
-	sr := stallResponse(t, Config{Evaluator: f})
+	sr := stallResponse(t, Config{Evaluator: f}, "text/event-stream")
 	if !sr.GetEndOfStream() || len(sr.GetBody()) != 0 {
 		t.Fatalf("eos=%v body=%q", sr.GetEndOfStream(), sr.GetBody())
 	}

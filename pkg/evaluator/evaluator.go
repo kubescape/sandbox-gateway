@@ -6,6 +6,7 @@
 package evaluator
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -29,21 +30,27 @@ const maxModelLen = 512
 // Evaluator implements plugin.Evaluator. It holds no request state.
 type Evaluator struct {
 	registry Registry
+	shapes   ErrorShapes
 }
 
 var _ plugin.Evaluator = (*Evaluator)(nil)
 
 // New returns an evaluator. With a nil registry no host is a model provider,
 // so destClass and llm targets match nothing and every request is class other.
+// A registry that implements ErrorShapes gives the deny and stream answers.
 func New(r Registry) *Evaluator {
 	if r == nil {
 		r = noRegistry{}
 	}
-	return &Evaluator{registry: r}
+	shapes, ok := r.(ErrorShapes)
+	if !ok {
+		shapes = noShapes{}
+	}
+	return &Evaluator{registry: r, shapes: shapes}
 }
 
 // Classify names the provider from the host and reads the model from the path
-// or from the body's top-level model field. A model that is present but
+// or from the body's top-level model field (the registry may name another). A model that is present but
 // cannot be read (a body that is not JSON, fails to read, or has a model that
 // is not a string or is too long) gives hasModel with an empty model.
 func (e *Evaluator) Classify(host, path string, body io.Reader) (provider, model string, hasModel bool) {
@@ -59,12 +66,16 @@ func (e *Evaluator) Classify(host, path string, body io.Reader) (provider, model
 	if body == nil {
 		return ep.Provider, "", false
 	}
-	res, err := jsonscan.Scan(body, maxModelLen, modelField)
-	m, read := res.Fields[modelField]
+	field := modelField
+	if f, ok := e.registry.(BodyModelFields); ok {
+		field = cmp.Or(f.BodyModelField(ep.Provider, path), modelField)
+	}
+	res, err := jsonscan.Scan(body, maxModelLen, field)
+	m, read := res.Fields[field]
 	switch {
 	case res.Empty && err == nil:
 		return ep.Provider, "", false
-	case err != nil || res.NotObject || (res.Present[modelField] && !read):
+	case err != nil || res.NotObject || (res.Present[field] && !read):
 		return ep.Provider, "", true
 	}
 	if m = strings.TrimSpace(m); m == "" {
@@ -144,11 +155,14 @@ func FailPosture(sections []plugin.PolicySection) v1alpha1.HTTPUnavailable {
 	return v1alpha1.HTTPUnavailableAllow
 }
 
-// DenyResponse is a JSON 403 that names the rule.
-func (*Evaluator) DenyResponse(_ string, v plugin.Verdict) (int, http.Header, []byte) {
+// DenyResponse is the provider's own 403 naming the rule, else a generic JSON 403.
+func (e *Evaluator) DenyResponse(provider string, v plugin.Verdict) (int, http.Header, []byte) {
 	msg := "request blocked by the sandbox policy"
 	if v.Rule != "" {
 		msg += " (rule " + v.Rule + ")"
+	}
+	if st, h, body, ok := e.shapes.DenyResponse(provider, msg); ok {
+		return st, h, body
 	}
 	body, _ := json.Marshal(map[string]any{"error": map[string]string{"type": "sandbox_policy_denied", "message": msg}})
 	h := http.Header{}
@@ -156,8 +170,11 @@ func (*Evaluator) DenyResponse(_ string, v plugin.Verdict) (int, http.Header, []
 	return http.StatusForbidden, h, body
 }
 
-// StreamError gives no frame: the stream just ends.
-func (*Evaluator) StreamError(string, string) []byte { return nil }
+// StreamError is the provider's own frame; with none the stream just ends.
+func (e *Evaluator) StreamError(provider, reason string) []byte {
+	frame, _ := e.shapes.StreamError(provider, "stream ended by the sandbox gateway: "+reason)
+	return frame
+}
 
 // activeSections drops objects in mode "off" and those with no http section.
 func activeSections(sections []plugin.PolicySection) []*plugin.PolicySection {

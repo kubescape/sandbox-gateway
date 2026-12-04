@@ -601,3 +601,16 @@ rules:
 		})
 	}
 }
+
+// emptyField names no body field, so the evaluator falls back to "model".
+type emptyField struct{ fakeRegistry }
+
+func (emptyField) BodyModelField(string, string) string { return "" }
+
+func TestEmptyBodyModelFieldFallsBack(t *testing.T) {
+	t.Parallel()
+	_, model, has := New(emptyField{}).Classify("api.anthropic.com", "/v1/messages", strings.NewReader(`{"model":"claude-x"}`))
+	if !has || model != "claude-x" {
+		t.Fatalf("got %q %v", model, has)
+	}
+}

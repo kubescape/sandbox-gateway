@@ -1,16 +1,15 @@
 // Package processor is the whole processor program. It decides requests with
 // the rule evaluator in pkg/evaluator and records them as the capture config
-// asks. A build that adds a provider registry or an exporter is a main package
-// that calls Run:
+// asks. A build that adds an exporter is a main package that calls Run:
 //
 //	func main() {
-//		processor.Run(processor.Options{Registry: myRegistry{}, Exporter: myExporter{}})
+//		processor.Run(processor.Options{Registry: providers.Registry{}, Exporter: myExporter{}})
 //	}
 //
 // The rule evaluator needs a registry; without one the build has no evaluator
 // and passes every request. An evaluator registered with plugin.Register
-// replaces the rule evaluator. cmd/processor is Main: no registry, so no
-// evaluator, and the logging exporter.
+// replaces the rule evaluator. cmd/processor is Main: the provider registry in
+// pkg/providers and the logging exporter.
 package processor
 
 import (
@@ -29,6 +28,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/pkg/capture"
 	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
@@ -40,12 +40,12 @@ type Options struct {
 	Registry evaluator.Registry
 	// Exporter receives captured transactions; nil logs one line for each.
 	Exporter capture.Exporter
-	// Mask replaces the default credential-header masking.
-	Mask capture.MaskFunc
+	// Mask builds the credential-header masking for a capture config; nil keeps the default.
+	Mask func(capture.Config) capture.MaskFunc
 }
 
-// Main is Run with no options.
-func Main() { Run(Options{}) }
+// Main is Run with the provider registry in pkg/providers.
+func Main() { Run(Options{Registry: providers.Registry{}}) }
 
 // Run parses the flags, opens the kernel tables, and serves until SIGTERM or
 // an interrupt. It exits the process when it cannot start.
@@ -80,7 +80,7 @@ func Run(o Options) {
 			log.Error("read the capture config", "error", err)
 			os.Exit(1)
 		}
-		cfg.Capture = capture.NewPolicy(c, o.Mask)
+		cfg.Capture = capturePolicy(c, o.Mask)
 	}
 	cfg.Exporter = o.Exporter
 	if cfg.Exporter == nil {
@@ -107,6 +107,14 @@ func Run(o Options) {
 		log.Error("processor", "error", err)
 		os.Exit(1)
 	}
+}
+
+// capturePolicy prepares c with the build's masking, if any.
+func capturePolicy(c capture.Config, mask func(capture.Config) capture.MaskFunc) *capture.Policy {
+	if mask == nil {
+		return capture.NewPolicy(c, nil)
+	}
+	return capture.NewPolicy(c, mask(c))
 }
 
 func readCaptureConfig(path string) (capture.Config, error) {

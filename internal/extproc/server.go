@@ -307,6 +307,9 @@ type txn struct {
 	eval               *evaluation       // nil when the request is not being evaluated
 	capture            *capture.Recorder // nil when nothing is recorded
 	held               []byte            // the newest request chunk, not forwarded until the verdict
+	respTail           []byte            // a streamed response's incomplete event, held until it completes
+	overflow           bool              // an event over maxHeldEvent is being forwarded as it comes
+	esResp             bool              // the response is an uncompressed AWS event stream
 	holding            bool
 	wsIn               wsframe.Decoder
 	wsOut              wsframe.Decoder
@@ -321,6 +324,7 @@ type txn struct {
 
 	// Shared with the watchdog goroutine.
 	provider      atomic.Value // string: the provider Classify named
+	streaming     atomic.Bool  // the response is SSE or an AWS event stream
 	inflightSince atomic.Int64 // unix nanos a response chunk started; 0 when none
 	fired         atomic.Bool
 	sendMu        sync.Mutex
@@ -369,10 +373,12 @@ func (s *Server) watch(stream extprocv3.ExternalProcessor_ProcessServer, t *txn,
 }
 
 // streamError is the frame that ends a stalled stream: the evaluator's
-// StreamError for the request's provider. With no evaluator, or one that
-// cannot answer within callbackBudget, it is nil and the stream just ends.
+// StreamError for the request's provider. With no evaluator, one that cannot
+// answer within callbackBudget, or a response that is not a stream (a JSON
+// body would end in bytes its client cannot parse), it is nil and the
+// response just ends.
 func (s *Server) streamError(t *txn, reason string) []byte {
-	if s.cfg.Evaluator == nil {
+	if s.cfg.Evaluator == nil || !t.streaming.Load() {
 		return nil
 	}
 	provider, _ := t.provider.Load().(string)
@@ -732,9 +738,14 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			t.rec.ContentEncoding = ce
 		}
 		t.capture.Headers(capture.Response, h[":status"], httpHeaders(v.ResponseHeaders.GetHeaders()))
-		if strings.HasPrefix(h["content-type"], "application/vnd.amazon.eventstream") {
+		// Events can be framed only in an uncompressed body.
+		kind := streamKind(h["content-type"])
+		plain := t.rec.ContentEncoding == ""
+		t.esResp = plain && kind == streamEventStream
+		if t.esResp {
 			t.es = &eventstream.Decoder{}
 		}
+		t.streaming.Store(plain && kind != "")
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 			ResponseHeaders: &extprocv3.HeadersResponse{}}}, nil
 
@@ -756,15 +767,19 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 				t.rec.SSEEvents++
 				t.trackEvent(ev)
 			}
-			// The editor holds an event until it is complete, and one ended
-			// by a lone CR completes only at the end: forward what it still
-			// holds before the trailers, or it is lost.
+		}
+		// The held tail and the editor's held event complete only at the end:
+		// forward them before the trailers, or they are lost.
+		if t.rec.WebSocket == nil && !t.eosSent {
+			out := t.respTail
+			t.respTail = nil
 			if t.editor != nil {
-				if out := t.editor.Flush(); len(out) > 0 {
-					if err := t.send(stream, &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
-						ResponseBody: streamed(out, false)}}); err != nil {
-						return nil, err
-					}
+				out, _ = s.edit(t, out, true)
+			}
+			if len(out) > 0 {
+				if err := t.send(stream, &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
+					ResponseBody: streamed(out, false)}}); err != nil {
+					return nil, err
 				}
 			}
 		}
@@ -807,13 +822,31 @@ func (s *Server) responseChunk(stream extprocv3.ExternalProcessor_ProcessServer,
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
 			ResponseBody: streamed(chunk, eos)}}, nil
 	}
-	if t.es != nil {
-		if err := t.eventStreamChunk(chunk); err != nil {
-			s.cfg.Log.Warn("eventstream decode", "txn", t.rec.TransactionID, "error", err)
-			t.es = nil // stop decoding; the bytes still pass through untouched
+	if t.esResp {
+		if t.es != nil {
+			if err := t.eventStreamChunk(chunk); err != nil {
+				s.cfg.Log.Warn("eventstream decode", "txn", t.rec.TransactionID, "error", err)
+				t.es = nil // stop decoding; the bytes pass through untouched, with no error frame
+				t.streaming.Store(false)
+			}
+		}
+		if t.es != nil {
+			forward = t.holdTail(chunk, len(t.respTail)+len(chunk)-t.es.Pending(), eos)
+		} else {
+			forward, t.respTail = append(t.respTail, chunk...), nil
 		}
 	} else {
-		t.sseChunk(s, chunk, &forward, &eos)
+		tail := t.respTail
+		end := t.sseChunk(s, chunk, &forward, &eos)
+		switch {
+		case t.rec.EarlyEOS && t.eosSent && eos:
+			forward, t.respTail = append(tail, forward...), nil
+		case t.streaming.Load():
+			if end >= 0 {
+				end += len(tail)
+			}
+			forward = t.holdTail(chunk, end, eos)
+		}
 		if s.cfg.Remove != nil && !t.rec.EarlyEOS {
 			forward, eos = s.edit(t, forward, eos)
 		}
@@ -858,9 +891,41 @@ func (s *Server) edit(t *txn, forward []byte, eos bool) ([]byte, bool) {
 	return out, eos
 }
 
+// maxHeldEvent bounds an incomplete event held back; a larger one is forwarded as it comes.
+const maxHeldEvent = 1 << 20
+
+// holdTail appends chunk to the held tail and returns the bytes up to end (a
+// complete event boundary in tail+chunk, -1 for none), keeping the rest. At
+// the end of the stream it returns everything; an event past maxHeldEvent is
+// forwarded as it comes until it ends. Holding back incomplete events keeps a
+// stream-error frame from landing inside one.
+func (t *txn) holdTail(chunk []byte, end int, eos bool) []byte {
+	all := append(t.respTail, chunk...)
+	switch {
+	case eos:
+		t.respTail, t.overflow = nil, false
+		return all
+	case t.overflow && end < 0:
+		t.respTail = nil
+		return all
+	case len(all)-max(end, 0) > maxHeldEvent:
+		t.respTail, t.overflow = nil, true
+		return all
+	}
+	t.overflow = false
+	if end < 0 {
+		t.respTail = all
+		return nil
+	}
+	t.respTail = append([]byte(nil), all[end:]...)
+	return all[:end]
+}
+
 // sseChunk parses an SSE response chunk, tracks the Anthropic events, and
-// applies the early-EOS fault (hostile test 3).
-func (t *txn) sseChunk(s *Server, chunk []byte, forward *[]byte, eos *bool) {
+// applies the early-EOS fault (hostile test 3). It returns where the last
+// event that completed in this chunk ends, or -1.
+func (t *txn) sseChunk(s *Server, chunk []byte, forward *[]byte, eos *bool) int {
+	end := -1
 	evs := t.parser.Feed(chunk)
 	if *eos { // an event ended by a lone CR completes only at the end
 		for _, ev := range t.parser.Close() {
@@ -871,6 +936,7 @@ func (t *txn) sseChunk(s *Server, chunk []byte, forward *[]byte, eos *bool) {
 	for _, ev := range evs {
 		t.rec.SSEEvents++
 		t.trackEvent(ev)
+		end = ev.End
 		if n := s.cfg.Faults.EarlyEOSAfterEvents; n > 0 && t.rec.SSEEvents >= n && !t.eosSent {
 			// Hostile test 3: cut here at an event boundary and close the
 			// turn with synthetic terminal events.
@@ -885,6 +951,7 @@ func (t *txn) sseChunk(s *Server, chunk []byte, forward *[]byte, eos *bool) {
 			break
 		}
 	}
+	return end
 }
 
 // eventStreamChunk decodes Bedrock event-stream frames. Each "chunk" frame
@@ -1055,4 +1122,22 @@ func attribution(md *corev3.Metadata) map[string]string {
 		}
 	}
 	return out
+}
+
+// Stream kinds of a response.
+const (
+	streamSSE         = "sse"
+	streamEventStream = "eventstream"
+)
+
+// streamKind names the stream a content type carries, or "" for none.
+func streamKind(ct string) string {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	switch {
+	case strings.HasPrefix(ct, "text/event-stream"):
+		return streamSSE
+	case strings.HasPrefix(ct, "application/vnd.amazon.eventstream"):
+		return streamEventStream
+	}
+	return ""
 }
