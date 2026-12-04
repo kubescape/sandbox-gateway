@@ -21,8 +21,10 @@ const DefaultName = "no-sni.refused.invalid"
 // Refusals. Each one goes back to Envoy as removed_resources.
 var (
 	ErrRefusedName = errors.New("ads: name is never minted")
-	ErrOverCap     = errors.New("ads: the node's name cap is reached")
-	ErrRateLimited = errors.New("ads: the mint rate limit is reached")
+	// ErrInClusterName refuses svc and cluster.local names, which the operator's intermediate cannot sign.
+	ErrInClusterName = errors.New("ads: svc and cluster.local names cannot be signed by the node intermediate")
+	ErrOverCap       = errors.New("ads: the node's name cap is reached")
+	ErrRateLimited   = errors.New("ads: the mint rate limit is reached")
 )
 
 // Leaves mints and holds leaf certificates. *ca.Authority satisfies it.
@@ -112,9 +114,11 @@ type Counts struct {
 	RateLimited, RefusedRate int64
 	RefusedOverCap           int64
 	// RefusedName counts names that are never minted (DefaultName, .invalid,
-	// .svc, .cluster.local, IP literals, not a hostname).
+	// IP literals, not a hostname).
 	RefusedName int64
-	Released    int64
+	// RefusedInCluster counts svc and cluster.local names.
+	RefusedInCluster int64
+	Released         int64
 	// Readmitted counts released names minted again without a token.
 	Readmitted int64
 }
@@ -135,7 +139,7 @@ type Minter struct {
 	released     map[string]time.Time
 	releaseOrder []string
 
-	minted, rateLimited, refusedRate, refusedOverCap, refusedName, releasedN, readmitted atomic.Int64
+	minted, rateLimited, refusedRate, refusedOverCap, refusedName, refusedInCluster, releasedN, readmitted atomic.Int64
 }
 
 // NewMinter returns a minter over leaves.
@@ -151,18 +155,28 @@ func NewMinter(leaves Leaves, cfg MinterConfig) *Minter {
 	}
 }
 
-// neverMinted are domains with no leaf on the SNI path: the reserved .invalid,
-// and the in-cluster names the operator's intermediate may not sign.
-var neverMinted = []string{"invalid", "svc", "cluster.local"}
+// inClusterDomains are the cluster DNS suffixes the operator's intermediate may not sign; short names still mint.
+var inClusterDomains = []string{"svc", "cluster.local"}
+
+// neverMinted are domains with no leaf on the SNI path.
+var neverMinted = append([]string{"invalid"}, inClusterDomains...)
+
+// inCluster reports whether name is one of inClusterDomains or under one.
+func inCluster(name string) bool {
+	n := strings.ToLower(name)
+	for _, d := range inClusterDomains {
+		if n == d || strings.HasSuffix(n, "."+d) {
+			return true
+		}
+	}
+	return false
+}
 
 // Mintable reports whether name may ever get a leaf on the SNI path: a
 // hostname outside the neverMinted domains. An IP literal is refused;
 // IP-SAN leaves come only from the SNI-less path.
 func Mintable(name string) bool {
-	if name == "" || len(name) > 253 {
-		return false
-	}
-	if _, err := netip.ParseAddr(name); err == nil {
+	if !validHostname(name) {
 		return false
 	}
 	n := strings.ToLower(name)
@@ -171,7 +185,18 @@ func Mintable(name string) bool {
 			return false
 		}
 	}
-	for _, l := range strings.Split(n, ".") {
+	return true
+}
+
+// validHostname reports whether name is a hostname and not an IP literal.
+func validHostname(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return false
+	}
+	for _, l := range strings.Split(strings.ToLower(name), ".") {
 		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
 			return false
 		}
@@ -201,6 +226,10 @@ func (m *Minter) Adopt(ctx context.Context, name string) (ca.Leaf, error) {
 
 func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, error) {
 	if !Mintable(name) {
+		if validHostname(name) && inCluster(name) {
+			m.refusedInCluster.Add(1)
+			return ca.Leaf{}, ErrInClusterName
+		}
 		m.refusedName.Add(1)
 		return ca.Leaf{}, ErrRefusedName
 	}
@@ -426,6 +455,7 @@ func (m *Minter) Counts() Counts {
 		Cached: cached, Cap: m.cfg.Cap, Minted: m.minted.Load(),
 		RateLimited: m.rateLimited.Load(), RefusedRate: m.refusedRate.Load(),
 		RefusedOverCap: m.refusedOverCap.Load(), RefusedName: m.refusedName.Load(),
-		Released: m.releasedN.Load(), Readmitted: m.readmitted.Load(),
+		RefusedInCluster: m.refusedInCluster.Load(),
+		Released:         m.releasedN.Load(), Readmitted: m.readmitted.Load(),
 	}
 }

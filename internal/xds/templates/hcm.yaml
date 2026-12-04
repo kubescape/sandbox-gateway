@@ -9,6 +9,7 @@
     # out of the request upstream.
     use_remote_address: true
     skip_xff_append: true
+    # No internal_address_config: every pod request is external, so Envoy replaces its x-request-id (the transaction id).
     upgrade_configs: [{ upgrade_type: websocket }]
     stream_idle_timeout: 300s
     access_log:

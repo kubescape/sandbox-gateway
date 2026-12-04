@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -144,7 +145,7 @@ func TestNamesThatAreNeverMinted(t *testing.T) {
 	if _, err := m.Get(context.Background(), "ok.example.com"); err != nil {
 		t.Fatal(err)
 	}
-	if c := m.Counts(); c.RefusedName != 8 || c.Cached != 1 {
+	if c := m.Counts(); c.RefusedName != 8 || c.RefusedInCluster != 0 || c.Cached != 1 {
 		t.Fatalf("counts = %+v", c)
 	}
 }
@@ -156,8 +157,8 @@ func TestInClusterNamesAreNeverMinted(t *testing.T) {
 		if Mintable(name) {
 			t.Errorf("%q is mintable", name)
 		}
-		if _, err := m.Get(context.Background(), name); !errors.Is(err, ErrRefusedName) {
-			t.Errorf("%q: err = %v, want a refusal", name, err)
+		if _, err := m.Get(context.Background(), name); !errors.Is(err, ErrInClusterName) {
+			t.Errorf("%q: err = %v, want an in-cluster refusal", name, err)
 		}
 	}
 	// Negative control: names that only look alike are minted.
@@ -166,7 +167,24 @@ func TestInClusterNamesAreNeverMinted(t *testing.T) {
 			t.Errorf("%q: %v", name, err)
 		}
 	}
-	if c := m.Counts(); c.RefusedName != int64(len(refused)) || c.Cached != 5 || c.Minted != 5 {
+	if c := m.Counts(); c.RefusedInCluster != int64(len(refused)) || c.RefusedName != 0 || c.Cached != 5 || c.Minted != 5 {
+		t.Fatalf("counts = %+v", c)
+	}
+}
+
+func TestMalformedInClusterNamesGetTheGenericRefusal(t *testing.T) {
+	m, _ := newTestMinter(t, newClock(), MinterConfig{})
+	malformed := []string{".svc", "has space.svc", "a..b.cluster.local", "-x.ns.svc", "x/y.cluster.local", strings.Repeat("a.", 125) + "x.svc"}
+	for _, name := range malformed {
+		if _, err := m.Get(context.Background(), name); !errors.Is(err, ErrRefusedName) {
+			t.Errorf("%q: err = %v, want the generic refusal", name, err)
+		}
+	}
+	// Negative control: well-formed in-cluster names still get the in-cluster refusal.
+	if _, err := m.Get(context.Background(), "ok.ns.svc"); !errors.Is(err, ErrInClusterName) {
+		t.Fatalf("ok.ns.svc: err = %v", err)
+	}
+	if c := m.Counts(); c.RefusedName != int64(len(malformed)) || c.RefusedInCluster != 1 {
 		t.Fatalf("counts = %+v", c)
 	}
 }
