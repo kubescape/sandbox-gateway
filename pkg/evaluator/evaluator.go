@@ -6,6 +6,7 @@
 package evaluator
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -67,7 +68,7 @@ func (e *Evaluator) Classify(host, path string, body io.Reader) (provider, model
 	}
 	field := modelField
 	if f, ok := e.registry.(BodyModelFields); ok {
-		field = f.BodyModelField(ep.Provider, path)
+		field = cmp.Or(f.BodyModelField(ep.Provider, path), modelField)
 	}
 	res, err := jsonscan.Scan(body, maxModelLen, field)
 	m, read := res.Fields[field]

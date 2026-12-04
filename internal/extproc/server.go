@@ -308,6 +308,8 @@ type txn struct {
 	capture            *capture.Recorder // nil when nothing is recorded
 	held               []byte            // the newest request chunk, not forwarded until the verdict
 	respTail           []byte            // a streamed response's incomplete event, held until it completes
+	overflow           bool              // an event over maxHeldEvent is being forwarded as it comes
+	esResp             bool              // the response is an uncompressed AWS event stream
 	holding            bool
 	wsIn               wsframe.Decoder
 	wsOut              wsframe.Decoder
@@ -736,10 +738,14 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			t.rec.ContentEncoding = ce
 		}
 		t.capture.Headers(capture.Response, h[":status"], httpHeaders(v.ResponseHeaders.GetHeaders()))
-		if strings.HasPrefix(h["content-type"], "application/vnd.amazon.eventstream") {
+		// Events can be framed only in an uncompressed body.
+		kind := streamKind(h["content-type"])
+		plain := t.rec.ContentEncoding == ""
+		t.esResp = plain && kind == streamEventStream
+		if t.esResp {
 			t.es = &eventstream.Decoder{}
 		}
-		t.streaming.Store(isStreamContentType(h["content-type"]))
+		t.streaming.Store(plain && kind != "")
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 			ResponseHeaders: &extprocv3.HeadersResponse{}}}, nil
 
@@ -816,17 +822,19 @@ func (s *Server) responseChunk(stream extprocv3.ExternalProcessor_ProcessServer,
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
 			ResponseBody: streamed(chunk, eos)}}, nil
 	}
-	if t.es != nil {
-		err := t.eventStreamChunk(chunk)
-		if err != nil {
-			s.cfg.Log.Warn("eventstream decode", "txn", t.rec.TransactionID, "error", err)
-			t.es = nil // stop decoding; the bytes still pass through untouched
-		}
-		pending := 0
+	if t.esResp {
 		if t.es != nil {
-			pending = t.es.Pending()
+			if err := t.eventStreamChunk(chunk); err != nil {
+				s.cfg.Log.Warn("eventstream decode", "txn", t.rec.TransactionID, "error", err)
+				t.es = nil // stop decoding; the bytes pass through untouched, with no error frame
+				t.streaming.Store(false)
+			}
 		}
-		forward = t.holdTail(chunk, len(t.respTail)+len(chunk)-pending, eos)
+		if t.es != nil {
+			forward = t.holdTail(chunk, len(t.respTail)+len(chunk)-t.es.Pending(), eos)
+		} else {
+			forward, t.respTail = append(t.respTail, chunk...), nil
+		}
 	} else {
 		tail := t.respTail
 		end := t.sseChunk(s, chunk, &forward, &eos)
@@ -888,14 +896,23 @@ const maxHeldEvent = 1 << 20
 
 // holdTail appends chunk to the held tail and returns the bytes up to end (a
 // complete event boundary in tail+chunk, -1 for none), keeping the rest. At
-// the end of the stream, or past maxHeldEvent, it returns everything. Holding
-// back incomplete events keeps a stream-error frame from landing inside one.
+// the end of the stream it returns everything; an event past maxHeldEvent is
+// forwarded as it comes until it ends. Holding back incomplete events keeps a
+// stream-error frame from landing inside one.
 func (t *txn) holdTail(chunk []byte, end int, eos bool) []byte {
 	all := append(t.respTail, chunk...)
-	if eos || len(all)-max(end, 0) > maxHeldEvent {
+	switch {
+	case eos:
+		t.respTail, t.overflow = nil, false
+		return all
+	case t.overflow && end < 0:
 		t.respTail = nil
 		return all
+	case len(all)-max(end, 0) > maxHeldEvent:
+		t.respTail, t.overflow = nil, true
+		return all
 	}
+	t.overflow = false
 	if end < 0 {
 		t.respTail = all
 		return nil
@@ -1107,8 +1124,20 @@ func attribution(md *corev3.Metadata) map[string]string {
 	return out
 }
 
-// isStreamContentType reports a server-sent events or AWS event-stream response.
-func isStreamContentType(ct string) bool {
+// Stream kinds of a response.
+const (
+	streamSSE         = "sse"
+	streamEventStream = "eventstream"
+)
+
+// streamKind names the stream a content type carries, or "" for none.
+func streamKind(ct string) string {
 	ct = strings.ToLower(strings.TrimSpace(ct))
-	return strings.HasPrefix(ct, "text/event-stream") || strings.HasPrefix(ct, "application/vnd.amazon.eventstream")
+	switch {
+	case strings.HasPrefix(ct, "text/event-stream"):
+		return streamSSE
+	case strings.HasPrefix(ct, "application/vnd.amazon.eventstream"):
+		return streamEventStream
+	}
+	return ""
 }

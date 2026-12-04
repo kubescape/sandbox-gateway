@@ -410,7 +410,8 @@ func TestWatchdogFrameOnlyOnStreams(t *testing.T) {
 		frame       bool
 	}{
 		{"text/event-stream; charset=utf-8", true},
-		{"application/vnd.amazon.eventstream", true},
+		// The body is SSE text, so event-stream decoding fails and no frame follows (holdback_test has valid frames).
+		{"application/vnd.amazon.eventstream", false},
 		{"application/json", false},
 		{"", false},
 	} {
