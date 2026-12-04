@@ -54,12 +54,16 @@ func main() {
 		}
 		send("message_start", fmt.Sprintf(`{"type":"message_start","message":{"id":"msg_mock","type":"message","role":"assistant","model":%q,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}`, req.Model))
 		send("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+		d := *delay
+		if req.Model == "slow" { // a stream that stays in flight for about 10 seconds
+			d = 10 * time.Second / time.Duration(*words)
+		}
 		for i := 0; i < *words; i++ {
 			select {
 			case <-r.Context().Done():
 				log.Info("client went away", "after_words", i)
 				return
-			case <-time.After(*delay):
+			case <-time.After(d):
 			}
 			b, _ := json.Marshal(strings.Repeat("x", 3) + " ")
 			send("content_block_delta", fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}`, b))

@@ -8,11 +8,11 @@ scope: repo
 
 **Question.** When the gateway blocks a request, or ends a stream it cut, does each provider's SDK raise its own permission or stream error, and does it do so without retrying?
 
-**Answer: yes, for every SDK tried.** A blocked request raised the SDK's permission error after exactly one request: Anthropic `PermissionDeniedError`, OpenAI `PermissionDeniedError`, AWS `AccessDeniedException`. A cut stream raised an error carrying the gateway's message, after the events sent before it. No SDK retried either one.
+**Answer: yes, for every SDK tried.** The overload shape, added after (SUB-10324), was checked the same way: every SDK raised its own overload error after retrying it twice (3 requests). With `Retry-After: 2` (and `retry-after-ms: 2000` for Anthropic and OpenAI) the Anthropic, OpenAI and Node AWS SDKs waited 2.0 s before each retry (the 500 control: 0.4 to 0.9 s); boto3 ignored it. The mock's `GET /_gaps` gives the gaps. A blocked request raised the SDK's permission error after exactly one request: Anthropic `PermissionDeniedError`, OpenAI `PermissionDeniedError`, AWS `AccessDeniedException`. A cut stream raised an error carrying the gateway's message, after the events sent before it. No SDK retried either one.
 
 ## Setup
 
-`test/spike/deny-shapes/run.sh` builds `mock/`, a local HTTP server that answers with the rule evaluator's `DenyResponse` and `StreamError` over `pkg/providers.Registry`, so the bytes are exactly what the processor sends. Under `/deny` every request gets the 403; under `/stream` a normal stream starts (Anthropic `message_start`, a text block and a delta; an OpenAI chat chunk or `response.created`; a Bedrock `chunk` or `messageStart` event) and then ends with the stream-error frame; under `/fail` every request gets a 500. The mock counts requests per call. Each SDK ran with its default retry policy (boto3 in standard mode), on a laptop, with no provider called.
+`test/spike/deny-shapes/run.sh` builds `mock/`, a local HTTP server that answers with the rule evaluator's `DenyResponse` and `StreamError` over `pkg/providers.Registry`, so the bytes are exactly what the processor sends. Under `/deny` every request gets the 403; under `/overload` the overload answer for the provider's host; under `/stream` a normal stream starts (Anthropic `message_start`, a text block and a delta; an OpenAI chat chunk or `response.created`; a Bedrock `chunk` or `messageStart` event) and then ends with the stream-error frame; under `/fail` every request gets a 500. The mock counts requests per call. Each SDK ran with its default retry policy (boto3 in standard mode), on a laptop, with no provider called.
 
 ## Results
 
@@ -32,6 +32,13 @@ scope: repo
 | Node `openai` 7.69.0 | blocked, Chat Completions | `PermissionDeniedError` (403) | 1 |
 | | stream cut, Chat Completions and Responses | `APIError` with the message | 1 |
 | Node `@aws-sdk/client-bedrock-runtime` 3.1184.0 | blocked, `InvokeModel` | `AccessDeniedException` (403) | 1 |
+| Python `anthropic` 2.17.0 | overloaded | `OverloadedError` (529, `overloaded_error`) | 3 |
+| Python `openai` 3.63.0 | overloaded, Chat Completions and Responses | `InternalServerError` (503) | 3 |
+| Python `boto3` 1.44.18 | overloaded, `invoke_model` and `converse_stream` | `ServiceUnavailableException` | 3 |
+| | overloaded, SageMaker `invoke_endpoint` | `ServiceUnavailable` (the SageMaker runtime's modeled 503) | 3 |
+| Node `@anthropic-ai/sdk` 1.17.0 | overloaded | `OverloadedError` (529) | 3 |
+| Node `openai` 7.69.0 | overloaded, Chat Completions | `InternalServerError` (503) | 3 |
+| Node `@aws-sdk/client-bedrock-runtime` 3.1184.0 | overloaded, `InvokeModel` | `ServiceUnavailableException` (503) | 3 |
 | | stream cut, `InvokeModelWithResponseStream` and `ConverseStream` | `InternalServerException` | 1 |
 
 The 500 control shows that the count sees retries. The Go SDKs (`anthropic-sdk-go` 1.84.0, `openai-go` v3.108.0, `aws-sdk-go-v2` `bedrockruntime` 1.64.2) are covered by `pkg/providers/sdk_test.go` in the unit tests, with the same result.

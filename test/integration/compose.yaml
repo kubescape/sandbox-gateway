@@ -51,9 +51,11 @@ services:
     # --policies: the policy objects come from policies.yaml, not an API server.
     # The SDK run sets IT_POLICIES to its own policy file, and
     # PROCESSOR_EDIT=--remove-first-tool to remove the first tool call of each response.
+    # PROCESSOR_LIMIT=--max-pod-requests=1 makes run.sh's second request in flight shed.
     command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock",
               "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
-              "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}"]
+              "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}",
+              "${PROCESSOR_LIMIT:---max-pod-requests=64}"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - ${IT_POLICIES:-./policies.yaml}:/etc/it/policies.yaml:ro
@@ -101,11 +103,17 @@ services:
       mock-anthropic: { condition: service_started }
       origdst: { condition: service_started }
       admin-dir: { condition: service_completed_successfully }
-    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    # Started the way the gateway starts it: run-envoy.sh sets the heap limit to 80% of the
+    # memory limit. ENVOY_MAX_HEAP_BYTES=1048576 gives one Envoy is over at once.
+    command: ["sh", "/etc/envoy/run-envoy.sh", "--log-level", "info"]
+    mem_limit: 1g
+    environment:
+      ENVOY_MAX_HEAP_BYTES: ${ENVOY_MAX_HEAP_BYTES:-}
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - envoy-admin:/run/sandbox-gateway
     - ./generated/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    - ../../deploy/envoy/run-envoy.sh:/etc/envoy/run-envoy.sh:ro
 
   # Envoy creates its admin socket in a directory only the gateway's containers share. A
   # new volume belongs to root, so this hands it to Envoy's user (101) before Envoy starts.
