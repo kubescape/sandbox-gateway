@@ -40,8 +40,8 @@ type Options struct {
 	Registry evaluator.Registry
 	// Exporter receives captured transactions; nil logs one line for each.
 	Exporter capture.Exporter
-	// Mask replaces the default credential-header masking.
-	Mask capture.MaskFunc
+	// Mask builds the credential-header masking for a capture config; nil keeps the default.
+	Mask func(capture.Config) capture.MaskFunc
 }
 
 // Main is Run with the provider registry in pkg/providers.
@@ -80,7 +80,7 @@ func Run(o Options) {
 			log.Error("read the capture config", "error", err)
 			os.Exit(1)
 		}
-		cfg.Capture = capture.NewPolicy(c, o.Mask)
+		cfg.Capture = capturePolicy(c, o.Mask)
 	}
 	cfg.Exporter = o.Exporter
 	if cfg.Exporter == nil {
@@ -107,6 +107,14 @@ func Run(o Options) {
 		log.Error("processor", "error", err)
 		os.Exit(1)
 	}
+}
+
+// capturePolicy prepares c with the build's masking, if any.
+func capturePolicy(c capture.Config, mask func(capture.Config) capture.MaskFunc) *capture.Policy {
+	if mask == nil {
+		return capture.NewPolicy(c, nil)
+	}
+	return capture.NewPolicy(c, mask(c))
 }
 
 func readCaptureConfig(path string) (capture.Config, error) {

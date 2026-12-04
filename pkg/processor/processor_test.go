@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/sandbox-gateway/internal/app"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
@@ -39,6 +41,30 @@ func TestChooseEvaluator(t *testing.T) {
 	r := registered{}
 	if e := chooseEvaluator(r, registry{}); e != plugin.Evaluator(r) {
 		t.Errorf("a registered evaluator was not used: %T", e)
+	}
+}
+
+func TestCapturePolicyUsesTheBuildsMask(t *testing.T) {
+	c := capture.Config{DefaultLevel: capture.LevelHeaders, ExtraCredentialHeaders: []string{"x-team-key"}}
+	var got capture.Config
+	mask := func(cfg capture.Config) capture.MaskFunc {
+		got = cfg
+		return func(name, value string) string { return "custom:" + name }
+	}
+	header := func(p *capture.Policy) string {
+		r := p.Begin("t", "https", "h", "GET", "/", plugin.Workload{})
+		r.Headers(capture.Request, "GET /", http.Header{"Authorization": {"Bearer s"}})
+		tx, _ := r.Finish()
+		return string(tx.Fragments[0].Data)
+	}
+	if h := header(capturePolicy(c, mask)); !strings.Contains(h, "Authorization: custom:Authorization") {
+		t.Errorf("the build's mask was not used: %q", h)
+	}
+	if len(got.ExtraCredentialHeaders) != 1 {
+		t.Errorf("the mask did not get the capture config: %+v", got)
+	}
+	if h := header(capturePolicy(c, nil)); !strings.Contains(h, "Authorization: [masked]") {
+		t.Errorf("default masking: %q", h)
 	}
 }
 
