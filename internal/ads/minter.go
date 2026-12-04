@@ -22,7 +22,7 @@ const DefaultName = "no-sni.refused.invalid"
 var (
 	ErrRefusedName = errors.New("ads: name is never minted")
 	// ErrInClusterName refuses svc and cluster.local names, which the operator's intermediate cannot sign.
-	ErrInClusterName = errors.New("ads: in-cluster names cannot be signed by the node intermediate")
+	ErrInClusterName = errors.New("ads: svc and cluster.local names cannot be signed by the node intermediate")
 	ErrOverCap       = errors.New("ads: the node's name cap is reached")
 	ErrRateLimited   = errors.New("ads: the mint rate limit is reached")
 )
@@ -155,7 +155,7 @@ func NewMinter(leaves Leaves, cfg MinterConfig) *Minter {
 	}
 }
 
-// inClusterDomains are the in-cluster names the operator's intermediate may not sign.
+// inClusterDomains are the cluster DNS suffixes the operator's intermediate may not sign; short names still mint.
 var inClusterDomains = []string{"svc", "cluster.local"}
 
 // neverMinted are domains with no leaf on the SNI path.

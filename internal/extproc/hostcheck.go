@@ -122,9 +122,9 @@ func (c *hostCache) run(host string, f *flight) {
 // hostUnverified reports whether Host cannot be tied to the connection. On
 // the TLS chain Host must equal the SNI. On the plain HTTP chain the original
 // destination must be among the addresses Host resolves to; an IP Host must
-// equal it. A named Host to a private or in-cluster destination is unverified
-// without a lookup, since the pod's search domains are not known here. With
-// neither an SNI nor a destination there is nothing to check.
+// equal it. A short name (one that needs the pod's search domains) to a private
+// or in-cluster destination is unverified without a lookup. With neither an SNI
+// nor a destination there is nothing to check.
 func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destination string) bool {
 	host := hostOnly(authority)
 	if sni != "" {
@@ -141,7 +141,7 @@ func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destinat
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.Unmap() != want
 	}
-	if host == "" || privateAddr(want) {
+	if host == "" || (privateAddr(want) && searchDependent(host)) {
 		return true
 	}
 	addrs, err := c.lookup(ctx, host)
@@ -162,6 +162,13 @@ var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 // privateAddr reports whether a is not publicly routable, as in-cluster and private destinations are.
 func privateAddr(a netip.Addr) bool {
 	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || cgnat.Contains(a)
+}
+
+// searchDependent reports whether a name resolves only through the pod's search
+// domains: a single label, name.ns, or a name ending in .svc.
+func searchDependent(host string) bool {
+	dots := strings.Count(host, ".")
+	return dots <= 1 || strings.HasSuffix(host, ".svc")
 }
 
 // hostOnly drops a port, IPv6 brackets and a trailing dot, and lowers the case.

@@ -10,7 +10,11 @@ import (
 	"time"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
+	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"google.golang.org/protobuf/types/known/structpb"
+	"sigs.k8s.io/yaml"
 )
 
 // fakeDNS answers from a table and counts lookups.
@@ -261,26 +265,78 @@ func TestAnUnattributedConnectionCostsNoLookup(t *testing.T) {
 	}
 }
 
-func TestANamedHostToAPrivateDestinationIsUnverifiedWithoutALookup(t *testing.T) {
+func TestAShortHostToAPrivateDestinationIsUnverifiedWithoutALookup(t *testing.T) {
 	dns := &fakeDNS{answers: map[string][]netip.Addr{
-		"my-svc":      addrs("10.96.0.10"),
-		"example.org": addrs("203.0.113.5"),
+		"my-svc": addrs("10.96.0.10"), "my-svc.ns": addrs("10.96.0.10"), "my-svc.ns.svc": addrs("10.96.0.10"),
+		"my-svc.ns.svc.cluster.local": addrs("10.96.0.10"),
+		"db.corp.example":             addrs("10.1.2.3"),
+		"example.org":                 addrs("203.0.113.5"),
 	}}
 	c := newHostCache(dns.resolve, nil)
-	for _, dst := range []string{"10.96.0.10:80", "172.16.0.1:80", "192.168.1.1:80", "100.64.0.1:80", "127.0.0.1:80", "169.254.169.254:80", "[fd00::1]:80"} {
-		if !c.hostUnverified(context.Background(), "my-svc", "", dst) {
-			t.Errorf("%s: a named Host was verified", dst)
+	for _, host := range []string{"my-svc", "my-svc.ns", "my-svc.ns.svc", "MY-SVC.NS.SVC."} {
+		for _, dst := range []string{"10.96.0.10:80", "172.16.0.1:80", "192.168.1.1:80", "100.64.0.1:80", "127.0.0.1:80", "169.254.169.254:80", "[fd00::1]:80", "[::ffff:10.96.0.10]:80"} {
+			if !c.hostUnverified(context.Background(), host, "", dst) {
+				t.Errorf("%s -> %s: a short name was verified", host, dst)
+			}
 		}
 	}
 	if dns.calls != 0 {
-		t.Fatalf("%d lookups for private destinations", dns.calls)
+		t.Fatalf("%d lookups for short names to private destinations", dns.calls)
 	}
-	// Negative controls: an IP Host equal to a private destination, and a public destination, are still verified.
-	if c.hostUnverified(context.Background(), "10.96.0.10:80", "", "10.96.0.10:80") {
+	// Negative controls: fully qualified names to a private destination are resolved and verified.
+	for _, tc := range []struct{ host, dst string }{
+		{"my-svc.ns.svc.cluster.local", "10.96.0.10:80"},
+		{"my-svc.ns.svc.cluster.local:8080", "[::ffff:10.96.0.10]:8080"},
+		{"db.corp.example", "10.1.2.3:5432"},
+	} {
+		if c.hostUnverified(context.Background(), tc.host, "", tc.dst) {
+			t.Errorf("%s -> %s: a fully qualified name was unverified", tc.host, tc.dst)
+		}
+	}
+	if dns.calls != 2 {
+		t.Fatalf("%d lookups, want 2 (one per fully qualified name)", dns.calls)
+	}
+	// An IP Host equal to a private destination, and a short name to a public one, are still checked as before.
+	if c.hostUnverified(context.Background(), "10.96.0.10:80", "", "[::ffff:10.96.0.10]:80") {
 		t.Fatal("an IP Host equal to the private destination was unverified")
 	}
-	if c.hostUnverified(context.Background(), "example.org", "", "203.0.113.5:80") || dns.calls != 1 {
-		t.Fatalf("public destination: calls = %d", dns.calls)
+	dns.answers["public"] = addrs("203.0.113.5")
+	if c.hostUnverified(context.Background(), "public", "", "203.0.113.5:80") || dns.calls != 3 {
+		t.Fatalf("a short name to a public destination: calls = %d", dns.calls)
+	}
+}
+
+const inClusterRules = `
+default: {llm: deny, mcp: deny, other: deny}
+rules:
+  - name: r/allow-ollama
+    target: {host: [ollama.ai.svc.cluster.local, ollama.ai]}
+    action: allow
+`
+
+// The enforce outcome for plain HTTP to an in-cluster service: an allowed
+// fully qualified name is allowed, a short name never satisfies the allow.
+func TestEnforceOnPlainHTTPToAnInClusterService(t *testing.T) {
+	var h v1alpha1.HTTPSection
+	if err := yaml.UnmarshalStrict([]byte(inClusterRules), &h); err != nil {
+		t.Fatal(err)
+	}
+	s := plugin.PolicySection{Ref: plugin.PolicyRef{UID: "uid-ic", Generation: 1}, Mode: "enforce", HTTP: h}
+	dns := &fakeDNS{answers: map[string][]netip.Addr{
+		"ollama.ai.svc.cluster.local": addrs("10.96.0.20"), "ollama.ai": addrs("10.96.0.20"),
+	}}
+	c := newHostCache(dns.resolve, nil)
+	e := evaluator.New(oneProvider{})
+	for _, tc := range []struct{ host, action, rule string }{
+		{"ollama.ai.svc.cluster.local:11434", "allow", "r/allow-ollama"},
+		{"ollama.ai:11434", "deny", "default/other"},
+	} {
+		unverified := c.hostUnverified(context.Background(), tc.host, "", "10.96.0.20:11434")
+		v := e.Evaluate(context.Background(), plugin.Request{Host: tc.host, Method: "POST", Path: "/api/chat",
+			Sections: []plugin.PolicySection{s}, HostUnverified: unverified})
+		if v.Action != tc.action || v.Rule != tc.rule || v.Mode != "enforce" {
+			t.Errorf("%s: got %s/%s/%s, want %s/%s", tc.host, v.Action, v.Rule, v.Mode, tc.action, tc.rule)
+		}
 	}
 }
 
