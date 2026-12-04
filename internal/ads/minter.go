@@ -176,10 +176,7 @@ func inCluster(name string) bool {
 // hostname outside the neverMinted domains. An IP literal is refused;
 // IP-SAN leaves come only from the SNI-less path.
 func Mintable(name string) bool {
-	if name == "" || len(name) > 253 {
-		return false
-	}
-	if _, err := netip.ParseAddr(name); err == nil {
+	if !validHostname(name) {
 		return false
 	}
 	n := strings.ToLower(name)
@@ -188,7 +185,18 @@ func Mintable(name string) bool {
 			return false
 		}
 	}
-	for _, l := range strings.Split(n, ".") {
+	return true
+}
+
+// validHostname reports whether name is a hostname and not an IP literal.
+func validHostname(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return false
+	}
+	for _, l := range strings.Split(strings.ToLower(name), ".") {
 		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
 			return false
 		}
@@ -218,7 +226,7 @@ func (m *Minter) Adopt(ctx context.Context, name string) (ca.Leaf, error) {
 
 func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, error) {
 	if !Mintable(name) {
-		if inCluster(name) {
+		if validHostname(name) && inCluster(name) {
 			m.refusedInCluster.Add(1)
 			return ca.Leaf{}, ErrInClusterName
 		}
