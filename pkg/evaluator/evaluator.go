@@ -49,7 +49,7 @@ func New(r Registry) *Evaluator {
 }
 
 // Classify names the provider from the host and reads the model from the path
-// or from the body's top-level model field. A model that is present but
+// or from the body's top-level model field (the registry may name another). A model that is present but
 // cannot be read (a body that is not JSON, fails to read, or has a model that
 // is not a string or is too long) gives hasModel with an empty model.
 func (e *Evaluator) Classify(host, path string, body io.Reader) (provider, model string, hasModel bool) {
@@ -65,12 +65,16 @@ func (e *Evaluator) Classify(host, path string, body io.Reader) (provider, model
 	if body == nil {
 		return ep.Provider, "", false
 	}
-	res, err := jsonscan.Scan(body, maxModelLen, modelField)
-	m, read := res.Fields[modelField]
+	field := modelField
+	if f, ok := e.registry.(BodyModelFields); ok {
+		field = f.BodyModelField(ep.Provider, path)
+	}
+	res, err := jsonscan.Scan(body, maxModelLen, field)
+	m, read := res.Fields[field]
 	switch {
 	case res.Empty && err == nil:
 		return ep.Provider, "", false
-	case err != nil || res.NotObject || (res.Present[modelField] && !read):
+	case err != nil || res.NotObject || (res.Present[field] && !read):
 		return ep.Provider, "", true
 	}
 	if m = strings.TrimSpace(m); m == "" {

@@ -26,6 +26,13 @@ type Registry interface {
 	ModelSpellings(provider, host, model string) (spellings []string, account string)
 }
 
+// BodyModelFields is implemented by a Registry whose providers name the model
+// in a body field other than "model" on some routes.
+type BodyModelFields interface {
+	// BodyModelField returns the top-level body field that carries the model.
+	BodyModelField(provider, path string) string
+}
+
 // ErrorShapes is implemented by a Registry that knows the providers' own error answers.
 type ErrorShapes interface {
 	// DenyResponse is the provider's 403 that its SDK raises without retrying; ok is false with no known shape.

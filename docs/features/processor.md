@@ -94,7 +94,7 @@ Every call into the evaluator is bounded, because Go cannot stop a function that
 - When no slot is free to start `Classify`, the request cannot begin evaluation and the pod's fail posture decides: an `allow` pod passes, a `deny` pod gets the processor's 403 with rule `framework.evaluator-saturated`. Both records are `degraded`.
 - On every way a transaction ends (verdict, timeout, client reset, stream error), the pipe is closed, which unblocks `Classify` and any writer.
 
-The watchdog ends a response whose chunk takes longer than `-chunk-budget` with the evaluator's `StreamError` frame and end of stream. With no evaluator, or a `StreamError` that cannot answer in 200 ms, the stream ends with no frame.
+The watchdog ends a response whose chunk takes longer than `-chunk-budget` with the evaluator's `StreamError` frame and end of stream; a response that is not SSE or an AWS event stream gets no frame. With no evaluator, or a `StreamError` that cannot answer in 200 ms, the stream ends with no frame.
 
 The record carries `provider`, `model`, `model_unreadable`, `host_unverified`, the `verdict` (action, mode, rule, origin, policy uid and revision), `would_deny`, `degraded` and `evaluator_error`, which says which call failed and how. The access log shows `rule_id`, `action`, `mode`, `would_deny`, `degraded`, `model` and `host_unverified`.
 
@@ -126,7 +126,7 @@ A model that is present but cannot be read is not the same as no model. Its mode
 
 The `Host` header is the client's to write, so the processor checks it against the connection before the evaluator sees it. On the TLS chain (`connection.requested_server_name` set) `Host` must equal the SNI. On the plain HTTP chain the original destination (`destination.address`) must be among the addresses `Host` resolves to through the cluster DNS, and an IP `Host` must equal it. Answers are cached for 30 seconds. Concurrent asks for one host share one lookup, which runs on its own 2-second context: a client that resets mid-lookup does not cancel it for the others, and a timed-out or cancelled lookup is never cached. The check runs only after the connection is attributed, so a rejected connection costs no lookup. A request with neither attribute is not checked. A host that fails is unverified, by the same rule as an unknown model: it never satisfies a `host`, `destClass` or `llm` part of an allow or an exception, while a deny on those parts still matches, and a provider host that is unverified falls to the stricter of the `llm` and `other` defaults. The record and the access log mark it `host_unverified`. CDN answers that change between lookups can cause false mismatches. `method`, `path` and `header` predicates are not in the CRD yet; the matcher has a place for each.
 
-`Classify` takes the provider from the host, the model from the path where the registry says the provider puts it there (Bedrock), else from the top-level `model` field of the JSON body, read in constant memory and trimmed; a blank model is no model. It reports an unreadable model as `hasModel` with an empty model. The processor gives `Classify` a body that fails to read when the request has a content encoding.
+`Classify` takes the provider from the host, the model from the path where the registry says the provider puts it there (Bedrock), else from a top-level field of the JSON body, read in constant memory and trimmed: `model`, or the field a registry that implements `BodyModelFields` names for the route (`modelId` on Bedrock `POST /async-invoke`); a blank model is no model. It reports an unreadable model as `hasModel` with an empty model. The processor gives `Classify` a body that fails to read when the request has a content encoding.
 
 The provider knowledge comes through the `Registry` interface:
 
@@ -159,7 +159,7 @@ A registry that also implements `ErrorShapes` gives the provider's own answers: 
 | `bedrock`, `sagemaker` | 403, `x-amzn-ErrorType: AccessDeniedException`, `{"message":...}` | event-stream message, `:message-type: exception`, `:exception-type: internalServerException` |
 | anything else, and hosts that are no model provider | 403, `{"error":{"type":"sandbox_policy_denied",...}}` | no frame: the stream just ends |
 
-The stream frame is appended to whatever the response has sent so far, so a cut non-streaming response ends in a body its SDK cannot parse.
+The stream frame goes only on a streaming response (`text/event-stream` or `application/vnd.amazon.eventstream`). Any other response that stalls, a JSON body for example, ends with no frame, since a frame there would leave its client a body it cannot parse.
 
 What the SDKs do with these shapes, each with its default retry policy, against `test/spike/deny-shapes` (2026-12-04, local, no provider called):
 
@@ -231,6 +231,8 @@ Both blocks above happen at the request headers, so none of the request reaches 
 | `internal/renumber` | removes items from a stream and renumbers the ones after them |
 | `internal/eventstream` | AWS event-stream frames (Bedrock) |
 | `internal/wsframe` | WebSocket frames after an upgrade |
+
+On an SSE or AWS event-stream response the processor forwards whole events only: the bytes of an event that has not ended yet are held until it does (up to 1 MiB, past which they go as they come), and are forwarded at the end of the stream or before its trailers. So a stream-error frame that ends the stream never lands inside an event. Other responses are forwarded as they arrive.
 
 The record's `stop_reason` comes from `streamfmt`: Anthropic's `stop_reason`, OpenAI's `finish_reason`, or the status of a Responses stream's closing event.
 

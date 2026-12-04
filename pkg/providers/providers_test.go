@@ -145,6 +145,23 @@ func TestNoModelJudgedOnProviderAndRegion(t *testing.T) {
 	}
 }
 
+// Bedrock StartAsyncInvoke names its model in modelId, not model.
+func TestBedrockAsyncInvokeModel(t *testing.T) {
+	t.Parallel()
+	p := section(t, "managed", "enforce", managed)
+	host := "bedrock-runtime.us-east-1.amazonaws.com"
+	v := decide("POST", host, "/async-invoke", `{"modelId":"meta.llama3-70b-instruct-v1:0","modelInput":{}}`, p)
+	if v.Action != plugin.ActionDeny || v.Model != "meta.llama3-70b-instruct-v1:0" {
+		t.Errorf("unapproved async model: %+v", v)
+	}
+	if v := decide("POST", host, "/async-invoke", `{"modelId":"anthropic.claude-sonnet-4-5-20250929-v1:0"}`, p); v.Action != plugin.ActionAllow {
+		t.Errorf("approved async model: %+v", v)
+	}
+	if v := decide("POST", host, "/async-invoke", `{"modelId":42}`, p); v.Action != plugin.ActionDeny {
+		t.Errorf("unreadable async model: %+v", v)
+	}
+}
+
 func TestAzureDeploymentIsTheModel(t *testing.T) {
 	t.Parallel()
 	p := section(t, "managed", "enforce", `

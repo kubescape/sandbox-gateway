@@ -12,8 +12,9 @@ import (
 type Registry struct{}
 
 var (
-	_ evaluator.Registry    = Registry{}
-	_ evaluator.ErrorShapes = Registry{}
+	_ evaluator.Registry        = Registry{}
+	_ evaluator.ErrorShapes     = Registry{}
+	_ evaluator.BodyModelFields = Registry{}
 )
 
 // Endpoint names the hosted model provider a host serves inference for.
@@ -25,6 +26,11 @@ func (Registry) Endpoint(host string) (evaluator.Endpoint, bool) {
 // PathModel returns the model the path carries: Bedrock, Google, and the Azure OpenAI deployment.
 func (Registry) PathModel(provider, path string) (string, bool) {
 	return aiproviders.GatewayPathModel(provider, path)
+}
+
+// BodyModelField returns the body field naming the model, modelId on Bedrock async-invoke.
+func (Registry) BodyModelField(provider, path string) string {
+	return aiproviders.GatewayBodyModelField(provider, path)
 }
 
 // ModelSpellings returns the forms a model entry may match and a model ARN's account.

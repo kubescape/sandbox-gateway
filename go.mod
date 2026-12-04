@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
-	github.com/armosec/armoapi-go v0.0.780-0.20261204101922-678536824039
+	github.com/armosec/armoapi-go v0.0.780-0.20261204104622-8558dfa9997c
 	github.com/aws/aws-sdk-go-v2 v1.48.2
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.29
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.5

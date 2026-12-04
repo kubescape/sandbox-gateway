@@ -40,5 +40,5 @@ The 500 control shows that the count sees retries. The Go SDKs (`anthropic-sdk-g
 
 - The Node Bedrock client speaks HTTP/2 by default; the spike gives it `NodeHttpHandler` because the mock is plain HTTP/1.1. Through the gateway, Envoy negotiates the protocol.
 - The `x-amzn-ErrorType` value is the bare `AccessDeniedException`, which every AWS SDK above read as the error code.
-- The stream frame is appended to the stream as sent so far. A cut non-streaming response therefore ends in a body its SDK cannot parse; this spike did not test that case.
+- The stream frame goes only on SSE and AWS event-stream responses. A stalled non-streaming response ends with no frame.
 - Not covered: Google's SDKs and the other providers with no known shape, which get the generic 403.
