@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -257,5 +258,67 @@ func TestAnUnattributedConnectionCostsNoLookup(t *testing.T) {
 	plainRequest(t, h, "example.org", "203.0.113.5:80")
 	if dns.calls != 1 {
 		t.Fatalf("%d lookups for an attributed connection", dns.calls)
+	}
+}
+
+func TestANamedHostToAPrivateDestinationIsUnverifiedWithoutALookup(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{
+		"my-svc":      addrs("10.96.0.10"),
+		"example.org": addrs("203.0.113.5"),
+	}}
+	c := newHostCache(dns.resolve, nil)
+	for _, dst := range []string{"10.96.0.10:80", "172.16.0.1:80", "192.168.1.1:80", "100.64.0.1:80", "127.0.0.1:80", "169.254.169.254:80", "[fd00::1]:80"} {
+		if !c.hostUnverified(context.Background(), "my-svc", "", dst) {
+			t.Errorf("%s: a named Host was verified", dst)
+		}
+	}
+	if dns.calls != 0 {
+		t.Fatalf("%d lookups for private destinations", dns.calls)
+	}
+	// Negative controls: an IP Host equal to a private destination, and a public destination, are still verified.
+	if c.hostUnverified(context.Background(), "10.96.0.10:80", "", "10.96.0.10:80") {
+		t.Fatal("an IP Host equal to the private destination was unverified")
+	}
+	if c.hostUnverified(context.Background(), "example.org", "", "203.0.113.5:80") || dns.calls != 1 {
+		t.Fatalf("public destination: calls = %d", dns.calls)
+	}
+}
+
+func TestAPrivateDestinationRecordsTheHostAsSent(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"my-svc": addrs("10.96.0.10")}}
+	f := allowAll()
+	_, h := start(t, Config{Evaluator: f, Resolve: dns.resolve})
+
+	plainRequest(t, h, "my-svc:8080", "10.96.0.10:8080")
+	rec := h.waitRecords(t, 1)[0]
+	if rec.Authority != "my-svc:8080" || !rec.HostUnverified || !f.lastRequest().HostUnverified || !h.lastMeta {
+		t.Fatalf("authority %q, record %v, evaluator %v, access log %v", rec.Authority, rec.HostUnverified, f.lastRequest().HostUnverified, h.lastMeta)
+	}
+}
+
+func TestAFloodOfUniqueHostsDoesNotEvictAHotEntry(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"hot.example": addrs("203.0.113.5")}}
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	c := newHostCache(dns.resolve, func() time.Time { return now })
+	c.max = 16
+	hot := func() { c.hostUnverified(context.Background(), "hot.example", "", "203.0.113.5:80") }
+	hot()
+	for i := 0; i < 1000; i++ {
+		if i%8 == 0 {
+			hot()
+		}
+		c.hostUnverified(context.Background(), "flood-"+strconv.Itoa(i)+".example", "", "203.0.113.5:80")
+	}
+	hot()
+	if got := dns.calls; got != 1+1000 {
+		t.Fatalf("%d lookups; the hot host should have been resolved once", got)
+	}
+	if n := c.lru.Len(); n != 16 || len(c.entries) != 16 {
+		t.Fatalf("cache holds %d/%d entries, want 16", n, len(c.entries))
+	}
+	// Negative control: the oldest flood host was evicted and is resolved again.
+	c.hostUnverified(context.Background(), "flood-0.example", "", "203.0.113.5:80")
+	if dns.calls != 1002 {
+		t.Fatalf("%d lookups; flood-0 should have been evicted", dns.calls)
 	}
 }

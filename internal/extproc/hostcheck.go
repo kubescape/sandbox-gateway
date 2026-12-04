@@ -1,6 +1,7 @@
 package extproc
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"net"
@@ -16,13 +17,14 @@ type ResolveFunc func(ctx context.Context, host string) ([]netip.Addr, error)
 // hostTTL is how long a resolution is reused.
 const hostTTL = 30 * time.Second
 
-// maxCachedHosts bounds the resolution cache.
+// maxCachedHosts bounds the resolution cache; the least recently used host goes first.
 const maxCachedHosts = 4096
 
 // resolveTimeout bounds one lookup on the request path.
 const resolveTimeout = 2 * time.Second
 
 type resolved struct {
+	host    string
 	addrs   []netip.Addr
 	err     error
 	expires time.Time
@@ -35,12 +37,14 @@ type flight struct {
 	err   error
 }
 
-// hostCache wraps a resolver with a short TTL cache.
+// hostCache wraps a resolver with a short TTL, LRU-bounded cache.
 type hostCache struct {
 	resolve  ResolveFunc
 	now      func() time.Time
+	max      int
 	mu       sync.Mutex
-	entries  map[string]resolved
+	entries  map[string]*list.Element // of *resolved
+	lru      *list.List               // most recently used at the front
 	inflight map[string]*flight
 }
 
@@ -51,7 +55,8 @@ func newHostCache(r ResolveFunc, now func() time.Time) *hostCache {
 	if now == nil {
 		now = time.Now
 	}
-	return &hostCache{resolve: r, now: now, entries: map[string]resolved{}, inflight: map[string]*flight{}}
+	return &hostCache{resolve: r, now: now, max: maxCachedHosts,
+		entries: map[string]*list.Element{}, lru: list.New(), inflight: map[string]*flight{}}
 }
 
 func systemResolve(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -67,9 +72,12 @@ func systemResolve(ctx context.Context, host string) ([]netip.Addr, error) {
 // neither cancels it for the others nor leaves an error in the cache.
 func (c *hostCache) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 	c.mu.Lock()
-	if e, ok := c.entries[host]; ok && c.now().Before(e.expires) {
-		c.mu.Unlock()
-		return e.addrs, e.err
+	if el, ok := c.entries[host]; ok {
+		if e := el.Value.(*resolved); c.now().Before(e.expires) {
+			c.lru.MoveToFront(el)
+			c.mu.Unlock()
+			return e.addrs, e.err
+		}
 	}
 	f, ok := c.inflight[host]
 	if !ok {
@@ -99,24 +107,24 @@ func (c *hostCache) run(host string, f *flight) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
-	now := c.now()
-	if len(c.entries) >= maxCachedHosts {
-		for k, e := range c.entries {
-			if !now.Before(e.expires) {
-				delete(c.entries, k)
-			}
-		}
-		if len(c.entries) >= maxCachedHosts {
-			c.entries = map[string]resolved{}
-		}
+	e := &resolved{host: host, addrs: addrs, err: err, expires: c.now().Add(hostTTL)}
+	if el, ok := c.entries[host]; ok {
+		el.Value = e
+		c.lru.MoveToFront(el)
+		return
 	}
-	c.entries[host] = resolved{addrs: addrs, err: err, expires: now.Add(hostTTL)}
+	for c.lru.Len() >= c.max {
+		delete(c.entries, c.lru.Remove(c.lru.Back()).(*resolved).host)
+	}
+	c.entries[host] = c.lru.PushFront(e)
 }
 
 // hostUnverified reports whether Host cannot be tied to the connection. On
 // the TLS chain Host must equal the SNI. On the plain HTTP chain the original
 // destination must be among the addresses Host resolves to; an IP Host must
-// equal it. With neither an SNI nor a destination there is nothing to check.
+// equal it. A named Host to a private or in-cluster destination is unverified
+// without a lookup, since the pod's search domains are not known here. With
+// neither an SNI nor a destination there is nothing to check.
 func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destination string) bool {
 	host := hostOnly(authority)
 	if sni != "" {
@@ -133,7 +141,7 @@ func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destinat
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.Unmap() != want
 	}
-	if host == "" {
+	if host == "" || privateAddr(want) {
 		return true
 	}
 	addrs, err := c.lookup(ctx, host)
@@ -146,6 +154,14 @@ func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destinat
 		}
 	}
 	return true
+}
+
+// cgnat is the shared address space some clusters use for pods and services.
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// privateAddr reports whether a is not publicly routable, as in-cluster and private destinations are.
+func privateAddr(a netip.Addr) bool {
+	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || cgnat.Contains(a)
 }
 
 // hostOnly drops a port, IPv6 brackets and a trailing dot, and lowers the case.
