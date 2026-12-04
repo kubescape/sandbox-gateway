@@ -188,3 +188,64 @@ func chunkEvent(t *testing.T, payload string) []byte {
 	}
 	return buf.Bytes()
 }
+
+// overloadServer answers every request with the overload answer for host, and counts requests.
+func overloadServer(t *testing.T, host string) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n.Add(1)
+		st, h, body := evaluator.OverloadResponse(providers.Registry{}, host)
+		for k, vs := range h {
+			w.Header()[k] = vs
+		}
+		w.WriteHeader(st)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &n
+}
+
+// Each client allows two retries, so three requests mean the SDK retried the overload.
+func retried(t *testing.T, n *atomic.Int32) {
+	t.Helper()
+	if got := n.Load(); got != 3 {
+		t.Errorf("%d requests, want 3: the SDK did not retry", got)
+	}
+}
+
+func TestOverloadAnthropicSDK(t *testing.T) {
+	t.Parallel()
+	srv, n := overloadServer(t, "api.anthropic.com")
+	c := anthropicClient(srv.URL)
+	_, err := c.Messages.New(context.Background(), anthropicParams)
+	var apiErr *anthropic.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 529 || apiErr.Type() != "overloaded_error" {
+		t.Fatalf("got %v", err)
+	}
+	retried(t, n)
+}
+
+func TestOverloadOpenAISDK(t *testing.T) {
+	t.Parallel()
+	srv, n := overloadServer(t, "api.openai.com")
+	c := openaiClient(srv.URL)
+	_, err := c.Chat.Completions.New(context.Background(), openaiParams)
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable || apiErr.Code != "sandbox_gateway_overloaded" {
+		t.Fatalf("got %v", err)
+	}
+	retried(t, n)
+}
+
+func TestOverloadBedrockSDK(t *testing.T) {
+	t.Parallel()
+	srv, n := overloadServer(t, "bedrock-runtime.us-east-1.amazonaws.com")
+	_, err := bedrockClient(srv.URL).InvokeModel(context.Background(),
+		&bedrockruntime.InvokeModelInput{ModelId: aws.String("anthropic.claude-v2"), Body: []byte("{}")})
+	var busy *brtypes.ServiceUnavailableException
+	if !errors.As(err, &busy) || busy.ErrorMessage() != evaluator.OverloadMessage {
+		t.Fatalf("got %v", err)
+	}
+	retried(t, n)
+}

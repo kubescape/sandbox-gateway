@@ -51,9 +51,11 @@ services:
     # --policies: the policy objects come from policies.yaml, not an API server.
     # The SDK run sets IT_POLICIES to its own policy file, and
     # PROCESSOR_EDIT=--remove-first-tool to remove the first tool call of each response.
+    # PROCESSOR_LIMIT=--max-pod-requests=1 makes run.sh's second request in flight shed.
     command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock",
               "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
-              "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}"]
+              "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}",
+              "${PROCESSOR_LIMIT:---max-pod-requests=64}"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - ${IT_POLICIES:-./policies.yaml}:/etc/it/policies.yaml:ro
@@ -102,10 +104,11 @@ services:
       origdst: { condition: service_started }
       admin-dir: { condition: service_completed_successfully }
     command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    # ENVOY_CONFIG=envoy-overloaded.yaml: the same bootstrap with a heap limit Envoy is over at once.
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - envoy-admin:/run/sandbox-gateway
-    - ./generated/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    - ./generated/${ENVOY_CONFIG:-envoy.yaml}:/etc/envoy/envoy.yaml:ro
 
   # Envoy creates its admin socket in a directory only the gateway's containers share. A
   # new volume belongs to root, so this hands it to Envoy's user (101) before Envoy starts.

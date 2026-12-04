@@ -128,6 +128,11 @@ type Config struct {
 	// Resolve looks up a plain HTTP request's Host for the destination check;
 	// nil uses the system resolver. Results are cached for 30s.
 	Resolve ResolveFunc
+	// MaxPodRequests caps one pod's transactions in flight, and MaxNodeRequests
+	// all of them; a request over either is shed. 0 or less is no limit.
+	MaxPodRequests, MaxNodeRequests int
+	// Overload is the answer to a request to host that is shed; nil gives a generic JSON 503.
+	Overload func(host string) (status int, headers http.Header, body []byte)
 }
 
 // DefaultStaleAfter is how long a workload's policy may go without a source
@@ -180,6 +185,7 @@ type Record struct {
 	Downstream    string    `json:"downstream,omitempty"`   // source.address from Envoy
 	PPv2Ignored   string    `json:"ppv2_ignored,omitempty"` // an identity the client claimed over PROXY protocol; never used
 	RejectReason  string    `json:"reject_reason,omitempty"`
+	ShedReason    string    `json:"shed_reason,omitempty"` // pod_limit | node_limit: shed under overload
 	TestOracle    string    `json:"test_oracle,omitempty"` // x-sandbox-test-oracle, set by the stage 1 test client
 	Authority     string    `json:"authority,omitempty"`
 	Method        string    `json:"method,omitempty"`
@@ -219,7 +225,7 @@ type Record struct {
 	WatchdogFired     bool     `json:"watchdog_fired,omitempty"`
 	WebSocket         *WSStats `json:"websocket,omitempty"`
 	ObservabilityMode bool     `json:"observability_mode,omitempty"`
-	Ended             string   `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected
+	Ended             string   `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
 }
 
 // Verdict is the evaluator's verdict as the record carries it.
@@ -257,6 +263,9 @@ type Server struct {
 	feeders atomic.Int64 // goroutines writing a request chunk to the evaluator
 	// degraded counts the transactions decided with a degraded decision.
 	degraded atomic.Int64
+	limits   *limits
+	shed     atomic.Int64
+	lastShed atomic.Int64 // unix nanos of the last shed request
 	Active   atomic.Int64
 	Total    atomic.Int64
 }
@@ -284,7 +293,8 @@ func New(cfg Config) *Server {
 	if cfg.Stale == nil {
 		cfg.Stale = stale.New(DefaultStaleAfter, time.Now)
 	}
-	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls), hosts: newHostCache(cfg.Resolve, nil)}
+	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls), hosts: newHostCache(cfg.Resolve, nil),
+		limits: newLimits(cfg.MaxPodRequests, cfg.MaxNodeRequests)}
 }
 
 // budget bounds one evaluator call or one write of the body to it.
@@ -321,6 +331,7 @@ type txn struct {
 	track              streamfmt.Tracker // items and stop reason of the response stream
 	eosSent            bool
 	emitted            bool
+	admitted           bool // holds a slot in the limits until the transaction ends
 
 	// Shared with the watchdog goroutine.
 	provider      atomic.Value // string: the provider Classify named
@@ -400,6 +411,11 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	t := &txn{ctx: ctx}
+	defer func() {
+		if t.admitted {
+			s.limits.release(t.rec.Identity.BindingID)
+		}
+	}()
 	// Whatever way the transaction ends, an evaluation still running is
 	// stopped: its pipe is closed, which unblocks Classify and any writer.
 	defer func() {
@@ -607,6 +623,10 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			t.rec.Ended, t.rec.RejectReason = "rejected", reason
 			return reject(reason), nil
 		}
+		if reason := s.limits.acquire(t.rec.Identity.BindingID); reason != "" {
+			return s.shedResponse(t, reason), nil
+		}
+		t.admitted = true
 		// Only an attributed connection may cost a DNS lookup.
 		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)
 		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())

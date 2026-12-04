@@ -216,6 +216,19 @@ func TestDownProcessesAreReportedDown(t *testing.T) {
 	}
 }
 
+// A processor that sheds requests makes the node overloaded, with no Envoy action active.
+func TestProcessorSheddingIsOverloaded(t *testing.T) {
+	wd := newWorld()
+	w, _ := writer(wd)
+	if w.Build(context.Background()).Overloaded {
+		t.Fatal("overloaded with nothing shed and no action active")
+	}
+	wd.processor.Overloaded = true
+	if st := w.Build(context.Background()); !st.Overloaded || !st.Processor.Up {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
 func TestEvaluatorIsUnavailableUnlessTheProcessorSaysAvailable(t *testing.T) {
 	wd := newWorld()
 	wd.processor = Processor{Up: true, Evaluator: "unavailable"}
@@ -293,7 +306,7 @@ func TestProbeProcessor(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz/processor", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"evaluator":"available","degradedDecisions":5,"stuckEvaluatorCalls":0}`))
+		_, _ = w.Write([]byte(`{"evaluator":"available","degradedDecisions":5,"stuckEvaluatorCalls":0,"overloaded":true,"shedRequests":2}`))
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(lis) }()
@@ -302,7 +315,7 @@ func TestProbeProcessor(t *testing.T) {
 		t.Fatal("503 before the first sync: down")
 	}
 	status = http.StatusOK
-	if p := probe(context.Background()); !p.Up || p.Evaluator != "available" || p.DegradedDecisions != 5 {
+	if p := probe(context.Background()); !p.Up || p.Evaluator != "available" || p.DegradedDecisions != 5 || !p.Overloaded {
 		t.Fatalf("probe = %+v", p)
 	}
 }

@@ -39,6 +39,10 @@ type Config struct {
 	// evaluator as unavailable.
 	Evaluator         plugin.Evaluator
 	MaxEvaluatorCalls int
+	// MaxPodRequests and MaxNodeRequests are extproc.Config's.
+	MaxPodRequests, MaxNodeRequests int
+	// Overload is extproc.Config.Overload: the provider-shaped answer to a shed request.
+	Overload func(host string) (status int, headers http.Header, body []byte)
 	// Policies is the policy source; Run starts it. nil turns the policy
 	// stage off and the health path answers 200 from the start (tests only).
 	Policies   PolicySource
@@ -77,6 +81,8 @@ func Flags(fs *flag.FlagSet) *Config {
 	fs.IntVar(&c.Faults.EarlyEOSAfterEvents, "fault-early-eos-after-events", 0, "TEST ONLY: end the response after N SSE events with synthetic terminal events")
 	fs.DurationVar(&c.ChunkBudget, "chunk-budget", extproc.DefaultChunkBudget, "watchdog and evaluator budget: end the response fail-closed if one chunk takes longer than this, and fail a request whose evaluator call does; 0 disables the watchdog")
 	fs.IntVar(&c.MaxEvaluatorCalls, "max-evaluator-calls", extproc.DefaultMaxEvaluatorCalls, "evaluator calls in flight, stuck ones included; past it a request is decided by the pod's fail posture")
+	fs.IntVar(&c.MaxPodRequests, "max-pod-requests", extproc.DefaultMaxPodRequests, "requests in flight per pod; past it the pod's new requests are shed with the provider's overload error; 0 is no limit")
+	fs.IntVar(&c.MaxNodeRequests, "max-node-requests", extproc.DefaultMaxNodeRequests, "requests in flight on the node; past it new requests are shed with the provider's overload error; 0 is no limit")
 	fs.DurationVar(&c.StaleAfter, "stale-after", extproc.DefaultStaleAfter, "a workload's policy this long without a source makes its decisions degraded")
 	fs.StringVar(&c.HealthSocket, "health-socket", DefaultHealthSocket, "where to serve GET /healthz/processor: unix:///path or host:port; empty disables")
 	fs.StringVar(&c.OTLPEndpoint, "otlp-endpoint", "", "OTLP/HTTP endpoint for transaction records (e.g. http://otel-collector:4318)")
@@ -133,6 +139,9 @@ func Run(ctx context.Context, c Config) error {
 		Stale:             tracker,
 		Evaluator:         c.Evaluator,
 		MaxEvaluatorCalls: c.MaxEvaluatorCalls,
+		MaxPodRequests:    c.MaxPodRequests,
+		MaxNodeRequests:   c.MaxNodeRequests,
+		Overload:          c.Overload,
 		Conns:             c.Conns,
 		Lookup:            c.Lookup,
 		Faults:            c.Faults,
@@ -192,7 +201,7 @@ func EvaluatorState(e plugin.Evaluator) string {
 
 // health serves GET /healthz/processor (decision 3): 503 until the policy
 // informers have synced once, then 200 with the evaluator state and the
-// counters the node controller reads.
+// counters the node controller reads. Shedding never fails it.
 func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz/processor", func(w http.ResponseWriter, _ *http.Request) {
@@ -206,6 +215,8 @@ func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource) http.Handle
 			"evaluator":           EvaluatorState(e),
 			"degradedDecisions":   srv.DegradedDecisions(),
 			"stuckEvaluatorCalls": srv.StuckEvaluatorCalls(),
+			"overloaded":          srv.Overloaded(),
+			"shedRequests":        srv.ShedRequests(),
 		})
 	})
 	return mux
@@ -216,6 +227,6 @@ func stats(srv *extproc.Server, e plugin.Evaluator) map[string]any {
 	return map[string]any{
 		"active": srv.Active.Load(), "total": srv.Total.Load(),
 		"evaluator": EvaluatorState(e), "stuckEvaluatorCalls": srv.StuckEvaluatorCalls(),
-		"degradedDecisions": srv.DegradedDecisions(),
+		"degradedDecisions": srv.DegradedDecisions(), "shedRequests": srv.ShedRequests(),
 	}
 }

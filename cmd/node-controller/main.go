@@ -139,15 +139,15 @@ func main() {
 	}
 	go ctrl.Run(ctx)
 
-	// The node's status object, for the backend.
+	// The node's status object, for the backend. The debug server shows it too.
+	status := &nodestatus.Writer{
+		Client: client, Node: *node, Log: log,
+		Sources: nodestatus.Sources{
+			Envoy: admin.ServerInfo, Stats: admin.Stats, Processor: nodestatus.ProbeProcessor(*processorHealth),
+			NodeController: server.Connected, Names: minter.Counts, Certs: authority.State,
+		},
+	}
 	if client != nil {
-		status := &nodestatus.Writer{
-			Client: client, Node: *node, Log: log,
-			Sources: nodestatus.Sources{
-				Envoy: admin.ServerInfo, Stats: admin.Stats, Processor: nodestatus.ProbeProcessor(*processorHealth),
-				NodeController: server.Connected, Names: minter.Counts, Certs: authority.State,
-			},
-		}
 		go status.Run(ctx)
 	}
 
@@ -191,6 +191,9 @@ func main() {
 		if issuer != nil {
 			vars["issuer"] = issuer.Status()
 		}
+		sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		vars["status"] = status.Build(sctx)
 		return vars
 	})
 

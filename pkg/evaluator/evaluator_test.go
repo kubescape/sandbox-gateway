@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -612,5 +613,38 @@ func TestEmptyBodyModelFieldFallsBack(t *testing.T) {
 	_, model, has := New(emptyField{}).Classify("api.anthropic.com", "/v1/messages", strings.NewReader(`{"model":"claude-x"}`))
 	if !has || model != "claude-x" {
 		t.Fatalf("got %q %v", model, has)
+	}
+}
+
+// shapedRegistry knows one provider and its overload answer.
+type shapedRegistry struct{ noRegistry }
+
+func (shapedRegistry) Endpoint(host string) (Endpoint, bool) {
+	return Endpoint{Provider: "p"}, host == "api.p.example"
+}
+
+func (shapedRegistry) OverloadResponse(provider, message string) (int, http.Header, []byte, bool) {
+	return 529, http.Header{"X-Shape": {provider}}, []byte(message), provider == "p"
+}
+
+func TestOverloadResponse(t *testing.T) {
+	t.Parallel()
+	st, h, body := OverloadResponse(shapedRegistry{}, "API.P.example.:443")
+	if st != 529 || h.Get("X-Shape") != "p" || string(body) != OverloadMessage {
+		t.Errorf("known provider: %d %v %s", st, h, body)
+	}
+	for _, tt := range []struct {
+		name string
+		r    Registry
+		host string
+	}{
+		{"unknown host", shapedRegistry{}, "example.com"},
+		{"registry without shapes", noRegistry{}, "api.p.example"},
+		{"no registry", nil, "api.p.example"},
+	} {
+		st, h, body := OverloadResponse(tt.r, tt.host)
+		if st != http.StatusServiceUnavailable || h.Get("Content-Type") != "application/json" || !strings.Contains(string(body), "sandbox_gateway_overloaded") {
+			t.Errorf("%s: %d %v %s", tt.name, st, h, body)
+		}
 	}
 }

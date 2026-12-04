@@ -1,4 +1,4 @@
-// What the TypeScript provider SDKs do with the gateway's deny and stream-error shapes.
+// What the TypeScript provider SDKs do with the gateway's deny, overload and stream-error shapes.
 // Each call runs with the SDK's default retry policy against the mock (mock/main.go).
 import { readFileSync } from "node:fs";
 import Anthropic from "@anthropic-ai/sdk";
@@ -38,10 +38,13 @@ const O = `openai ${ver("openai")}`;
 const B = `@aws-sdk/client-bedrock-runtime ${ver("@aws-sdk/client-bedrock-runtime")}`;
 await run(A, "control: 500", () => anth("fail").messages.create({ model: "claude-x", max_tokens: 5, messages: msg }));
 await run(A, "deny", () => anth("deny").messages.create({ model: "claude-x", max_tokens: 5, messages: msg }));
+await run(A, "overload", () => anth("overload").messages.create({ model: "claude-x", max_tokens: 5, messages: msg }));
 await run(A, "stream cut", async () => drain(await anth("stream").messages.create({ model: "claude-x", max_tokens: 5, messages: msg, stream: true })));
 await run(O, "deny (chat)", () => oai("deny").chat.completions.create({ model: "gpt-4o", messages: msg }));
+await run(O, "overload (chat)", () => oai("overload").chat.completions.create({ model: "gpt-4o", messages: msg }));
 await run(O, "stream cut (chat)", async () => drain(await oai("stream").chat.completions.create({ model: "gpt-4o", messages: msg, stream: true })));
 await run(O, "stream cut (responses)", async () => drain(await oai("stream").responses.create({ model: "gpt-4o", input: "hi", stream: true })));
 await run(B, "deny (InvokeModel)", () => br("deny").send(new InvokeModelCommand({ modelId: "anthropic.claude-v2", body: "{}" })));
+await run(B, "overload (InvokeModel)", () => br("overload").send(new InvokeModelCommand({ modelId: "anthropic.claude-v2", body: "{}" })));
 await run(B, "stream cut (InvokeModelWithResponseStream)", async () => drain((await br("stream").send(new InvokeModelWithResponseStreamCommand({ modelId: "anthropic.claude-v2", body: "{}" }))).body));
 await run(B, "stream cut (ConverseStream)", async () => drain((await br("stream").send(new ConverseStreamCommand({ modelId: "anthropic.claude-v2", messages: [{ role: "user", content: [{ text: "hi" }] }] }))).stream));

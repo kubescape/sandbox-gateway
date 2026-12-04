@@ -175,6 +175,25 @@ What the SDKs do with these shapes, each with its default retry policy, against 
 
 A 500 from the same mock was sent 3 times by both Anthropic SDKs, which shows the request count sees retries. The Go row is `pkg/providers/sdk_test.go`, which runs with the unit tests. `test/spike/deny-shapes/run.sh` reruns the Python and Node rows; see `docs/spikes/2026-12-04-deny-shapes.md`.
 
+`evaluator.OverloadResponse(registry, host)` is the answer to a request shed under overload (see "Overload shedding"), from `Registry.OverloadResponse` (armoapi-go's `GatewayOverloadResponse`), with the message `the sandbox gateway is overloaded; retry later`. Unlike a deny, the SDKs retry it:
+
+| Provider | Shed request | What the SDKs raise, after their retries (3 requests each) |
+|---|---|---|
+| `anthropic` | 529, `{"type":"error","error":{"type":"overloaded_error",...}}`, `x-should-retry: true` | Python and Node `OverloadedError`; Go an error with status 529 and type `overloaded_error` |
+| `openai`, `azure-openai` and the OpenAI-compatible APIs | 503, `{"error":{"type":"server_error","code":"sandbox_gateway_overloaded",...}}`, `x-should-retry: true` | Python and Node `InternalServerError`; Go an error with status 503 and that code |
+| `bedrock`, `sagemaker` | 503, `x-amzn-ErrorType: ServiceUnavailableException`, `{"message":...}` | `ServiceUnavailableException` (boto3 `invoke_model`, `converse_stream`; Node `InvokeModel`; Go `InvokeModel`), boto3 SageMaker `ClientError` with that code |
+| anything else | 503, `{"error":{"type":"sandbox_gateway_overloaded",...}}` | |
+
+Same SDK versions, mock and date as the table above.
+
+## Overload shedding
+
+The processor caps the requests in flight, per pod (`-max-pod-requests`, default 64) and on the node (`-max-node-requests`, default 1024). A request counts from its headers until its transaction ends, a WebSocket for as long as it is open. The pod is the binding in the `conns` entry. A request over either cap is shed at the headers, after the pod is identified and before anything else: the evaluator is not called and none of the request reaches the provider. The answer is the provider's overload error above, for the request's `Host`. A request that is refused because it cannot be attributed takes no slot.
+
+The record ends `shed`, with `shed_reason` `pod_limit` or `node_limit` and the verdict `deny`, `enforce`, rule `framework.shed-pod-limit` or `framework.shed-node-limit`; C7 marks it `blocked`.
+
+Shedding never fails the health path. Its body says `"overloaded":true` for 30 seconds after a request is shed, and counts `shedRequests`; the node controller reports that in the node status. Envoy has its own backstop near its heap limit (see the node controller doc), which answers a plain `503 envoy overloaded` because it sheds before `ext_proc` runs.
+
 ## Capture
 
 The processor records what it decrypts as the capture config asks (`pkg/capture`). It reads the config from the JSON file `-capture-config` at start, and refuses to start on an unknown field or an unknown level; with none it records nothing. The fields it reads are those of the capture config document: `defaultLevel`, `rules` (first match wins on `protocol`, `host` or a subdomain of it, `hostPrefix`, `hostSuffix` and `pathContains`), `maskKnownCredentialHeaders`, `extraCredentialHeaders`, `maxFragmentBytes` (default 64 KiB) and `maxTransactionBytes` (default 1 MiB). An empty `defaultLevel` is `none`. Rules match on the host lowercased, without a port or a trailing dot.
@@ -219,7 +238,7 @@ Before any body is read, a decision table (`internal/extproc/decide.go`) settles
 
 Otherwise `Evaluate` runs, and an enforce-mode deny blocks unless the decision is degraded on an `allow` pod, which passes and is recorded as `would_deny`. Every TLS connection is decrypted, so there is no decrypt list to check the host against.
 
-Both blocks above happen at the request headers, so none of the request reaches the provider; the provider is not known yet, so the answer is the processor's own 403. `GET /healthz/processor` on `-health-socket` answers 503 until both informers have synced once and delivered that list to their handlers, then 200 with `{"evaluator":"available|unavailable","degradedDecisions":N,"stuckEvaluatorCalls":N}`.
+Both blocks above happen at the request headers, so none of the request reaches the provider; the provider is not known yet, so the answer is the processor's own 403. `GET /healthz/processor` on `-health-socket` answers 503 until both informers have synced once and delivered that list to their handlers, then 200 with `{"evaluator":"available|unavailable","degradedDecisions":N,"stuckEvaluatorCalls":N,"overloaded":bool,"shedRequests":N}`.
 
 ## Streams
 
@@ -251,7 +270,7 @@ Its attributes use the C7 names as they are:
 | `tier` | always `gateway` |
 | `fail_posture`, `namespace`, `pod`, `container`, `controller_kind`, `controller_name` | the identity |
 | `provider`, `model` | what `Classify` returned |
-| `destination_state` | `blocked` for a denied or rejected request, otherwise `inspected`. The processor never sees passthrough traffic |
+| `destination_state` | `blocked` for a denied, rejected or shed request, otherwise `inspected`. The processor never sees passthrough traffic |
 | `fail_open_window` | the pod's health gate was failing open or recovering when the request arrived |
 | `upstream_content_encoding` | only when the upstream answered with an encoding other than `identity` |
 | `conn_local_addr`, `conn_local_port`, `orig_dst` | the join key. `request_position` is never sent (above) |
@@ -270,6 +289,7 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 | `-lookup-refresh` | `5s` | ask node-agent again once a cached answer is this old |
 | `-chunk-budget` | `3s` | the stall watchdog, and the budget of each evaluator call and body write; `0` turns the watchdog off |
 | `-max-evaluator-calls` | `64` | evaluator calls in flight, stuck ones included |
+| `-max-pod-requests`, `-max-node-requests` | `64`, `1024` | requests in flight per pod and on the node; past either, new requests are shed; `0` is no limit |
 | `-stale-after` | `5m` | how long a workload's policy may go without a source before its decisions are degraded |
 | `-health-socket` | `unix:///run/kubescape-sandbox/processor-health.sock` | where `GET /healthz/processor` is served |
 | `-otlp-endpoint`, `-records` | empty | where records go besides the log |
@@ -278,11 +298,11 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 
 ## Testing
 
-`go test -race ./...` covers the packages. `internal/extproc` tests the evaluator seam against a fake evaluator whose calls can be made to stall or panic. The pinned-map test in `internal/conntable` needs root and runs as root in CI. `pkg/providers` runs the rule evaluator with the real registry (an unapproved model on a provider host that a host allow also names is denied, a request with no model is judged on provider and region), and the Go provider SDKs against each deny and stream-error shape.
+`go test -race ./...` covers the packages. `internal/extproc` tests the evaluator seam against a fake evaluator whose calls can be made to stall or panic. The pinned-map test in `internal/conntable` needs root and runs as root in CI. `pkg/providers` runs the rule evaluator with the real registry (an unapproved model on a provider host that a host allow also names is denied, a request with no model is judged on provider and region), and the Go provider SDKs against each deny, overload and stream-error shape. `internal/extproc` checks the per-pod and node caps, that a slot comes back when its transaction ends, and that an unattributed request takes none.
 
 `TestThirtyMiBPromptUnder16MiB` sends a 30 MiB prompt in 64 KiB chunks through an enforce-mode evaluator that scans the whole body with `jsonscan`. The processor runs in a child process, so the test client's own allocations are not counted, and samples its heap every millisecond. Its live heap (what each GC finds still reachable) must grow by less than 16 MiB. The 16 MiB budget is a budget for live heap, the memory the processor holds on to. On a laptop it grows by about 11 MiB, most of it gRPC's buffer pool, and by 10 to 12 MiB for prompts from 10 to 60 MiB, so the body is streamed, not held. The peak `HeapAlloc` is about 22 MiB over a 1 MiB base and is only logged: it also counts each chunk's short-lived copies (gRPC's receive buffer and protobuf's copy of the body) until the next GC, so it measures GC pacing, which `GOGC` and `GOMEMLIMIT` set, rather than what the processor keeps.
 
-`test/integration/run.sh` runs Envoy with `test/processor-it`, which is the same server against an in-memory table that names one fixed pod, because the stack has no eBPF redirect. The fixture runs with `-evaluator`, a test evaluator that denies the model `denied-model`, and with `-policies test/integration/policies.yaml` instead of an API server. It checks a streamed call end to end, that the record names the pod, that no record carries a `request_position`, for three HTTP/1.1 requests on one connection or for an HTTP/2 request, that a request for the denied model gets the evaluator's 403 and a `denied` record, that a client cannot change the address the processor sees, that an empty table refuses the request, and that the shipped processor image will not start without the maps.
+`test/integration/run.sh` runs Envoy with `test/processor-it`, which is the same server against an in-memory table that names one fixed pod, because the stack has no eBPF redirect. The fixture runs with `-evaluator`, a test evaluator that denies the model `denied-model`, and with `-policies test/integration/policies.yaml` instead of an API server. It checks a streamed call end to end, that the record names the pod, that no record carries a `request_position`, for three HTTP/1.1 requests on one connection or for an HTTP/2 request, that a request for the denied model gets the evaluator's 403 and a `denied` record, that a client cannot change the address the processor sees, that an empty table refuses the request, and that the shipped processor image will not start without the maps. With `-max-pod-requests=1`, a request sent while a slow stream holds the pod's slot gets Anthropic's 529 `overloaded_error` and a `shed` record, the health path stays 200 with `"overloaded":true`, the node status says overloaded, and the next request goes through.
 
 `SDK=1 test/integration/run.sh` (CI job "SDK streams") runs the stack with `-remove-first-tool` and a policy that decrypts both hosts, then streams three mock scenarios with the provider SDKs through Envoy as `it-pod`, trusting only the gateway CA. With no redirect in the stack, each client sends its connections to the providers' hosts on port 443 to Envoy's redirect listener itself, keeping the provider's URL, SNI and Host. The SDKs are Python `anthropic` 2.6.0 and `openai` 3.46.0, Node `@anthropic-ai/sdk` 1.6.0 and `openai` 7.53.0, each with the raw event iterator and the stream helper (`test/sdk`). The scenarios are Anthropic text, tool, text (`s4-a-text-tool-text`), an OpenAI chat response with two tool calls (`s4-o-baseline`), and a Responses function call followed by a message (`s4-r-baseline`). It also streams `s4-a-trailers` with streamcheck: the tool is removed, the last event's blank line is a lone CR, and the body ends in an HTTP trailer (the generated Envoy config enables trailers on the mock's cluster). The processor must forward the event the editor still holds before it answers the trailers. `test/sdk/check.py` requires that no SDK raises, that the removed call is gone and the remaining indexes run from 0, that Anthropic's second text block (index 2 upstream) arrives as index 1 with the stop reason still `tool_use`, that Responses sequence numbers stay contiguous, and that no helper's final object holds the removed item.
 

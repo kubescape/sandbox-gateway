@@ -46,6 +46,7 @@ type Processor struct {
 	Up                bool
 	Evaluator         string // "available" or "unavailable"
 	DegradedDecisions int64
+	Overloaded        bool // the processor shed a request lately
 }
 
 // ProbeProcessor asks the processor's health socket. A processor that does
@@ -73,11 +74,12 @@ func ProbeProcessor(socket string) func(ctx context.Context) Processor {
 		var body struct {
 			Evaluator         string `json:"evaluator"`
 			DegradedDecisions int64  `json:"degradedDecisions"`
+			Overloaded        bool   `json:"overloaded"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body) != nil {
 			return Processor{Up: true}
 		}
-		return Processor{Up: true, Evaluator: body.Evaluator, DegradedDecisions: body.DegradedDecisions}
+		return Processor{Up: true, Evaluator: body.Evaluator, DegradedDecisions: body.DegradedDecisions, Overloaded: body.Overloaded}
 	}
 }
 
@@ -136,6 +138,7 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 		}
 	}
 	p := w.Sources.Processor(ctx)
+	st.Overloaded = st.Overloaded || p.Overloaded
 	st.Processor.Up = p.Up
 	if p.Up && p.Evaluator == string(v1alpha1.GatewayEvaluatorAvailable) {
 		st.Processor.Evaluator = v1alpha1.GatewayEvaluatorAvailable

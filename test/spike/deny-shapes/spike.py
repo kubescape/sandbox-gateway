@@ -1,4 +1,4 @@
-"""What the Python provider SDKs do with the gateway's deny and stream-error shapes.
+"""What the Python provider SDKs do with the gateway's deny, overload and stream-error shapes.
 
 Each call runs with the SDK's default retry policy against the mock (mock/main.go).
 One JSON line per call: the exception the SDK raised and how many requests it sent.
@@ -62,11 +62,17 @@ run(f"anthropic {version('anthropic')}", "control: 500", lambda: anthropic_clien
     model="claude-x", max_tokens=5, messages=MSG))
 run(f"anthropic {version('anthropic')}", "deny", lambda: anthropic_client("deny").messages.create(
     model="claude-x", max_tokens=5, messages=MSG))
+run(f"anthropic {version('anthropic')}", "overload", lambda: anthropic_client("overload").messages.create(
+    model="claude-x", max_tokens=5, messages=MSG))
 run(f"anthropic {version('anthropic')}", "stream cut", lambda: drain(anthropic_client("stream").messages.create(
     model="claude-x", max_tokens=5, messages=MSG, stream=True)))
 run(f"openai {version('openai')}", "deny (chat)", lambda: openai_client("deny").chat.completions.create(
     model="gpt-4o", messages=MSG))
 run(f"openai {version('openai')}", "deny (responses)", lambda: openai_client("deny").responses.create(
+    model="gpt-4o", input="hi"))
+run(f"openai {version('openai')}", "overload (chat)", lambda: openai_client("overload").chat.completions.create(
+    model="gpt-4o", messages=MSG))
+run(f"openai {version('openai')}", "overload (responses)", lambda: openai_client("overload").responses.create(
     model="gpt-4o", input="hi"))
 run(f"openai {version('openai')}", "stream cut (chat)", lambda: drain(openai_client("stream").chat.completions.create(
     model="gpt-4o", messages=MSG, stream=True)))
@@ -77,6 +83,12 @@ run(B, "deny (invoke_model)", lambda: aws("bedrock-runtime", "deny").invoke_mode
     modelId="anthropic.claude-v2", body=b"{}"))
 run(B, "deny (converse)", lambda: aws("bedrock-runtime", "deny").converse(
     modelId="anthropic.claude-v2", messages=[{"role": "user", "content": [{"text": "hi"}]}]))
+run(B, "overload (invoke_model)", lambda: aws("bedrock-runtime", "overload").invoke_model(
+    modelId="anthropic.claude-v2", body=b"{}"))
+run(B, "overload (converse_stream)", lambda: aws("bedrock-runtime", "overload").converse_stream(
+    modelId="anthropic.claude-v2", messages=[{"role": "user", "content": [{"text": "hi"}]}]))
+run(B, "overload (sagemaker invoke_endpoint)", lambda: aws("sagemaker-runtime", "overload").invoke_endpoint(
+    EndpointName="e", Body=b"{}"))
 run(B, "stream cut (invoke_model_with_response_stream)", lambda: drain(aws("bedrock-runtime", "stream").invoke_model_with_response_stream(
     modelId="anthropic.claude-v2", body=b"{}")["body"]))
 run(B, "stream cut (converse_stream)", lambda: drain(aws("bedrock-runtime", "stream").converse_stream(

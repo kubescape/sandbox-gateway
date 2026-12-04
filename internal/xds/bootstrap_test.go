@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"sigs.k8s.io/yaml"
 
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/fixed_heap/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 )
 
@@ -60,6 +61,36 @@ func TestTheBootstrapDropsPerNameStatsAndReleasesMemory(t *testing.T) {
 	m := b.GetMemoryAllocatorManager()
 	if m.GetBytesToRelease() == 0 || m.GetMemoryReleaseInterval().AsDuration() == 0 {
 		t.Fatalf("memory_allocator_manager = %v", m)
+	}
+}
+
+func TestTheBootstrapShedsRequestsNotConnections(t *testing.T) {
+	b := loadBootstrap(t)
+	om := b.GetOverloadManager()
+	monitors := map[string]bool{}
+	for _, m := range om.GetResourceMonitors() {
+		monitors[m.GetName()] = true
+	}
+	if !monitors["envoy.resource_monitors.fixed_heap"] {
+		t.Fatalf("no heap monitor: %v", om)
+	}
+	actions := map[string]float64{}
+	for _, a := range om.GetActions() {
+		for _, tr := range a.GetTriggers() {
+			if !monitors[tr.GetName()] {
+				t.Errorf("%s is triggered by %s, which is not a monitor", a.GetName(), tr.GetName())
+			}
+			actions[a.GetName()] = tr.GetThreshold().GetValue()
+		}
+	}
+	shrink, shed := actions["envoy.overload_actions.shrink_heap"], actions["envoy.overload_actions.stop_accepting_requests"]
+	if shrink == 0 || shed == 0 || shrink >= shed {
+		t.Errorf("want shrink_heap before stop_accepting_requests: %v", actions)
+	}
+	for _, refused := range []string{"envoy.overload_actions.stop_accepting_connections", "envoy.overload_actions.reject_incoming_connections"} {
+		if _, ok := actions[refused]; ok {
+			t.Errorf("%s refuses connections; the gateway sheds requests only", refused)
+		}
 	}
 }
 

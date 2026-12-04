@@ -26,3 +26,7 @@ mkdir -p generated
 YAML
 } > generated/envoy.yaml
 echo "wrote $(pwd)/generated/envoy.yaml"
+# The overload check: a 1 MiB heap limit, which Envoy is over as soon as it starts.
+grep -q 'max_heap_size_bytes: 1073741824$' generated/envoy.yaml
+sed 's/max_heap_size_bytes: 1073741824$/max_heap_size_bytes: 1048576/' generated/envoy.yaml > generated/envoy-overloaded.yaml
+echo "wrote $(pwd)/generated/envoy-overloaded.yaml"

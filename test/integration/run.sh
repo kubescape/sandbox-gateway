@@ -14,7 +14,9 @@
 # handshake whose leaf never comes bounded by transport_socket_connect_timeout; the plain
 # HTTP and L4 chains to the original destination; the health listener's three paths; leaf
 # renewal; a node controller restart under a live connection; a node controller outage; a
-# change of root; and the name cap.
+# change of root; and the name cap. Under overload the health listener still answers, Envoy
+# sheds requests, a pod over its request limit gets the provider's overload error, and the
+# node status says overloaded.
 #
 # SDK=1 runs the SDK job instead: the processor removes the first tool or
 # function call of each response (-remove-first-tool), and the Python and Node
@@ -342,6 +344,45 @@ ncstats | tee generated/cap-stats.txt
 grep -Eq '"RefusedOverCap":[1-9]' generated/cap-stats.txt
 grep -q '"Cached":24' generated/cap-stats.txt
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
+
+echo "--- overloaded, Envoy sheds requests and its health listener still answers"
+ENVOY_CONFIG=envoy-overloaded.yaml "${COMPOSE[@]}" up -d --force-recreate --no-deps envoy >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/envoy | grep -q '^200 ok' && break; sleep 1; done
+health client /healthz/envoy | grep -q '^200 ok'
+health client /healthz/processor | grep -q '^200 '
+health client /healthz/certs | grep -q '^200 '
+envoystat 'stop_accepting_requests.active' | tee generated/overload-gauge.txt
+grep -q 'stop_accepting_requests.active: 1' generated/overload-gauge.txt
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
+  --expect-status 503 --wait 10s | tee generated/envoy-shed.json
+grep -q 'envoy overloaded' generated/envoy-shed.json
+until_stats '"overloaded":true'
+"${COMPOSE[@]}" up -d --force-recreate --no-deps envoy >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/envoy | grep -q '^200 ok' && break; sleep 1; done
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 30s | tail -1 | grep -q '"stop_reason":"end_turn"'
+# Negative control: with nothing overloaded the status says so.
+until_stats '"overloaded":false'
+
+echo "--- over its request limit a pod is shed with the provider's overload error"
+PROCESSOR_LIMIT=--max-pod-requests=1 "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
+# The stub table makes both clients one pod. other-pod's slow stream holds its one slot.
+"${COMPOSE[@]}" run --rm -T --no-deps client-other httpget -post '{"model":"slow","stream":true,"max_tokens":8,"messages":[]}' \
+  http://envoy:18443/v1/messages > generated/slow.txt 2>&1 &
+slow=$!
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
+  --expect-status 529 --wait 8s | tee generated/pod-shed.json
+grep -q '"status":529,.*overloaded_error' generated/pod-shed.json
+health client /healthz/processor | tee generated/health-processor-shed.txt
+grep -q '^200 .*"overloaded":true' generated/health-processor-shed.txt
+until_stats '"overloaded":true'
+wait "$slow"
+result < generated/slow.txt | grep -q '^200 '
+"${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"ended":"shed"' | tail -1 | tee generated/shed-record.json
+grep -q '"shed_reason":"pod_limit"' generated/shed-record.json
+# The slot came back: the pod's next request goes through.
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
+"${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
 
 echo "--- envoy access log"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"access"' | tail -1

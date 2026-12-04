@@ -1,5 +1,6 @@
 // Command mock serves the gateway's provider-shaped answers to the provider
 // SDKs: under /deny every request gets the evaluator's DenyResponse; under
+// /overload the answer to a request shed under overload; under
 // /stream a stream starts and ends with its StreamError; under /fail a 500,
 // which the SDKs retry, as the control for the request count. The provider
 // comes from the path. GET /_count gives the requests seen per path and resets them.
@@ -23,6 +24,14 @@ import (
 )
 
 var ev = evaluator.New(providers.Registry{})
+
+// hostOf is a host each provider serves inference on.
+var hostOf = map[string]string{
+	"anthropic": "api.anthropic.com",
+	"openai":    "api.openai.com",
+	"bedrock":   "bedrock-runtime.us-east-1.amazonaws.com",
+	"sagemaker": "runtime.sagemaker.us-east-1.amazonaws.com",
+}
 
 // providerOf picks the provider from the API path.
 func providerOf(path string) string {
@@ -57,6 +66,15 @@ func main() {
 		provider := providerOf(path)
 		if kind == "fail" {
 			http.Error(w, `{"error":{"type":"api_error","message":"control"}}`, http.StatusInternalServerError)
+			return
+		}
+		if kind == "overload" {
+			st, h, body := evaluator.OverloadResponse(providers.Registry{}, hostOf[provider])
+			for k, vs := range h {
+				w.Header()[k] = vs
+			}
+			w.WriteHeader(st)
+			_, _ = w.Write(body)
 			return
 		}
 		if kind == "deny" {
