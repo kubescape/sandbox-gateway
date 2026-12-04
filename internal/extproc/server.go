@@ -43,6 +43,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/streamfmt"
 	"github.com/kubescape/sandbox-gateway/internal/wsframe"
 	"github.com/kubescape/sandbox-gateway/pkg/capture"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
@@ -128,11 +129,14 @@ type Config struct {
 	// Resolve looks up a plain HTTP request's Host for the destination check;
 	// nil uses the system resolver. Results are cached for 30s.
 	Resolve ResolveFunc
-	// MaxPodRequests caps one pod's transactions in flight, and MaxNodeRequests
-	// all of them; a request over either is shed. 0 or less is no limit.
+	// MaxPodRequests caps one pod's inference requests in flight, and
+	// MaxNodeRequests all pods'; a request over either is shed. An inference
+	// request goes to a host Providers names and is not a WebSocket upgrade.
+	// 0 or less is no limit.
 	MaxPodRequests, MaxNodeRequests int
-	// Overload is the answer to a request to host that is shed; nil gives a generic JSON 503.
-	Overload func(host string) (status int, headers http.Header, body []byte)
+	// Providers says which hosts serve inference, and gives a shed request the
+	// provider's overload answer. nil caps nothing.
+	Providers evaluator.Registry
 }
 
 // DefaultStaleAfter is how long a workload's policy may go without a source
@@ -262,12 +266,13 @@ type Server struct {
 	hosts   *hostCache
 	feeders atomic.Int64 // goroutines writing a request chunk to the evaluator
 	// degraded counts the transactions decided with a degraded decision.
-	degraded atomic.Int64
-	limits   *limits
-	shed     atomic.Int64
-	lastShed atomic.Int64 // unix nanos of the last shed request
-	Active   atomic.Int64
-	Total    atomic.Int64
+	degraded     atomic.Int64
+	limits       *limits
+	podSheds     atomic.Int64
+	nodeSheds    atomic.Int64
+	lastNodeShed atomic.Int64 // unix nanos of the last request shed at the node limit
+	Active       atomic.Int64
+	Total        atomic.Int64
 }
 
 // DegradedDecisions is the number of transactions so far whose decision was
@@ -623,10 +628,12 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			t.rec.Ended, t.rec.RejectReason = "rejected", reason
 			return reject(reason), nil
 		}
-		if reason := s.limits.acquire(t.rec.Identity.BindingID); reason != "" {
-			return s.shedResponse(t, reason), nil
+		if !t.admitted && s.capped(t, h) {
+			if reason := s.limits.acquire(t.rec.Identity.BindingID); reason != "" {
+				return s.shedResponse(t, reason), nil
+			}
+			t.admitted = true
 		}
-		t.admitted = true
 		// Only an attributed connection may cost a DNS lookup.
 		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)
 		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())

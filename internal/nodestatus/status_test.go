@@ -193,7 +193,7 @@ func TestDownProcessesAreReportedDown(t *testing.T) {
 	wd.now = wd.now.Add(10 * time.Second)
 	wd.envoyErr = errors.New("admin socket gone")
 	wd.processor = Processor{}
-	wd.overload = map[string]int64{"overload.envoy.overload_actions.shrink_heap.active": 1}
+	wd.overload = map[string]int64{"overload.envoy.overload_actions.stop_accepting_requests.active": 1}
 	wd.certs = ca.State{}
 	if wrote, err := w.Tick(context.Background()); err != nil || !wrote {
 		t.Fatalf("a change is written: %v %v", wrote, err)
@@ -213,6 +213,35 @@ func TestDownProcessesAreReportedDown(t *testing.T) {
 	}
 	if st.DecryptValidUntil != nil {
 		t.Fatal("no intermediate, no decryptValidUntil")
+	}
+}
+
+// shrink_heap alone sheds nothing; a shed request keeps the node overloaded for
+// OverloadedFor, so a burst between two reads still shows.
+func TestEnvoyOverload(t *testing.T) {
+	wd := newWorld()
+	w, _ := writer(wd)
+	const closes = "http.egress_tls.downstream_rq_overload_close"
+	wd.overload = map[string]int64{"overload.envoy.overload_actions.shrink_heap.active": 1, closes: 7}
+	if w.Build(context.Background()).Overloaded {
+		t.Fatal("shrink_heap alone, and a count from before the first read, are not overloaded")
+	}
+	wd.overload[closes] = 9
+	wd.now = wd.now.Add(5 * time.Second)
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("a rise in shed requests is overloaded")
+	}
+	wd.now = wd.now.Add(OverloadedFor - time.Second)
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("still within the window")
+	}
+	wd.now = wd.now.Add(2 * time.Second)
+	if w.Build(context.Background()).Overloaded {
+		t.Fatal("past the window with no new shed")
+	}
+	wd.overload["overload.envoy.overload_actions.stop_accepting_requests.active"] = 1
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("an active stop_accepting_requests is overloaded")
 	}
 }
 

@@ -16,7 +16,6 @@ import (
 	"context"
 	"flag"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -72,7 +71,7 @@ func Run(o Options) {
 	cfg.Conns = conns
 	cfg.Lookup = lookup.New(*lookupSocket, *lookupRefresh, time.Now).Workload
 	cfg.Evaluator = chooseEvaluator(plugin.Registered(), o.Registry)
-	cfg.Overload = func(host string) (int, http.Header, []byte) { return evaluator.OverloadResponse(o.Registry, host) }
+	cfg.Providers = o.Registry
 	if cfg.Evaluator == nil {
 		log.Warn("no provider registry: no evaluator, every request passes")
 	}

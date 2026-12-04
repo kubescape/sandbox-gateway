@@ -67,15 +67,18 @@ memory_allocator_manager:
 # Near the heap limit, give memory back, then shed new requests on the redirect listener
 # with a 503. Connections are never refused: a refused connection fails the pod's call
 # with no answer. The processor sheds first, with the provider's own overload error, at
-# its per-pod and node request limits. The chart sets max_heap_size_bytes below the
-# container's memory limit.
+# its per-pod and node request limits.
+#
+# Envoy must be started with run-envoy.sh, which replaces max_heap_size_bytes with a share
+# of the container's memory limit. The value here is a placeholder: left as is, a container
+# limit near or under it gets Envoy OOM-killed before overload fires.
 overload_manager:
   refresh_interval: 0.25s
   resource_monitors:
   - name: envoy.resource_monitors.fixed_heap
     typed_config:
       "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
-      max_heap_size_bytes: 1073741824
+      max_heap_size_bytes: 1073741824 # placeholder; run-envoy.sh sets it
   actions:
   - name: envoy.overload_actions.shrink_heap
     triggers: [{ name: envoy.resource_monitors.fixed_heap, threshold: { value: 0.90 } }]

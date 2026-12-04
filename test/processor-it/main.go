@@ -17,7 +17,6 @@ import (
 	"context"
 	"flag"
 	"log/slog"
-	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -30,7 +29,6 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/policysource"
 	"github.com/kubescape/sandbox-gateway/internal/renumber"
 	"github.com/kubescape/sandbox-gateway/internal/streamfmt"
-	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
@@ -106,9 +104,7 @@ func main() {
 		cfg.Policies, refs = static, static.Refs()
 	}
 	cfg.Lookup = stubLookup(refs)
-	cfg.Overload = func(host string) (int, http.Header, []byte) {
-		return evaluator.OverloadResponse(providers.Registry{}, host)
-	}
+	cfg.Providers = providers.Registry{}
 	if *removeFirstTool {
 		cfg.Remove = firstTool
 	}

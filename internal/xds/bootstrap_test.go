@@ -2,7 +2,10 @@ package xds
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
@@ -10,13 +13,18 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"sigs.k8s.io/yaml"
 
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/fixed_heap/v3"
+	fixedheapv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/fixed_heap/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 )
 
 func loadBootstrap(t *testing.T) *bootstrapv3.Bootstrap {
 	t.Helper()
-	raw, err := os.ReadFile("../../deploy/envoy/envoy.yaml")
+	return loadBootstrapFile(t, "../../deploy/envoy/envoy.yaml")
+}
+
+func loadBootstrapFile(t *testing.T, path string) *bootstrapv3.Bootstrap {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +115,81 @@ func TestTheBootstrapHasTheClustersTheChainsName(t *testing.T) {
 	for _, want := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster, "xds"} {
 		if !have[want] {
 			t.Errorf("the bootstrap has no cluster %q", want)
+		}
+	}
+}
+
+// runEnvoy runs run-envoy.sh with a fake cgroup and a stand-in Envoy that prints its
+// arguments, and returns the heap limit it rendered and Envoy's arguments.
+func runEnvoy(t *testing.T, cgroupFile, cgroupValue string, env ...string) (heap uint64, args string, err error) {
+	t.Helper()
+	dir := t.TempDir()
+	cg := filepath.Join(dir, "cgroup")
+	if cgroupFile != "" {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(cg, cgroupFile)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cg, cgroupFile), []byte(cgroupValue+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub := filepath.Join(dir, "envoy")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rendered := filepath.Join(dir, "envoy.yaml")
+	cmd := exec.Command("sh", "../../deploy/envoy/run-envoy.sh", "--log-level", "info")
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub,
+		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered}, env...)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, "", err
+	}
+	for _, m := range loadBootstrapFile(t, rendered).GetOverloadManager().GetResourceMonitors() {
+		cfg := &fixedheapv3.FixedHeapConfig{}
+		if err := m.GetTypedConfig().UnmarshalTo(cfg); err == nil {
+			heap = cfg.GetMaxHeapSizeBytes()
+		}
+	}
+	return heap, strings.TrimSpace(string(out)), nil
+}
+
+func TestRunEnvoySetsTheHeapFromTheMemoryLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, value string
+		env               []string
+		want              uint64
+	}{
+		{"cgroup v2", "memory.max", "2147483648", nil, 2147483648 / 100 * 80},
+		{"cgroup v1", "memory/memory.limit_in_bytes", "1073741824", nil, 1073741824 / 100 * 80},
+		{"another share", "memory.max", "1000000000", []string{"ENVOY_HEAP_PERCENT=50"}, 500000000},
+		{"no limit, given", "memory.max", "max", []string{"ENVOY_MAX_HEAP_BYTES=123456789"}, 123456789},
+		{"given under the limit", "memory.max", "1000000000", []string{"ENVOY_MAX_HEAP_BYTES=900000000"}, 900000000},
+		{"v1 unlimited, given", "memory/memory.limit_in_bytes", "9223372036854771712", []string{"ENVOY_MAX_HEAP_BYTES=5000000"}, 5000000},
+	} {
+		heap, args, err := runEnvoy(t, tt.file, tt.value, tt.env...)
+		if err != nil || heap != tt.want {
+			t.Errorf("%s: heap %d, err %v; want %d", tt.name, heap, err, tt.want)
+		}
+		if !strings.HasPrefix(args, "-c ") || !strings.HasSuffix(args, "--log-level info") {
+			t.Errorf("%s: envoy got %q", tt.name, args)
+		}
+	}
+}
+
+func TestRunEnvoyRefusesWithoutALimit(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, value string
+		env               []string
+	}{
+		{"no cgroup file", "", "", nil},
+		{"cgroup v2 unlimited", "memory.max", "max", nil},
+		{"cgroup v1 unlimited", "memory/memory.limit_in_bytes", "9223372036854771712", nil},
+		{"given over the limit", "memory.max", "1000000000", []string{"ENVOY_MAX_HEAP_BYTES=1000000000"}},
+		{"given garbage", "memory.max", "max", []string{"ENVOY_MAX_HEAP_BYTES=1g"}},
+	} {
+		if _, _, err := runEnvoy(t, tt.file, tt.value, tt.env...); err == nil {
+			t.Errorf("%s: Envoy started", tt.name)
 		}
 	}
 }

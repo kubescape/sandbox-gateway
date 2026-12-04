@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,8 +39,16 @@ var (
 	Nodes    = schema.GroupVersionResource{Version: "v1", Resource: "nodes"}
 )
 
-// overloadFilter selects the gauges that say an overload action is in force.
-const overloadFilter = `^overload\..*\.active$`
+// overloadFilter selects the gauges that say an overload action is in force,
+// and the counters of requests Envoy shed.
+const overloadFilter = `^overload\..*\.active$|^http\..*\.downstream_rq_overload_close$`
+
+// shrinkHeap gives memory back and sheds nothing, so alone it is not overloaded.
+const shrinkHeap = "overload.envoy.overload_actions.shrink_heap.active"
+
+// OverloadedFor is how long a shed Envoy request keeps the node overloaded,
+// so a burst between two reads still shows.
+const OverloadedFor = 30 * time.Second
 
 // Processor is what the processor's health path reports.
 type Processor struct {
@@ -117,6 +126,9 @@ type Writer struct {
 	last     *v1alpha1.GatewayNodeStatus // as written last, without observedAt
 	lastAt   time.Time
 	degraded int64 // last count the processor reported
+	closes   int64 // Envoy's shed-request count at the last read
+	read     bool  // closes has been read once
+	shedAt   time.Time
 }
 
 // Build reads every source and returns the status as of now.
@@ -130,12 +142,7 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 		st.Envoy = v1alpha1.GatewayEnvoyStatus{Up: info.Live, Version: info.Version}
 	}
 	if stats, err := w.Sources.Stats(ctx, overloadFilter); err == nil {
-		for _, active := range stats {
-			if active > 0 {
-				st.Overloaded = true
-				break
-			}
-		}
+		st.Overloaded = w.envoyOverloaded(stats, now)
 	}
 	p := w.Sources.Processor(ctx)
 	st.Overloaded = st.Overloaded || p.Overloaded
@@ -162,6 +169,29 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 		st.DecryptValidUntil = &until
 	}
 	return st
+}
+
+// envoyOverloaded is true while an action that sheds is active, or for
+// OverloadedFor after Envoy's shed-request count rose. The first read only
+// takes the count, so a count from before a restart is not a new shed.
+func (w *Writer) envoyOverloaded(stats map[string]int64, now time.Time) bool {
+	active := false
+	var closes int64
+	for name, v := range stats {
+		switch {
+		case strings.HasSuffix(name, ".downstream_rq_overload_close"):
+			closes += v
+		case name != shrinkHeap && v > 0:
+			active = true
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.read && closes > w.closes {
+		w.shedAt = now
+	}
+	w.closes, w.read = closes, true
+	return active || (!w.shedAt.IsZero() && now.Sub(w.shedAt) < OverloadedFor)
 }
 
 func (w *Writer) now() time.Time {

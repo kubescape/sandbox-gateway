@@ -13,8 +13,8 @@ const OverloadMessage = "the sandbox gateway is overloaded; retry later"
 // Both are retried by the SDKs. r may be nil.
 func OverloadResponse(r Registry, host string) (status int, headers http.Header, body []byte) {
 	if shapes, ok := r.(OverloadShapes); ok {
-		if ep, ok := r.Endpoint(normalizeHost(host)); ok {
-			if st, h, b, ok := shapes.OverloadResponse(ep.Provider, OverloadMessage); ok {
+		if provider, ok := ProviderOf(r, host); ok {
+			if st, h, b, ok := shapes.OverloadResponse(provider, OverloadMessage); ok {
 				return st, h, b
 			}
 		}
@@ -23,4 +23,13 @@ func OverloadResponse(r Registry, host string) (status int, headers http.Header,
 	h := http.Header{}
 	h.Set("Content-Type", "application/json")
 	return http.StatusServiceUnavailable, h, body
+}
+
+// ProviderOf names the model provider host serves inference for; r may be nil.
+func ProviderOf(r Registry, host string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	ep, ok := r.Endpoint(normalizeHost(host))
+	return ep.Provider, ok
 }

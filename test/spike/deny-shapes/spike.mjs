@@ -21,6 +21,7 @@ async function run(sdk, kase, fn) {
     out.status = e?.status ?? e?.$metadata?.httpStatusCode ?? null;
     out.message = String(e?.message ?? e).slice(0, 140);
   }
+  out.gaps_s = await (await fetch(`${BASE}/_gaps`)).json();
   out.requests = await count();
   console.log(JSON.stringify(out));
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/extproc"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
 
 type emptyTable struct{}
@@ -251,12 +252,27 @@ func TestDegradedCounterInHealthBody(t *testing.T) {
 	}
 }
 
-// A shed request leaves the health path at 200, and its body says overloaded.
+// A shed request leaves the health path at 200. A pod at its own limit is
+// counted; only a node-limit shed makes the body say overloaded.
 func TestShedKeepsHealthUp(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		limit      func(*Config)
+		counter    string
+		overloaded bool
+	}{
+		{"pod limit", func(c *Config) { c.MaxPodRequests = 1 }, "podLimitSheds", false},
+		{"node limit", func(c *Config) { c.MaxNodeRequests = 1 }, "nodeLimitSheds", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) { shedKeepsHealthUp(t, tt.limit, tt.counter, tt.overloaded) })
+	}
+}
+
+func shedKeepsHealthUp(t *testing.T, limit func(*Config), counter string, overloaded bool) {
 	p := &fakePolicies{}
 	p.synced.Store(true)
-	gs, hs := runWithHealth(t, p, boundTable{}, func(c *Config) { c.MaxPodRequests = 1 })
-	if _, body := healthGet(t, hs); body["overloaded"] != false || body["shedRequests"] != float64(0) {
+	gs, hs := runWithHealth(t, p, boundTable{}, limit, func(c *Config) { c.Providers = providers.Registry{} })
+	if _, body := healthGet(t, hs); body["overloaded"] != false || body[counter] != float64(0) {
 		t.Fatalf("before: %v", body)
 	}
 	held := openStream(t, gs)
@@ -264,11 +280,11 @@ func TestShedKeepsHealthUp(t *testing.T) {
 		t.Fatalf("first request: %v %v", r, err)
 	}
 	r, err := sendHeaders(openStream(t, gs))
-	if err != nil || r.GetImmediateResponse().GetStatus().GetCode() != 503 {
+	if err != nil || r.GetImmediateResponse().GetStatus().GetCode() != 529 {
 		t.Fatalf("second request: %v %v", r, err)
 	}
 	code, body := healthGet(t, hs)
-	if code != http.StatusOK || body["overloaded"] != true || body["shedRequests"] != float64(1) {
+	if code != http.StatusOK || body["overloaded"] != overloaded || body[counter] != float64(1) {
 		t.Fatalf("after: %d %v", code, body)
 	}
 }
@@ -297,7 +313,8 @@ func sendHeaders(st extprocv3.ExternalProcessor_ProcessClient) (*extprocv3.Proce
 	if err := st.Send(&extprocv3.ProcessingRequest{
 		Attributes: map[string]*structpb.Struct{"envoy.filters.http.ext_proc": attrs},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
-			Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":path", RawValue: []byte("/v1/messages")}}}, EndOfStream: true}},
+			Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+				{Key: ":path", RawValue: []byte("/v1/messages")}, {Key: ":authority", RawValue: []byte("api.anthropic.com")}}}, EndOfStream: true}},
 	}); err != nil {
 		return nil, err
 	}

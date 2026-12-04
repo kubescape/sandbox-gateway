@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	anthropicopt "github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/armosec/armoapi-go/armotypes/aiproviders"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -189,12 +192,12 @@ func chunkEvent(t *testing.T, payload string) []byte {
 	return buf.Bytes()
 }
 
-// overloadServer answers every request with the overload answer for host, and counts requests.
-func overloadServer(t *testing.T, host string) (*httptest.Server, *atomic.Int32) {
+// overloadServer answers every request with the overload answer for host, and records when each came.
+func overloadServer(t *testing.T, host string) (*httptest.Server, *arrivals) {
 	t.Helper()
-	var n atomic.Int32
+	n := &arrivals{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		n.Add(1)
+		n.add()
 		st, h, body := evaluator.OverloadResponse(providers.Registry{}, host)
 		for k, vs := range h {
 			w.Header()[k] = vs
@@ -203,15 +206,35 @@ func overloadServer(t *testing.T, host string) (*httptest.Server, *atomic.Int32)
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &n
+	return srv, n
 }
 
-// Each client allows two retries, so three requests mean the SDK retried the overload.
-func retried(t *testing.T, n *atomic.Int32) {
+type arrivals struct {
+	mu    sync.Mutex
+	times []time.Time
+}
+
+func (a *arrivals) add() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.times = append(a.times, time.Now())
+}
+
+// retried checks that the SDK retried the overload twice (three requests), each after
+// at least minGap; minGap is the Retry-After for an SDK that reads it, else 0.
+func retried(t *testing.T, a *arrivals, minGap time.Duration) {
 	t.Helper()
-	if got := n.Load(); got != 3 {
-		t.Errorf("%d requests, want 3: the SDK did not retry", got)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.times) != 3 {
+		t.Fatalf("%d requests, want 3: the SDK did not retry", len(a.times))
 	}
+	for i := 1; i < len(a.times); i++ {
+		if gap := a.times[i].Sub(a.times[i-1]); gap < minGap {
+			t.Errorf("retry %d came after %v, before the Retry-After of %v", i, gap, minGap)
+		}
+	}
+	t.Logf("gaps: %v, %v", a.times[1].Sub(a.times[0]), a.times[2].Sub(a.times[1]))
 }
 
 func TestOverloadAnthropicSDK(t *testing.T) {
@@ -223,7 +246,7 @@ func TestOverloadAnthropicSDK(t *testing.T) {
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != 529 || apiErr.Type() != "overloaded_error" {
 		t.Fatalf("got %v", err)
 	}
-	retried(t, n)
+	retried(t, n, aiproviders.GatewayOverloadRetryAfter)
 }
 
 func TestOverloadOpenAISDK(t *testing.T) {
@@ -235,7 +258,7 @@ func TestOverloadOpenAISDK(t *testing.T) {
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable || apiErr.Code != "sandbox_gateway_overloaded" {
 		t.Fatalf("got %v", err)
 	}
-	retried(t, n)
+	retried(t, n, aiproviders.GatewayOverloadRetryAfter)
 }
 
 func TestOverloadBedrockSDK(t *testing.T) {
@@ -247,5 +270,5 @@ func TestOverloadBedrockSDK(t *testing.T) {
 	if !errors.As(err, &busy) || busy.ErrorMessage() != evaluator.OverloadMessage {
 		t.Fatalf("got %v", err)
 	}
-	retried(t, n)
+	retried(t, n, 0)
 }

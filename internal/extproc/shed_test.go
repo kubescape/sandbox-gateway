@@ -1,6 +1,7 @@
 package extproc
 
 import (
+	"context"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -25,8 +26,35 @@ func twoPods() *fakeTable {
 	return tb
 }
 
-func shapedOverload(host string) (int, http.Header, []byte) {
-	return evaluator.OverloadResponse(providers.Registry{}, host)
+// unshaped knows one model provider host and no overload shape.
+type unshaped struct{}
+
+func (unshaped) Endpoint(host string) (evaluator.Endpoint, bool) {
+	return evaluator.Endpoint{Provider: "p"}, host == "api.anthropic.com"
+}
+func (unshaped) PathModel(string, string) (string, bool)          { return "", false }
+func (unshaped) ModelSpellings(_, _, m string) ([]string, string) { return []string{m}, "" }
+
+// headersTo sends request headers from addr to host, with extra headers, and returns the answer.
+func headersTo(t *testing.T, st extprocv3.ExternalProcessor_ProcessClient, addr, host string, kv ...string) *extprocv3.ProcessingResponse {
+	t.Helper()
+	must(t, st.Send(&extprocv3.ProcessingRequest{
+		Attributes: srcAttrs(addr),
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+			Headers: hdrs(append([]string{":method", "POST", ":path", "/v1/messages", ":authority", host}, kv...)...)}}}))
+	return recv(t, st)
+}
+
+// eventually waits for the pod's next request to be admitted.
+func eventually(t *testing.T, h *harness, why string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for headersFrom(t, h.stream(t), testSource).GetImmediateResponse() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal(why)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func admitted(t *testing.T, r *extprocv3.ProcessingResponse) {
@@ -45,10 +73,7 @@ func shed(t *testing.T, r *extprocv3.ProcessingResponse, status int32, body stri
 }
 
 func TestPodLimitShedsWithTheProviderShape(t *testing.T) {
-	first, h := start(t, Config{Conns: twoPods(), MaxPodRequests: 1, Overload: shapedOverload})
-	if h.srv.Overloaded() {
-		t.Fatal("overloaded before any request was shed")
-	}
+	first, h := start(t, Config{Conns: twoPods(), MaxPodRequests: 1, Providers: providers.Registry{}})
 	admitted(t, headersFrom(t, first, testSource))
 
 	shed(t, headersFrom(t, h.stream(t), testSource), 529, `"type":"overloaded_error"`)
@@ -56,8 +81,9 @@ func TestPodLimitShedsWithTheProviderShape(t *testing.T) {
 	if rec.Ended != "shed" || rec.ShedReason != ShedPodLimit || rec.Verdict == nil || rec.Verdict.Rule != "framework.shed-pod-limit" || rec.Identity == nil {
 		t.Fatalf("record: %+v", rec)
 	}
-	if !h.srv.Overloaded() || h.srv.ShedRequests() != 1 {
-		t.Fatalf("overloaded=%v shed=%d", h.srv.Overloaded(), h.srv.ShedRequests())
+	// One pod at its own limit is not the node overloaded.
+	if h.srv.Overloaded() || h.srv.PodLimitSheds() != 1 || h.srv.NodeLimitSheds() != 0 {
+		t.Fatalf("overloaded=%v pod=%d node=%d", h.srv.Overloaded(), h.srv.PodLimitSheds(), h.srv.NodeLimitSheds())
 	}
 
 	// Another pod is not held back by the first one's limit.
@@ -66,48 +92,81 @@ func TestPodLimitShedsWithTheProviderShape(t *testing.T) {
 	// The slot comes back when the transaction ends.
 	must(t, first.CloseSend())
 	h.waitRecords(t, 2)
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		r := headersFrom(t, h.stream(t), testSource)
-		if r.GetImmediateResponse() == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the slot was not released when the transaction ended")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, h, "the slot was not released when the transaction ended")
+}
+
+func TestACancelledStreamFreesItsSlot(t *testing.T) {
+	_, h := start(t, Config{MaxPodRequests: 1, Providers: providers.Registry{}})
+	ctx, cancel := context.WithCancel(context.Background())
+	held, err := h.client.Process(ctx)
+	must(t, err)
+	admitted(t, headersFrom(t, held, testSource))
+	shed(t, headersFrom(t, h.stream(t), testSource), 529, "overloaded_error")
+	cancel()
+	eventually(t, h, "the slot was not released when the stream was cancelled")
+}
+
+func TestOnlyInferenceRequestsAreCapped(t *testing.T) {
+	first, h := start(t, Config{MaxPodRequests: 1, Providers: providers.Registry{}})
+	admitted(t, headersFrom(t, first, testSource))
+	// The pod is at its limit; a WebSocket and a request to another host still go through.
+	admitted(t, headersTo(t, h.stream(t), testSource, "api.anthropic.com", "upgrade", "websocket", "connection", "upgrade"))
+	admitted(t, headersTo(t, h.stream(t), testSource, "mcp.example.com"))
+	shed(t, headersFrom(t, h.stream(t), testSource), 529, "overloaded_error")
+}
+
+func TestSecondHeadersOnOneStreamTakeNoSecondSlot(t *testing.T) {
+	st, _ := start(t, Config{MaxPodRequests: 1, Providers: providers.Registry{}})
+	admitted(t, headersFrom(t, st, testSource))
+	admitted(t, headersFrom(t, st, testSource))
 }
 
 func TestNodeLimitSheds(t *testing.T) {
-	first, h := start(t, Config{Conns: twoPods(), MaxNodeRequests: 1, Overload: shapedOverload})
+	first, h := start(t, Config{Conns: twoPods(), MaxNodeRequests: 1, Providers: providers.Registry{}})
+	if h.srv.Overloaded() {
+		t.Fatal("overloaded before any request was shed")
+	}
 	admitted(t, headersFrom(t, first, testSource))
 	shed(t, headersFrom(t, h.stream(t), otherSource), 529, `"type":"overloaded_error"`)
 	if rec := h.waitRecords(t, 1)[0]; rec.ShedReason != ShedNodeLimit {
 		t.Fatalf("record: %+v", rec)
 	}
+	if !h.srv.Overloaded() || h.srv.NodeLimitSheds() != 1 || h.srv.PodLimitSheds() != 0 {
+		t.Fatalf("overloaded=%v pod=%d node=%d", h.srv.Overloaded(), h.srv.PodLimitSheds(), h.srv.NodeLimitSheds())
+	}
 }
 
 func TestShedWithoutShapesIsAGeneric503(t *testing.T) {
-	first, h := start(t, Config{MaxPodRequests: 1})
+	first, h := start(t, Config{MaxPodRequests: 1, Providers: unshaped{}})
 	admitted(t, headersFrom(t, first, testSource))
 	shed(t, headersFrom(t, h.stream(t), testSource), http.StatusServiceUnavailable, "sandbox_gateway_overloaded")
 }
 
 func TestRejectedRequestsTakeNoSlot(t *testing.T) {
-	first, h := start(t, Config{MaxNodeRequests: 1})
+	first, h := start(t, Config{MaxNodeRequests: 1, Providers: providers.Registry{}})
 	wantRejected(t, headersFrom(t, first, "10.0.0.9:1"), h, "no_connection_entry")
 	admitted(t, headersFrom(t, h.stream(t), testSource))
 }
 
 func TestOverloadedWindow(t *testing.T) {
 	s := New(Config{})
-	s.lastShed.Store(time.Now().Add(-OverloadedFor + time.Second).UnixNano())
+	s.lastNodeShed.Store(time.Now().Add(-OverloadedFor + time.Second).UnixNano())
 	if !s.Overloaded() {
 		t.Error("a request shed within the window must report overloaded")
 	}
-	s.lastShed.Store(time.Now().Add(-OverloadedFor - time.Second).UnixNano())
+	s.lastNodeShed.Store(time.Now().Add(-OverloadedFor - time.Second).UnixNano())
 	if s.Overloaded() {
 		t.Error("a request shed before the window must not")
+	}
+}
+
+// A shed is told apart from a policy block by its rule and gateway.shed_reason.
+func TestShedInTheVerdictRecord(t *testing.T) {
+	first, h := start(t, Config{MaxPodRequests: 1, Providers: providers.Registry{}})
+	admitted(t, headersFrom(t, first, testSource))
+	headersFrom(t, h.stream(t), testSource)
+	c7 := h.waitRecords(t, 1)[0].C7()
+	if c7.Verdict != "deny" || c7.Rule != "framework.shed-pod-limit" || c7.DestinationState != "blocked" || c7.Gateway["shed_reason"] != ShedPodLimit {
+		t.Fatalf("C7 record: %+v", c7)
 	}
 }

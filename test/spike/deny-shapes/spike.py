@@ -32,6 +32,8 @@ def run(sdk, case, fn):
         out["outcome"] = type(e).__name__
         out["status"] = getattr(e, "status_code", None)
         out["message"] = str(e)[:140]
+    with urllib.request.urlopen(BASE + "/_gaps") as r:
+        out["gaps_s"] = json.load(r)
     out["requests"] = count()
     print(json.dumps(out), flush=True)
 

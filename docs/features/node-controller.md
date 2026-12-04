@@ -33,7 +33,8 @@ Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0
 - `node.id` and `node.cluster` are set. Without them Envoy 1.40.2 passes `--mode validate` and then aborts on the first handshake.
 - A `stats_matcher` excludes `^sds\..*` and `.*on_demand_secret\.ssl\.certificate\..*`. Per-name stats cost about 9 KiB a name and nothing reads them. The certificate time on the health listener comes from the node controller, not from Envoy stats.
 - `memory_allocator_manager` releases up to 100 MiB of freed memory a second. tcmalloc keeps freed pages otherwise, so memory freed by released names would stay in the pod's RSS.
-- The overload manager watches the heap (`fixed_heap`, `max_heap_size_bytes` 1 GiB, read every 250 ms). At 90% `shrink_heap` gives memory back; at 98% `stop_accepting_requests` answers new requests on the redirect listener with `503 envoy overloaded`. Nothing refuses connections: a refused connection fails the pod's call with no answer at all. The chart must set `max_heap_size_bytes` below the container's memory limit. See "Overload" below.
+- The overload manager watches the heap (`fixed_heap`, read every 250 ms). At 90% of `max_heap_size_bytes` `shrink_heap` gives memory back; at 98% `stop_accepting_requests` answers new requests on the redirect listener with `503 envoy overloaded`. Nothing refuses connections: a refused connection fails the pod's call with no answer at all. See "Overload" below.
+- Envoy must be started with `deploy/envoy/run-envoy.sh`, never with `envoy -c` on the file itself. The script reads the container's memory limit from its cgroup (`memory.max`, or v1 `memory.limit_in_bytes`), writes the bootstrap with `max_heap_size_bytes` at 80% of it (`ENVOY_HEAP_PERCENT`) to `/run/sandbox-gateway/envoy.yaml`, and execs Envoy on that, passing its arguments on. The value in the file is a placeholder: with it, a container limit near or under 1 GiB gets Envoy OOM-killed before overload fires, the probes fail and the gate opens. With no memory limit the script refuses to start unless `ENVOY_MAX_HEAP_BYTES` is set; a value at or over the memory limit is refused too. The Envoy container therefore must have a memory limit. `internal/xds/bootstrap_test.go` runs the script against fake cgroups.
 - Clusters: `orig_dst_tls` (`ORIGINAL_DST`, upstream TLS against the system bundle, `auto_sni` and `auto_san_validation`), `orig_dst` (`ORIGINAL_DST`, plain), `xds`, `ext_proc`, `processor_health`, `node_controller`. There is no dynamic forward proxy: the upstream is always the original destination, never one picked from the `Host` or the SNI.
 
 `internal/xds/bootstrap_test.go` parses and validates the file and checks these settings and that every cluster a chain names exists.
@@ -104,12 +105,14 @@ The listener sets `bypass_overload_manager`, so overload never fails a probe and
 
 An overloaded gateway keeps the redirect, sheds new requests, and says so in the node status. Two layers shed:
 
-1. **The processor**, first: per-pod and node caps on requests in flight. A shed request gets the provider's own overload error (Anthropic 529 `overloaded_error`, OpenAI 503, Bedrock 503 `ServiceUnavailableException`), which the SDKs retry. See the processor doc, "Overload shedding".
+1. **The processor**, first: per-pod and node caps on inference requests in flight. A shed request gets the provider's own overload error (Anthropic 529 `overloaded_error`, OpenAI 503, Bedrock 503 `ServiceUnavailableException`), which the SDKs retry. See the processor doc, "Overload shedding".
 2. **Envoy**, as a backstop near its heap limit: `stop_accepting_requests` (bootstrap, above). Envoy rejects these before `ext_proc` runs and before its local reply mappers can tell one provider from another, so the answer is a plain `503 envoy overloaded`, which every SDK also retries as a 5xx.
 
 Envoy's overload actions apply to every connection manager, the health listener's included: measured on 1.40.2 with an injected resource monitor, `stop_accepting_requests` made the health listener answer `503 envoy overloaded` on every path. With `bypass_overload_manager: true` on the health listener only, the same pressure left `/healthz/envoy` at 200 while the redirect listener answered 503. The redirect listener does not bypass.
 
-The node status's `overloaded` is true while any Envoy overload action is active or the processor shed a request in the last 30 seconds.
+The node status's `overloaded` is true while an Envoy action that sheds is active, for 30 seconds after Envoy's `downstream_rq_overload_close` counters rise (so a burst between two reads still shows), or for 30 seconds after the processor shed a request at its node limit. `shrink_heap` alone sheds nothing and does not count; neither does a pod at its own limit, which the processor counts in `podLimitSheds`.
+
+For the Envoy container of the gateway DaemonSet, the chart must set a memory limit and start Envoy with `deploy/envoy/run-envoy.sh` (mounted from a ConfigMap, for example), with the bootstrap at `/etc/envoy/envoy.yaml` and `/run/sandbox-gateway` writable.
 
 ## Reconcile
 
@@ -195,7 +198,7 @@ For the node-controller container of the gateway DaemonSet, which runs in the op
 | `envoy.up`, `envoy.version` | Envoy's admin socket (`/server_info`); down when it does not answer or is not live |
 | `processor.up`, `processor.evaluator` | the processor's health path; `unavailable` unless it answers 200 and says `available` |
 | `nodeController.up` | true while at least one Envoy has an ADS stream open |
-| `overloaded` | true when any of Envoy's `overload.*.active` gauges is set, or the processor's health body says `overloaded` (it shed a request in the last 30 seconds) |
+| `overloaded` | true while an Envoy `overload.*.active` gauge other than `shrink_heap` is set, for 30 seconds after Envoy's `http.*.downstream_rq_overload_close` counters rise, or while the processor's health body says `overloaded` (a node-limit shed in the last 30 seconds) |
 | `names.cached`, `names.minted`, `names.cap` | the minter: names cached now, new names minted since start, the cap |
 | `mintRateLimited` | new names the rate limit delayed or refused since start |
 | `refusedOverCap` | new names refused over the cap since start |
@@ -309,8 +312,9 @@ Pods the view leaves out:
 | No listener without the node controller | an Envoy started while it is down refuses connections on the health port |
 | The root can change | with a new root the fingerprint changes and a client trusting only the new root verifies |
 | The cap | past 24 cached names a new name is refused and counted, and a cached name still works |
-| Envoy overloaded | Envoy restarted with a 1 MiB heap limit (`generated/envoy-overloaded.yaml`): `stop_accepting_requests` is active, all three health paths answer 200, a request gets `503 envoy overloaded`, and the node status says overloaded. Back on the shipped bootstrap it says not overloaded. Negative control: without `bypass_overload_manager` on the health listener, `/healthz/envoy` fails and the run stops there |
-| A pod over its request limit | with the processor's `-max-pod-requests=1`, a second request while a slow stream holds the slot gets Anthropic's 529 `overloaded_error`; the processor's health path stays 200 with `"overloaded":true` and the node status says overloaded |
+| The heap limit | Envoy runs through `run-envoy.sh` with a 1 GiB container limit, and logs a heap limit of 80% of it |
+| Envoy overloaded | Envoy restarted with `ENVOY_MAX_HEAP_BYTES=1048576`: `stop_accepting_requests` is active, all three health paths answer 200, a request gets `503 envoy overloaded`, and the node status says overloaded. Back on the shipped bootstrap it says not overloaded. Negative control: without `bypass_overload_manager` on the health listener, `/healthz/envoy` fails and the run stops there |
+| Processor limits | with `-max-pod-requests=1`, then `-max-node-requests=1`: a second inference request while a slow one holds the slot gets Anthropic's 529 `overloaded_error` and the slow one completes; the health path stays 200; the node is overloaded for the node limit only; the next request goes through |
 
 Not covered here: the rate limit (the unit tests cover it).
 
