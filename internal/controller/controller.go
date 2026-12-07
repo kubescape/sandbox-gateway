@@ -1,6 +1,6 @@
 // Package controller is the node controller's reconcile loop. It turns the
-// node view into the listeners Envoy runs. Certificates are not its concern:
-// Envoy asks for those on demand.
+// node view and the capture config into the listeners and routes Envoy runs.
+// Certificates are not its concern: Envoy asks for those on demand.
 package controller
 
 import (
@@ -12,20 +12,26 @@ import (
 	"time"
 
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 )
 
-// Listeners is where the built listeners go. *ads.Server satisfies it.
-type Listeners interface {
+// XDS is where the built listeners and routes go. *ads.Server satisfies it.
+type XDS interface {
 	SetListeners(listeners ...*listenerv3.Listener) (changed bool, err error)
+	SetRoutes(routes ...*routev3.RouteConfiguration) (changed bool, err error)
 }
 
 // Controller owns the loop. Set every exported field before Run.
 type Controller struct {
-	View      nodeview.Source
-	Listeners Listeners
+	View nodeview.Source
+	XDS  XDS
+	// Capture returns the capture config, nil while it is not known. Nil
+	// streams every request. Call Kick after it changes.
+	Capture func() *capture.Config
 	// NodeAddrs returns the node's own addresses, for the health listener's
 	// on-node check. Nil means none beyond the pods' and loopback.
 	NodeAddrs func() []netip.Addr
@@ -99,9 +105,9 @@ func (c *Controller) Run(ctx context.Context) {
 	}
 }
 
-// Reconcile builds the listeners for the node as it is now and hands them to
-// Listeners. Before the view has synced it does nothing: a listener built
-// from half a view would reset pods it does not know yet.
+// Reconcile builds the listeners and routes for the node as it is now and
+// hands them to XDS. Before the view has synced it does nothing: a listener
+// built from half a view would reset pods it does not know yet.
 func (c *Controller) Reconcile(_ context.Context) error {
 	if !c.View.Synced() {
 		return nil
@@ -110,6 +116,19 @@ func (c *Controller) Reconcile(_ context.Context) error {
 	var pods []netip.Addr
 	for _, p := range snap.Pods {
 		pods = append(pods, p.Addrs...)
+	}
+	in := xds.RouteInput{Sections: snap.HTTP}
+	if c.Capture != nil {
+		in.Capture = c.Capture()
+	}
+	routes, err := c.Config.Routes(in)
+	if err != nil {
+		return err
+	}
+	// Routes first: the listeners name them.
+	routesChanged, err := c.XDS.SetRoutes(routes...)
+	if err != nil {
+		return err
 	}
 	egress, err := c.Config.Egress(pods)
 	if err != nil {
@@ -125,13 +144,16 @@ func (c *Controller) Reconcile(_ context.Context) error {
 	if err != nil {
 		return err
 	}
-	changed, err := c.Listeners.SetListeners(egress, health)
+	changed, err := c.XDS.SetListeners(egress, health)
 	if err != nil {
 		return err
 	}
 	c.Reconciles.Add(1)
 	if changed {
 		c.Log.Info("listeners updated", "pods", len(snap.Pods), "on_node", len(snap.OnNode))
+	}
+	if routesChanged {
+		c.Log.Info("routes updated", "routes", len(routes[0].GetVirtualHosts()[0].GetRoutes()), "capture_config_known", in.Capture != nil, "policies", len(snap.HTTP))
 	}
 	return nil
 }

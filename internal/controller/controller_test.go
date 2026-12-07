@@ -10,9 +10,12 @@ import (
 
 	matcherv3 "github.com/cncf/xds/go/xds/type/matcher/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 )
 
 type fakeView struct {
@@ -28,7 +31,14 @@ func (v *fakeView) Run(ctx context.Context)     { <-ctx.Done() }
 
 type fakeListeners struct {
 	egress, health *listenerv3.Listener
-	sets           int
+	routes         []*routev3.RouteConfiguration
+	sets, routeSet int
+}
+
+func (f *fakeListeners) SetRoutes(rs ...*routev3.RouteConfiguration) (bool, error) {
+	f.routes = rs
+	f.routeSet++
+	return true, nil
 }
 
 func (f *fakeListeners) SetListeners(ls ...*listenerv3.Listener) (bool, error) {
@@ -55,7 +65,7 @@ func sources(m *matcherv3.Matcher) map[string]bool {
 func newController() (*Controller, *fakeView, *fakeListeners) {
 	v := &fakeView{synced: true, changed: make(chan struct{}, 1)}
 	out := &fakeListeners{}
-	return &Controller{View: v, Listeners: out, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, v, out
+	return &Controller{View: v, XDS: out, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, v, out
 }
 
 func pod(name string, addrs ...string) nodeview.Pod {
@@ -133,4 +143,84 @@ func TestRunReactsToAChangeAndToAKick(t *testing.T) {
 	wait("a reconcile after a view change", func() bool { return c.Reconciles.Load() > n })
 	cancel()
 	<-done
+}
+
+// streamedRoutes counts the TLS chain's routes that stream bodies.
+func streamedRoutes(f *fakeListeners) (streamed, total int) {
+	for _, r := range f.routes[0].GetVirtualHosts()[0].GetRoutes() {
+		total++
+		if len(r.GetRequestHeadersToAdd()) > 0 {
+			streamed++
+		}
+	}
+	return streamed, total
+}
+
+func TestRoutesFollowTheCaptureConfigAndThePolicies(t *testing.T) {
+	c, v, out := newController()
+	var cfg *capture.Config
+	c.Capture = func() *capture.Config { return cfg }
+	reconcile := func() {
+		t.Helper()
+		if err := c.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	if s, n := streamedRoutes(out); s != 1 || n != 1 {
+		t.Fatalf("with no capture config every request streams: %d of %d routes", s, n)
+	}
+	cfg = &capture.Config{DefaultLevel: capture.LevelHeaders}
+	reconcile()
+	if s, n := streamedRoutes(out); s != 1 || n != 2 {
+		t.Fatalf("headers by default: %d of %d routes stream, want only the unusual-authority one", s, n)
+	}
+	v.snap.HTTP = []v1alpha1.HTTPSection{{Rules: []v1alpha1.HTTPRule{{Name: "m", Action: v1alpha1.ActionDeny,
+		Target: v1alpha1.HTTPTarget{LLM: &v1alpha1.HTTPLLMTarget{Model: []string{"x"}}}}}}}
+	reconcile()
+	if s, n := streamedRoutes(out); s != 1 || n != 1 {
+		t.Fatalf("a model rule with no host streams every request: %d of %d routes", s, n)
+	}
+	// Negative control: a provider rule needs no body.
+	v.snap.HTTP[0].Rules[0].Target.LLM = &v1alpha1.HTTPLLMTarget{Provider: []string{"openai"}}
+	reconcile()
+	if s, n := streamedRoutes(out); s != 1 || n != 2 {
+		t.Fatalf("a provider rule: %d of %d routes stream", s, n)
+	}
+}
+
+func TestRunCoalescesABurstOfChanges(t *testing.T) {
+	c, v, out := newController()
+	c.Every, c.Settle = time.Hour, 300*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	waitReconciles := func(n int64) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for c.Reconciles.Load() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for reconcile %d", n)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitReconciles(1)
+	// A capture config change and a policy change inside one settle window.
+	c.Kick()
+	v.changed <- struct{}{}
+	c.Kick()
+	waitReconciles(2)
+	time.Sleep(600 * time.Millisecond)
+	if got := c.Reconciles.Load(); got != 2 {
+		t.Fatalf("%d reconciles for one burst, want 2 (the first and one for the burst)", got)
+	}
+	// Negative control: changes further apart than the window are built apart.
+	c.Kick()
+	waitReconciles(3)
+	c.Kick()
+	waitReconciles(4)
+	if out.routeSet != 4 {
+		t.Fatalf("routes set %d times, want 4", out.routeSet)
+	}
 }

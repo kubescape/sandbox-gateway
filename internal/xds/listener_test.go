@@ -245,9 +245,7 @@ func TestTheTLSChainMintsOnDemandAndBoundsTheHandshake(t *testing.T) {
 		`"useRemoteAddress": true`,
 		`"skipXffAppend": true`,
 		`"upgradeType": "websocket"`,
-		`"alt-svc"`,
-		`"value": "identity"`,
-		`"cluster": "orig_dst_tls"`,
+		`"routeConfigName": "egress_tls"`,
 		`"statPrefix": "egress_tls"`,
 		`"connection.requested_server_name"`,
 		`"destination.address"`,
@@ -299,11 +297,16 @@ func TestEveryConnectionGoesToItsOriginalDestination(t *testing.T) {
 	if l.GetUseOriginalDst().GetValue() {
 		t.Fatal("use_original_dst must stay unset")
 	}
+	// The HTTP chains take their upstream from their routes (routes_test.go); L4 names it.
 	for _, fc := range l.GetFilterChains()[1:] {
 		one := proto.Clone(l).(*listenerv3.Listener)
 		one.FilterChains = []*listenerv3.FilterChain{fc}
-		if js := string(stable(t, one)); !strings.Contains(js, `"cluster": "orig_dst"`) {
-			t.Errorf("chain %s does not forward to the original destination", fc.GetName())
+		want := `"cluster": "orig_dst"`
+		if fc.GetName() == HTTPChain {
+			want = `"routeConfigName": "egress_http"`
+		}
+		if js := string(stable(t, one)); !strings.Contains(js, want) {
+			t.Errorf("chain %s lacks %s", fc.GetName(), want)
 		}
 	}
 	// Nothing may pick a destination from the SNI or the Host.

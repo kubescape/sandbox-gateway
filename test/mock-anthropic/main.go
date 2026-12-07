@@ -34,7 +34,8 @@ func main() {
 			http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"bad json"}}`, http.StatusBadRequest)
 			return
 		}
-		log.Info("request", "model", req.Model, "stream", req.Stream, "pid_hint", r.Header.Get("x-sandbox-test-pid"))
+		log.Info("request", "model", req.Model, "stream", req.Stream, "pid_hint", r.Header.Get("x-sandbox-test-pid"),
+			"host", r.Host, "accept_encoding", r.Header.Get("Accept-Encoding"))
 		if anthropicScenario(w, req.Model) {
 			return
 		}

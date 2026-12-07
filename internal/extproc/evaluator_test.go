@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
@@ -179,6 +180,38 @@ func TestWebSocketUpgradeDecidedOnHeaders(t *testing.T) {
 	}
 	if c, e, _, _ := h.eval.counts(); c != 1 || e != 1 || h.eval.body() != "" {
 		t.Fatalf("classify %d, evaluate %d, fed %q", c, e, h.eval.body())
+	}
+}
+
+// A headers-only route never sends the body, so the request is decided at its headers.
+func TestAHeadersOnlyRouteIsDecidedAtTheHeaders(t *testing.T) {
+	headers := func(st extprocv3.ExternalProcessor_ProcessClient, pc *extprocv3.ProtocolConfiguration) {
+		t.Helper()
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource), ProtocolConfig: pc,
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com")}}}))
+	}
+	st, h := start(t, Config{Evaluator: enforceDeny()})
+	headers(st, &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE, ResponseBodyMode: extprocfilterv3.ProcessingMode_NONE})
+	if r := recv(t, st); !is403(r) {
+		t.Fatalf("want a 403 at the headers, got %v", r)
+	}
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; !rec.HeadersOnly || rec.Ended != "denied" {
+		t.Fatalf("record: %+v", rec)
+	}
+	if c, e, _, _ := h.eval.counts(); c != 1 || e != 1 || h.eval.body() != "" {
+		t.Fatalf("classify %d, evaluate %d, fed %q", c, e, h.eval.body())
+	}
+
+	// Negative control: a streamed route waits for the body before deciding.
+	st, h = start(t, Config{Evaluator: enforceDeny()})
+	headers(st, &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_FULL_DUPLEX_STREAMED})
+	if r := recv(t, st); r.GetRequestHeaders() == nil {
+		t.Fatalf("a streamed request was decided before its body: %v", r)
+	}
+	if _, e, _, _ := h.eval.counts(); e != 0 {
+		t.Fatalf("evaluated %d times before the body", e)
 	}
 }
 

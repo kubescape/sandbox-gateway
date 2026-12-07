@@ -1,4 +1,4 @@
-{{/* The HTTP connection manager both HTTP chains share. .Cluster is the upstream. */}}
+{{/* The HTTP connection manager both HTTP chains share. Its routes come over RDS. */}}
 {{define "hcm"}}- name: envoy.filters.network.http_connection_manager
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
@@ -72,23 +72,12 @@
     - name: envoy.filters.http.router
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-    route_config:
-      name: {{.StatPrefix}}
-      # Clients must not learn about HTTP/3: UDP 443 is not proxied.
-      response_headers_to_remove: [alt-svc]
-      # Ask for an uncompressed response, so the processor reads the stream. Applied at
-      # the router, after ext_proc, so the processor still records what the client asked for.
-      request_headers_to_add:
-      - header: { key: accept-encoding, value: identity }
-        append_action: OVERWRITE_IF_EXISTS_OR_ADD
-      # use_remote_address can add this header with the pod's address.
-      request_headers_to_remove: [x-envoy-external-address]
-      # Any Host: policy runs on it in the processor. The upstream is always the original
-      # destination the pod connected to, never one picked from the Host or the SNI.
-      virtual_hosts:
-      - name: all
-        domains: ["*"]
-        routes:
-        - match: { prefix: "/" }
-          route: { cluster: {{.Cluster}}, timeout: 0s, idle_timeout: 300s }
+    # Routes (routes.go) come over RDS on the ADS stream, so a route change drains nothing.
+    rds:
+      route_config_name: {{.StatPrefix}}
+      config_source:
+        resource_api_version: V3
+        ads: {}
+        # Wait for the routes; the listener does not serve without them.
+        initial_fetch_timeout: 0s
 {{end}}

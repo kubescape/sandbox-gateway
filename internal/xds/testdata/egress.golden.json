@@ -14,43 +14,13 @@
           "typedConfig": {
             "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
             "statPrefix": "egress_tls",
-            "routeConfig": {
-              "name": "egress_tls",
-              "virtualHosts": [
-                {
-                  "name": "all",
-                  "domains": [
-                    "*"
-                  ],
-                  "routes": [
-                    {
-                      "match": {
-                        "prefix": "/"
-                      },
-                      "route": {
-                        "cluster": "orig_dst_tls",
-                        "timeout": "0s",
-                        "idleTimeout": "300s"
-                      }
-                    }
-                  ]
-                }
-              ],
-              "responseHeadersToRemove": [
-                "alt-svc"
-              ],
-              "requestHeadersToAdd": [
-                {
-                  "header": {
-                    "key": "accept-encoding",
-                    "value": "identity"
-                  },
-                  "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
-                }
-              ],
-              "requestHeadersToRemove": [
-                "x-envoy-external-address"
-              ]
+            "rds": {
+              "configSource": {
+                "ads": {},
+                "initialFetchTimeout": "0s",
+                "resourceApiVersion": "V3"
+              },
+              "routeConfigName": "egress_tls"
             },
             "httpFilters": [
               {
@@ -189,43 +159,13 @@
           "typedConfig": {
             "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
             "statPrefix": "egress_http",
-            "routeConfig": {
-              "name": "egress_http",
-              "virtualHosts": [
-                {
-                  "name": "all",
-                  "domains": [
-                    "*"
-                  ],
-                  "routes": [
-                    {
-                      "match": {
-                        "prefix": "/"
-                      },
-                      "route": {
-                        "cluster": "orig_dst",
-                        "timeout": "0s",
-                        "idleTimeout": "300s"
-                      }
-                    }
-                  ]
-                }
-              ],
-              "responseHeadersToRemove": [
-                "alt-svc"
-              ],
-              "requestHeadersToAdd": [
-                {
-                  "header": {
-                    "key": "accept-encoding",
-                    "value": "identity"
-                  },
-                  "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
-                }
-              ],
-              "requestHeadersToRemove": [
-                "x-envoy-external-address"
-              ]
+            "rds": {
+              "configSource": {
+                "ads": {},
+                "initialFetchTimeout": "0s",
+                "resourceApiVersion": "V3"
+              },
+              "routeConfigName": "egress_http"
             },
             "httpFilters": [
               {

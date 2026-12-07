@@ -1,7 +1,8 @@
-// Package ads serves Envoy its listeners and leaf certificates over one delta
-// ADS stream.
+// Package ads serves Envoy its listeners, routes and leaf certificates over
+// one delta ADS stream.
 //
-// Listeners are set by the reconcile loop and pushed as they change. Leaves
+// Listeners and routes are set by the reconcile loop and pushed as they
+// change. A route change reaches Envoy over RDS, so no listener changes. Leaves
 // are asked for by Envoy's on_demand_secret selector, one name per SNI, and
 // every ask is answered: with a leaf, or with the name in removed_resources,
 // which fails that handshake at once. Envoy never asks again for a name it
@@ -23,6 +24,7 @@ import (
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	"google.golang.org/grpc/codes"
@@ -36,6 +38,7 @@ import (
 // xDS type URLs served here.
 const (
 	ListenerTypeURL = "type.googleapis.com/envoy.config.listener.v3.Listener"
+	RouteTypeURL    = "type.googleapis.com/envoy.config.route.v3.RouteConfiguration"
 	SecretTypeURL   = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret"
 )
 
@@ -50,6 +53,7 @@ type Stats struct {
 	Renewed      atomic.Int64 // leaves pushed because they changed
 	Released     atomic.Int64 // names pushed in removed_resources as idle
 	ListenerPush atomic.Int64
+	RoutePush    atomic.Int64
 	Acks, Nacks  atomic.Int64
 }
 
@@ -65,15 +69,24 @@ type Server struct {
 
 	nonce atomic.Uint64
 
-	mu        sync.Mutex
-	listeners map[string]*discoveryv3.Resource // name -> resource with its version
-	lversion  string                           // hash over every listener
-	lchanged  chan struct{}                    // closed and remade on every listener change
-	acked     string                           // last listener version an Envoy accepted
+	mu      sync.Mutex
+	kinds   map[string]*kind // by type URL: listeners and routes
+	changed chan struct{}    // closed and remade on every listener or route change
+	streams map[*stream]struct{}
+	kick    chan struct{}
+}
+
+// kind is one resource type the reconcile loop sets as a whole.
+type kind struct {
+	what string // for logs
+	// wildcard: every resource goes to every stream, else only subscribed names.
+	wildcard  bool
+	res       map[string]*discoveryv3.Resource // name -> resource with its version
+	version   string                           // hash over every resource
+	acked     string                           // last version an Envoy accepted
 	rejected  string
 	rejectMsg string
-	streams   map[*stream]struct{}
-	kick      chan struct{}
+	pushes    *atomic.Int64
 }
 
 // New returns a server that mints through minter.
@@ -81,33 +94,51 @@ func New(minter *Minter, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{
+	s := &Server{
 		minter: minter, log: log,
-		listeners: map[string]*discoveryv3.Resource{},
-		lchanged:  make(chan struct{}),
-		streams:   map[*stream]struct{}{},
-		kick:      make(chan struct{}, 1),
+		changed: make(chan struct{}),
+		streams: map[*stream]struct{}{},
+		kick:    make(chan struct{}, 1),
 	}
+	s.kinds = map[string]*kind{
+		ListenerTypeURL: {what: "listeners", wildcard: true, res: map[string]*discoveryv3.Resource{}, pushes: &s.Stats.ListenerPush},
+		RouteTypeURL:    {what: "routes", res: map[string]*discoveryv3.Resource{}, pushes: &s.Stats.RoutePush},
+	}
+	return s
+}
+
+type namedMsg interface {
+	proto.Message
+	GetName() string
 }
 
 // SetListeners replaces the listeners. It reports whether they changed;
 // when they did not, nothing is pushed.
 func (s *Server) SetListeners(listeners ...*listenerv3.Listener) (bool, error) {
-	byName := make(map[string]*discoveryv3.Resource, len(listeners))
-	names := make([]string, 0, len(listeners))
+	return set(s, ListenerTypeURL, listeners)
+}
+
+// SetRoutes replaces the route configurations, as SetListeners does.
+func (s *Server) SetRoutes(routes ...*routev3.RouteConfiguration) (bool, error) {
+	return set(s, RouteTypeURL, routes)
+}
+
+func set[T namedMsg](s *Server, typeURL string, msgs []T) (bool, error) {
+	byName := make(map[string]*discoveryv3.Resource, len(msgs))
+	names := make([]string, 0, len(msgs))
 	all := fnv.New64a()
-	for _, l := range listeners {
-		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(l)
+	for _, m := range msgs {
+		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(m)
 		if err != nil {
 			return false, err
 		}
 		h := fnv.New64a()
 		_, _ = h.Write(raw)
-		byName[l.GetName()] = &discoveryv3.Resource{
-			Name: l.GetName(), Version: strconv.FormatUint(h.Sum64(), 16),
-			Resource: &anypb.Any{TypeUrl: ListenerTypeURL, Value: raw},
+		byName[m.GetName()] = &discoveryv3.Resource{
+			Name: m.GetName(), Version: strconv.FormatUint(h.Sum64(), 16),
+			Resource: &anypb.Any{TypeUrl: typeURL, Value: raw},
 		}
-		names = append(names, l.GetName())
+		names = append(names, m.GetName())
 	}
 	sort.Strings(names)
 	for _, n := range names {
@@ -116,12 +147,13 @@ func (s *Server) SetListeners(listeners ...*listenerv3.Listener) (bool, error) {
 	version := strconv.FormatUint(all.Sum64(), 16)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if version == s.lversion {
+	k := s.kinds[typeURL]
+	if version == k.version {
 		return false, nil
 	}
-	s.listeners, s.lversion = byName, version
-	close(s.lchanged)
-	s.lchanged = make(chan struct{})
+	k.res, k.version = byName, version
+	close(s.changed)
+	s.changed = make(chan struct{})
 	return true, nil
 }
 
@@ -131,9 +163,19 @@ func (s *Server) Connected() bool { return s.Stats.Streams.Load() > 0 }
 // Version returns the listener version set last, the last one an Envoy
 // accepted, and the last one refused with its reason.
 func (s *Server) Version() (current, acked, rejected, reason string) {
+	return s.version(ListenerTypeURL)
+}
+
+// RouteVersion is Version for the route configurations.
+func (s *Server) RouteVersion() (current, acked, rejected, reason string) {
+	return s.version(RouteTypeURL)
+}
+
+func (s *Server) version(typeURL string) (current, acked, rejected, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lversion, s.acked, s.rejected, s.rejectMsg
+	k := s.kinds[typeURL]
+	return k.version, k.acked, k.rejected, k.rejectMsg
 }
 
 // Kick checks every cached leaf now. Call it after the intermediate changed.
@@ -211,19 +253,29 @@ type stream struct {
 	s      *Server
 	gs     discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer
 	ctx    context.Context
-	mu     sync.Mutex        // guards Send and the maps below
-	closed bool              // no Send after the handler returned
-	leaves map[string]string // secret name -> version sent
-	lsent  map[string]string // listener name -> version sent
-	nonces map[string]string // listener response nonce -> listener version
-	held   bool              // lsent came from Envoy's initial_resource_versions
+	mu     sync.Mutex            // guards Send and the maps below
+	closed bool                  // no Send after the handler returned
+	leaves map[string]string     // secret name -> version sent
+	sent   map[string]*sentState // by type URL: listeners and routes
+}
+
+// sentState is what one stream holds of one kind.
+type sentState struct {
+	versions map[string]string // name -> version sent
+	nonces   map[string]string // response nonce -> kind version
+	subs     map[string]bool   // names subscribed to; unused for a wildcard kind
+	held     bool              // versions came from Envoy's initial_resource_versions
+	asked    bool              // Envoy asked for this kind on this stream
 }
 
 // DeltaAggregatedResources serves one stream.
 func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer) error {
 	ctx, cancel := context.WithCancel(gs.Context())
 	defer cancel()
-	st := &stream{s: s, gs: gs, ctx: ctx, leaves: map[string]string{}, lsent: map[string]string{}, nonces: map[string]string{}}
+	st := &stream{s: s, gs: gs, ctx: ctx, leaves: map[string]string{}, sent: map[string]*sentState{}}
+	for typeURL := range s.kinds {
+		st.sent[typeURL] = &sentState{versions: map[string]string{}, nonces: map[string]string{}, subs: map[string]bool{}}
+	}
 	s.mu.Lock()
 	s.streams[st] = struct{}{}
 	s.mu.Unlock()
@@ -255,13 +307,13 @@ func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryServ
 		}
 	}()
 
-	wantListeners := false
 	for {
 		s.mu.Lock()
-		changed := s.lchanged
+		changed := s.changed
 		s.mu.Unlock()
-		if wantListeners {
-			if err := st.pushListeners(); err != nil {
+		// Listeners first: a new listener names the routes it needs.
+		for _, typeURL := range []string{ListenerTypeURL, RouteTypeURL} {
+			if err := st.push(typeURL); err != nil {
 				return err
 			}
 		}
@@ -275,9 +327,8 @@ func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryServ
 			return err
 		case req := <-reqs:
 			switch req.GetTypeUrl() {
-			case ListenerTypeURL:
-				st.onListenerRequest(req)
-				wantListeners = true
+			case ListenerTypeURL, RouteTypeURL:
+				st.onRequest(req)
 			case SecretTypeURL:
 				st.onSecretRequest(req)
 			default:
@@ -296,18 +347,27 @@ func (st *stream) sendLocked(resp *discoveryv3.DeltaDiscoveryResponse) error {
 	return st.gs.Send(resp)
 }
 
-// onListenerRequest records an ACK or a NACK. The first request on a stream
-// can carry the versions Envoy already holds, so they are not sent again.
-func (st *stream) onListenerRequest(req *discoveryv3.DeltaDiscoveryRequest) {
+// onRequest records subscriptions, held versions and an ACK or NACK.
+func (st *stream) onRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 	s := st.s
 	st.mu.Lock()
-	version := st.nonces[req.GetResponseNonce()]
-	delete(st.nonces, req.GetResponseNonce())
-	if req.GetResponseNonce() == "" {
+	ss := st.sent[req.GetTypeUrl()]
+	ss.asked = true
+	version := ss.nonces[req.GetResponseNonce()]
+	delete(ss.nonces, req.GetResponseNonce())
+	if req.GetResponseNonce() == "" && len(req.GetInitialResourceVersions()) > 0 {
 		for name, v := range req.GetInitialResourceVersions() {
-			st.lsent[name] = v
+			ss.versions[name] = v
+			ss.subs[name] = true
 		}
-		st.held = len(req.GetInitialResourceVersions()) > 0
+		ss.held = true
+	}
+	for _, n := range req.GetResourceNamesSubscribe() {
+		ss.subs[n] = true
+	}
+	for _, n := range req.GetResourceNamesUnsubscribe() {
+		delete(ss.subs, n)
+		delete(ss.versions, n)
 	}
 	st.mu.Unlock()
 	if req.GetResponseNonce() == "" {
@@ -315,67 +375,70 @@ func (st *stream) onListenerRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	k := s.kinds[req.GetTypeUrl()]
 	if d := req.GetErrorDetail(); d != nil {
 		s.Stats.Nacks.Add(1)
-		s.rejected, s.rejectMsg = version, d.GetMessage()
-		s.log.Error("envoy rejected the listeners", "version", version, "error", d.GetMessage())
+		k.rejected, k.rejectMsg = version, d.GetMessage()
+		s.log.Error("envoy rejected the "+k.what, "version", version, "error", d.GetMessage())
 		return
 	}
 	s.Stats.Acks.Add(1)
 	if version != "" {
-		s.acked = version
+		k.acked = version
 	}
 }
 
-// pushListeners sends the listeners that differ from what this stream holds.
-func (st *stream) pushListeners() error {
+// push sends what differs from what this stream holds, once Envoy asked for the kind.
+func (st *stream) push(typeURL string) error {
 	s := st.s
 	s.mu.Lock()
-	version, current := s.lversion, s.listeners
+	k := s.kinds[typeURL]
+	version, current, wildcard := k.version, k.res, k.wildcard
 	s.mu.Unlock()
-	if version == "" {
-		return nil // nothing set yet; Envoy waits
-	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	resp := &discoveryv3.DeltaDiscoveryResponse{TypeUrl: ListenerTypeURL, SystemVersionInfo: version}
+	ss := st.sent[typeURL]
+	if !ss.asked || version == "" {
+		return nil // not asked for, or nothing set yet; Envoy waits
+	}
+	resp := &discoveryv3.DeltaDiscoveryResponse{TypeUrl: typeURL, SystemVersionInfo: version}
 	for name, r := range current {
-		if st.lsent[name] != r.GetVersion() {
+		if (wildcard || ss.subs[name]) && ss.versions[name] != r.GetVersion() {
 			resp.Resources = append(resp.Resources, r)
 		}
 	}
-	for name := range st.lsent {
+	for name := range ss.versions {
 		if _, ok := current[name]; !ok {
 			resp.RemovedResources = append(resp.RemovedResources, name)
 		}
 	}
 	if len(resp.Resources) == 0 && len(resp.RemovedResources) == 0 {
-		// A reconnecting Envoy that already holds every current listener has
+		// A reconnecting Envoy that already holds every current resource has
 		// accepted them; nothing is sent, so no ACK will come.
-		if st.held {
-			st.held = false
+		if ss.held {
+			ss.held = false
 			s.mu.Lock()
-			if s.lversion == version {
-				s.acked = version
+			if k.version == version {
+				k.acked = version
 			}
 			s.mu.Unlock()
 		}
 		return nil
 	}
-	st.held = false
+	ss.held = false
 	sort.Slice(resp.Resources, func(i, j int) bool { return resp.Resources[i].GetName() < resp.Resources[j].GetName() })
 	sort.Strings(resp.RemovedResources)
 	if err := st.sendLocked(resp); err != nil {
 		return err
 	}
 	for _, r := range resp.Resources {
-		st.lsent[r.GetName()] = r.GetVersion()
+		ss.versions[r.GetName()] = r.GetVersion()
 	}
 	for _, n := range resp.RemovedResources {
-		delete(st.lsent, n)
+		delete(ss.versions, n)
 	}
-	st.nonces[resp.GetNonce()] = version
-	s.Stats.ListenerPush.Add(1)
+	ss.nonces[resp.GetNonce()] = version
+	k.pushes.Add(1)
 	return nil
 }
 

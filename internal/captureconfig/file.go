@@ -63,10 +63,12 @@ type Watcher struct {
 	Every       time.Duration                        // 0 is DefaultCheckEvery
 	MissingWarn time.Duration                        // re-warn while the file is missing; 0 is DefaultMissingWarn
 	Build       func(capture.Config) *capture.Policy // nil is capture.NewPolicy with the default mask
-	Target      *atomic.Pointer[capture.Policy]
+	Target      *atomic.Pointer[capture.Policy]      // nil: no policy is built
+	OnChange    func(capture.Config)                 // called after each change; may be nil
 	Log         *slog.Logger
 
 	last              *capture.Config
+	loaded            atomic.Bool
 	reloads, failures atomic.Int64
 	lastErr           lastError
 	warnedMissing     time.Time
@@ -132,12 +134,18 @@ func (w *Watcher) check() (bool, error) {
 	if w.last != nil && reflect.DeepEqual(*w.last, c) {
 		return false, nil
 	}
-	if w.Build != nil {
+	switch {
+	case w.Target == nil:
+	case w.Build != nil:
 		w.Target.Store(w.Build(c))
-	} else {
+	default:
 		w.Target.Store(capture.NewPolicy(c, nil))
 	}
 	w.last = &c
+	w.loaded.Store(true)
+	if w.OnChange != nil {
+		w.OnChange(c)
+	}
 	return true, nil
 }
 
@@ -149,13 +157,13 @@ func (w *Watcher) warnMissing() {
 	}
 	w.warnedMissing = time.Now()
 	if w.last == nil {
-		logger(w.Log).Warn("no capture config file; recording nothing until it appears", "path", w.Path)
+		logger(w.Log).Warn("no capture config file yet; waiting for it", "path", w.Path)
 	} else {
-		logger(w.Log).Warn("capture config file missing; keeping the last good policy", "path", w.Path)
+		logger(w.Log).Warn("capture config file missing; keeping the last good one", "path", w.Path)
 	}
 }
 
 // Stats is the watcher's state for the debug server.
 func (w *Watcher) Stats() map[string]any {
-	return map[string]any{"path": w.Path, "loaded": w.Target.Load() != nil, "reloads": w.reloads.Load(), "failures": w.failures.Load(), "last_error": w.lastErr.get()}
+	return map[string]any{"path": w.Path, "loaded": w.loaded.Load(), "reloads": w.reloads.Load(), "failures": w.failures.Load(), "last_error": w.lastErr.get()}
 }

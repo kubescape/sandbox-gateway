@@ -1,6 +1,6 @@
 // Command node-controller is the gateway's control process on one node. It
-// serves Envoy its listeners and, on demand, a leaf certificate for every SNI
-// over one delta ADS stream, answers the certificate health path, holds the
+// serves Envoy its listeners, its routes and, on demand, a leaf certificate
+// for every SNI over one delta ADS stream, answers the certificate health path, holds the
 // node's intermediate CA, downloads the capture config for the processor and
 // writes the node's SandboxGatewayNodeStatus.
 package main
@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
 	"github.com/kubescape/sandbox-gateway/internal/runutil"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 )
 
 func main() {
@@ -70,7 +72,7 @@ func main() {
 	reportReceiver := flag.String("report-receiver-url", "", "base URL of the report receiver the capture config is downloaded from; empty turns the download off")
 	clusterData := flag.String("cloud-config", "/etc/config/clusterData.json", "the cloud config (clusterName, accountID) for the capture config download")
 	credentials := flag.String("credentials-dir", "/etc/credentials", "the cloud secret (files account and accessKey) for the capture config download; read on every download")
-	captureFile := flag.String("capture-config-file", "/run/sandbox-gateway-capture/config.json", "where the downloaded capture config is written for the processor")
+	captureFile := flag.String("capture-config-file", "/run/sandbox-gateway-capture/config.json", "where the downloaded capture config is written for the processor; read back for the routes, so point it at the processor's file when nothing is downloaded")
 	captureEvery := flag.Duration("capture-config-interval", captureconfig.DefaultInterval, "how often the capture config is downloaded")
 	debug := flag.String("debug-addr", "", "debug HTTP address (/stats, /debug/vars); it has no authentication, so keep it on loopback; empty disables")
 	flag.Parse()
@@ -136,14 +138,24 @@ func main() {
 	server := ads.New(minter, log)
 	server.RenewEvery = *renew
 	go server.Run(ctx, authority.Replaced)
+	// The capture config the processor reads decides which routes stream bodies.
+	var captureCfg atomic.Pointer[capture.Config]
 	ctrl := &controller.Controller{
-		View: view, Listeners: server, Log: log, NodeAddrs: localAddrs,
+		View: view, XDS: server, Log: log, NodeAddrs: localAddrs, Capture: captureCfg.Load,
 		Config: xds.Config{
 			Port: uint32(*port), HealthPort: uint32(*healthPort),
 			ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
 			TLSCluster: *tlsCluster,
 		},
 	}
+	captureWatch := &captureconfig.Watcher{Path: *captureFile, Log: log, OnChange: func(c capture.Config) {
+		captureCfg.Store(&c)
+		ctrl.Kick()
+	}}
+	if err := captureWatch.Load(); err != nil {
+		log.Warn("capture config not read; every route streams until it is", "error", err)
+	}
+	go captureWatch.Run(ctx)
 	go ctrl.Run(ctx)
 
 	// The node's status object, for the backend. The debug server shows it too.
@@ -201,6 +213,8 @@ func main() {
 			"reconciles":       ctrl.Reconciles.Load(),
 			"reconcile_errors": ctrl.Errors.Load(),
 			"listeners":        map[string]any{"version": current, "acked": acked, "rejected": rejected, "reject_reason": reason, "pushes": server.Stats.ListenerPush.Load()},
+			"routes":           routeVars(server),
+			"capture_watch":    captureWatch.Stats(),
 			"ads": map[string]any{
 				"streams": server.Stats.Streams.Load(), "answered": server.Stats.Answered.Load(), "refused": server.Stats.Refused.Load(),
 				"renewed": server.Stats.Renewed.Load(), "released": server.Stats.Released.Load(),
@@ -235,6 +249,11 @@ func main() {
 	if err := g.Serve(lis); err != nil {
 		fatal(log, "serve", err)
 	}
+}
+
+func routeVars(s *ads.Server) map[string]any {
+	current, acked, rejected, reason := s.RouteVersion()
+	return map[string]any{"version": current, "acked": acked, "rejected": rejected, "reject_reason": reason, "pushes": s.Stats.RoutePush.Load()}
 }
 
 // localAddrs returns the addresses of this network namespace's interfaces. The

@@ -12,6 +12,7 @@ import (
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
@@ -591,5 +592,112 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func routes(name, cluster string) *routev3.RouteConfiguration {
+	return &routev3.RouteConfiguration{Name: name, VirtualHosts: []*routev3.VirtualHost{{Name: "all", Domains: []string{"*"},
+		Routes: []*routev3.Route{{Match: &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}},
+			Action: &routev3.Route_Route{Route: &routev3.RouteAction{ClusterSpecifier: &routev3.RouteAction_Cluster{Cluster: cluster}}}}}}}}
+}
+
+func TestRoutesGoOnlyToSubscribedNamesAsDeltas(t *testing.T) {
+	r := newRig(t, MinterConfig{})
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "a"), routes("egress_http", "a")); err != nil {
+		t.Fatal(err)
+	}
+	e := r.connect(t)
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: ListenerTypeURL})
+	if resp := e.next(RouteTypeURL, 200*time.Millisecond); resp != nil {
+		t.Fatalf("routes sent before Envoy asked: %v", resp)
+	}
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_tls"}})
+	resp := e.next(RouteTypeURL, time.Second)
+	if resp == nil || !slices.Equal(names(resp.GetResources()), []string{"egress_tls"}) {
+		t.Fatalf("first push = %v", resp)
+	}
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResponseNonce: resp.GetNonce()})
+	current, _, _, _ := r.srv.RouteVersion()
+	waitFor(t, func() bool { _, acked, _, _ := r.srv.RouteVersion(); return acked == current })
+
+	// Negative control: a change to a name Envoy did not subscribe to sends nothing.
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "a"), routes("egress_http", "b")); err != nil {
+		t.Fatal(err)
+	}
+	if resp := e.next(RouteTypeURL, 200*time.Millisecond); resp != nil {
+		t.Fatalf("an unsubscribed route was sent: %v", resp)
+	}
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "b"), routes("egress_http", "b")); err != nil {
+		t.Fatal(err)
+	}
+	resp = e.next(RouteTypeURL, time.Second)
+	if resp == nil || !slices.Equal(names(resp.GetResources()), []string{"egress_tls"}) {
+		t.Fatalf("second push = %v", resp)
+	}
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResponseNonce: resp.GetNonce(),
+		ErrorDetail: &statuspb.Status{Message: "bad route"}})
+	waitFor(t, func() bool { _, _, _, reason := r.srv.RouteVersion(); return reason == "bad route" })
+	if _, _, _, reason := r.srv.Version(); reason != "" {
+		t.Fatalf("a route NACK was counted against the listeners: %q", reason)
+	}
+}
+
+// A route change reaches Envoy over RDS alone; the listeners stay.
+func TestARouteChangePushesNoListener(t *testing.T) {
+	r := newRig(t, MinterConfig{})
+	if _, err := r.srv.SetListeners(listener("egress", 18443)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "a")); err != nil {
+		t.Fatal(err)
+	}
+	e := r.connect(t)
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: ListenerTypeURL})
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_tls"}})
+	if e.next(ListenerTypeURL, time.Second) == nil || e.next(RouteTypeURL, time.Second) == nil {
+		t.Fatal("no first push")
+	}
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "b")); err != nil {
+		t.Fatal(err)
+	}
+	if resp := e.next(RouteTypeURL, time.Second); resp == nil || !slices.Equal(names(resp.GetResources()), []string{"egress_tls"}) {
+		t.Fatalf("route push = %v", resp)
+	}
+	if resp := e.next(ListenerTypeURL, 200*time.Millisecond); resp != nil {
+		t.Fatalf("a route change pushed the listeners: %v", resp)
+	}
+	// Negative control: a listener change does push the listener.
+	if _, err := r.srv.SetListeners(listener("egress", 18450)); err != nil {
+		t.Fatal(err)
+	}
+	if e.next(ListenerTypeURL, time.Second) == nil {
+		t.Fatal("a listener change pushed nothing")
+	}
+}
+
+func TestAReconnectingEnvoyKeepsTheRoutesItHolds(t *testing.T) {
+	r := newRig(t, MinterConfig{})
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "a"), routes("egress_http", "a")); err != nil {
+		t.Fatal(err)
+	}
+	e := r.connect(t)
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_tls", "egress_http"}})
+	held := map[string]string{}
+	for _, res := range e.next(RouteTypeURL, time.Second).GetResources() {
+		held[res.GetName()] = res.GetVersion()
+	}
+	e2 := r.connect(t)
+	e2.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, InitialResourceVersions: held,
+		ResourceNamesSubscribe: []string{"egress_tls", "egress_http"}})
+	if resp := e2.next(RouteTypeURL, 200*time.Millisecond); resp != nil {
+		t.Fatalf("resent routes Envoy holds: %v", resp)
+	}
+	// Negative control: a stale version is sent again.
+	held["egress_http"] = "stale"
+	e3 := r.connect(t)
+	e3.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, InitialResourceVersions: held,
+		ResourceNamesSubscribe: []string{"egress_tls", "egress_http"}})
+	if resp := e3.next(RouteTypeURL, time.Second); resp == nil || !slices.Equal(names(resp.GetResources()), []string{"egress_http"}) {
+		t.Fatalf("reconnect push = %v", resp)
 	}
 }

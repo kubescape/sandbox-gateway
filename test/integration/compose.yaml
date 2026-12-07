@@ -32,12 +32,15 @@ services:
               # live 40 seconds, so they are renewed during the run, a short handshake
               # bound for the hung case, and a cap the last check fills.
               "--name-cap", "24", "--leaf-ttl", "40s", "--renew-every", "5s",
-              "--tls-connect-timeout", "3s",
+              # NC_TLS_CONNECT_TIMEOUT changes the TLS chain, for run.sh's drain check.
+              "--tls-connect-timeout", "${NC_TLS_CONNECT_TIMEOUT:-3s}",
               "--debug-addr", "0.0.0.0:9101"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - certs:/certs
     - ./node.yaml:/etc/it/node.yaml:ro
+    # The capture config the routes follow, written by run.sh; none at start, so every route streams.
+    - ./generated/capture:/run/sandbox-gateway-capture:ro
     - envoy-admin:/run/sandbox-gateway
 
   processor:
@@ -105,7 +108,8 @@ services:
       admin-dir: { condition: service_completed_successfully }
     # Started the way the gateway starts it: run-envoy.sh sets the heap limit to 80% of the
     # memory limit. ENVOY_MAX_HEAP_BYTES=1048576 gives one Envoy is over at once.
-    command: ["sh", "/etc/envoy/run-envoy.sh", "--log-level", "info"]
+    # A short drain, so run.sh sees a replaced chain cut its streams.
+    command: ["sh", "/etc/envoy/run-envoy.sh", "--log-level", "info", "--drain-time-s", "2", "--drain-strategy", "immediate"]
     mem_limit: 1g
     environment:
       ENVOY_MAX_HEAP_BYTES: ${ENVOY_MAX_HEAP_BYTES:-}

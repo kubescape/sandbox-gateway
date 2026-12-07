@@ -30,6 +30,7 @@ import (
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -229,7 +230,9 @@ type Record struct {
 	WatchdogFired     bool     `json:"watchdog_fired,omitempty"`
 	WebSocket         *WSStats `json:"websocket,omitempty"`
 	ObservabilityMode bool     `json:"observability_mode,omitempty"`
-	Ended             string   `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
+	// HeadersOnly: the route sends no body, so the request is decided at its headers.
+	HeadersOnly bool   `json:"headers_only,omitempty"`
+	Ended       string `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
 }
 
 // Verdict is the evaluator's verdict as the record carries it.
@@ -625,6 +628,8 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if strings.EqualFold(h["upgrade"], "websocket") {
 			t.rec.WebSocket = &WSStats{}
 		}
+		// Only the first message carries it; a route Envoy runs headers-only sends NONE.
+		t.rec.HeadersOnly = req.GetProtocolConfig() != nil && req.GetProtocolConfig().GetRequestBodyMode() == extprocfilterv3.ProcessingMode_NONE
 		var sni, destination string
 		if a := req.GetAttributes()["envoy.filters.http.ext_proc"]; a != nil {
 			f := a.GetFields()
@@ -678,10 +683,10 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if s.cfg.Evaluator == nil {
 			return resp, nil
 		}
-		// A request with no body, and a WebSocket upgrade, are decided here.
-		// The client sets the upgrade header, so it must not be a way around
-		// the evaluator: Classify gets an empty body and frames are never fed.
-		noBody := v.RequestHeaders.GetEndOfStream() || t.rec.WebSocket != nil
+		// A request with no body, a WebSocket upgrade, and a headers-only route are decided here.
+		// The client sets the upgrade header, so it must not be a way around the evaluator:
+		// Classify gets an empty body and frames are never fed.
+		noBody := v.RequestHeaders.GetEndOfStream() || t.rec.WebSocket != nil || t.rec.HeadersOnly
 		if blocked := s.startEvaluation(t, noBody); blocked != nil {
 			return blocked, nil
 		}

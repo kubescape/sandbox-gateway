@@ -205,6 +205,8 @@ The processor records what it decrypts as the capture config asks (`pkg/capture`
 
 The file is read again every 5 seconds (`-capture-config-check`). When the parsed config differs from the one in use, the processor builds a new policy and swaps it in under an atomic pointer (`internal/captureconfig.Watcher`). A transaction keeps the policy it began with, so a swap only changes the transactions that start after it. A file that no longer parses, is over 1 MiB, or goes away, keeps the policy in use; a parse error is logged once and counted. The node controller writes the file whole (a temp file renamed over it), so a read never sees half of one; a ConfigMap mount, which the kubelet swaps through a symlink, reloads the same way. The debug server's `/stats` has `captureConfig`: `loaded`, `reloads`, `failures` and `last_error`. See the node controller doc for the download. The fields it reads are those of the capture config document: `defaultLevel`, `rules` (first match wins on `protocol`, `host` or a subdomain of it, `hostPrefix`, `hostSuffix` and `pathContains`), `maskKnownCredentialHeaders`, `extraCredentialHeaders`, `maxFragmentBytes` (default 64 KiB) and `maxTransactionBytes` (default 1 MiB). An empty `defaultLevel` is `none`. Rules match on the host lowercased, without a port or a trailing dot.
 
+The processor gets a body only on a route the node controller streams: a capture rule at `full`, the default at `full`, or a host a policy rule reads the model or account of (node controller doc, "Body mode per route"). On any other route Envoy sends the headers only, so a `full` level there records the headers.
+
 Capture starts only once the policy stage lets the request through, so a request refused at the headers (such as `framework.no-cached-policy`) records and exports nothing. With no exporter nothing is recorded.
 
 | Level | Recorded |
@@ -242,6 +244,8 @@ Before any body is read, a decision table (`internal/extproc/decide.go`) settles
 | No covering policy cached, evaluator present, posture `deny` | the processor's own 403 at the headers, rule `framework.no-cached-policy`, degraded; the evaluator is not called |
 | No covering policy cached, otherwise | passes, degraded, nothing evaluated |
 | No evaluator | passes |
+
+On a headers-only route Envoy's first message carries `protocol_config` with `request_body_mode: NONE`. The request is then decided at its headers, as a request with no body is: `Classify` reads no body, so the model comes from the path or not at all. Waiting for a body that never comes would let the request reach the upstream undecided. The record has `headers_only: true`.
 
 Otherwise `Evaluate` runs, and an enforce-mode deny blocks unless the decision is degraded on an `allow` pod, which passes and is recorded as `would_deny`. Every TLS connection is decrypted, so there is no decrypt list to check the host against.
 
