@@ -177,7 +177,9 @@ A 500 from the same mock was sent 3 times by both Anthropic SDKs, which shows th
 
 ## Capture
 
-The processor records what it decrypts as the capture config asks (`pkg/capture`). It reads the config from the JSON file `-capture-config` at start, and refuses to start on an unknown field or an unknown level; with none it records nothing. The fields it reads are those of the capture config document: `defaultLevel`, `rules` (first match wins on `protocol`, `host` or a subdomain of it, `hostPrefix`, `hostSuffix` and `pathContains`), `maskKnownCredentialHeaders`, `extraCredentialHeaders`, `maxFragmentBytes` (default 64 KiB) and `maxTransactionBytes` (default 1 MiB). An empty `defaultLevel` is `none`. Rules match on the host lowercased, without a port or a trailing dot.
+The processor records what it decrypts as the capture config asks (`pkg/capture`). It reads the config from the JSON file `-capture-config` at start, and refuses to start on an unknown field, an unknown level or a negative cap; with no flag it records nothing. A file that does not exist yet records nothing until it appears, which is how the processor starts before the node controller has downloaded a config.
+
+The file is read again every 5 seconds (`-capture-config-check`). When the parsed config differs from the one in use, the processor builds a new policy and swaps it in under an atomic pointer (`internal/captureconfig.Watcher`). A transaction keeps the policy it began with, so a swap only changes the transactions that start after it. A file that no longer parses, or goes away, keeps the policy in use; the error is logged once and counted. The node controller writes the file whole (a temp file renamed over it), so a read never sees half of one; a ConfigMap mount, which the kubelet swaps through a symlink, reloads the same way. The debug server's `/stats` has `captureConfig`: `loaded`, `reloads`, `failures` and `last_error`. See the node controller doc for the download. The fields it reads are those of the capture config document: `defaultLevel`, `rules` (first match wins on `protocol`, `host` or a subdomain of it, `hostPrefix`, `hostSuffix` and `pathContains`), `maskKnownCredentialHeaders`, `extraCredentialHeaders`, `maxFragmentBytes` (default 64 KiB) and `maxTransactionBytes` (default 1 MiB). An empty `defaultLevel` is `none`. Rules match on the host lowercased, without a port or a trailing dot.
 
 Capture starts only once the policy stage lets the request through, so a request refused at the headers (such as `framework.no-cached-policy`) records and exports nothing. With no exporter nothing is recorded.
 
@@ -274,7 +276,8 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 | `-health-socket` | `unix:///run/kubescape-sandbox/processor-health.sock` | where `GET /healthz/processor` is served |
 | `-otlp-endpoint`, `-records` | empty | where records go besides the log |
 | `-debug-addr` | `127.0.0.1:9102` | debug server, no authentication |
-| `-capture-config` | empty | JSON capture config to record by; empty records nothing |
+| `-capture-config` | empty | JSON capture config to record by, reloaded when it changes; empty records nothing |
+| `-capture-config-check` | `5s` | how often `-capture-config` is checked for a change |
 
 ## Testing
 

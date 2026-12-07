@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,11 +33,18 @@ func (f *fakeExporter) all() []capture.Transaction {
 	return append([]capture.Transaction(nil), f.txs...)
 }
 
+// live holds p as the server's capture policy.
+func live(p *capture.Policy) *atomic.Pointer[capture.Policy] {
+	a := new(atomic.Pointer[capture.Policy])
+	a.Store(p)
+	return a
+}
+
 // runCaptured drives one full transaction through a server with the policy.
 func runCaptured(t *testing.T, p *capture.Policy) (*fakeExporter, *harness) {
 	t.Helper()
 	exp := &fakeExporter{}
-	st, h := start(t, Config{Evaluator: allowAll(), Capture: p, Exporter: exp})
+	st, h := start(t, Config{Evaluator: allowAll(), Capture: live(p), Exporter: exp})
 	sendHeaders(t, st, ":scheme", "https", "x-request-id", "rid-c", "authorization", "Bearer fake-token-for-tests")
 	sendBody(t, st, reqBody, true)
 	recv(t, st)
@@ -112,7 +120,7 @@ func TestCaptureSkipsRequestsBlockedBeforeTheBody(t *testing.T) {
 	exp := &fakeExporter{}
 	// A deny pod with nothing cached is refused at the headers.
 	_, h := start(t, Config{Evaluator: allowAll(), Policies: policies(),
-		Capture: capture.NewPolicy(capture.Config{DefaultLevel: capture.LevelFull}, nil), Exporter: exp})
+		Capture: live(capture.NewPolicy(capture.Config{DefaultLevel: capture.LevelFull}, nil)), Exporter: exp})
 	if _, blocked := oneRequest(t, h, "api.openai.com"); !blocked {
 		t.Fatal("not blocked")
 	}
@@ -134,7 +142,7 @@ func TestCaptureNeedsAnExporter(t *testing.T) {
 		mu.Unlock()
 		return v
 	})
-	st, h := start(t, Config{Evaluator: allowAll(), Capture: p})
+	st, h := start(t, Config{Evaluator: allowAll(), Capture: live(p)})
 	sendHeaders(t, st, "x-request-id", "rid-n")
 	sendBody(t, st, reqBody, true)
 	recv(t, st)
@@ -150,7 +158,7 @@ func TestCaptureNeedsAnExporter(t *testing.T) {
 func TestCaptureBodiesEndingInTrailers(t *testing.T) {
 	exp := &fakeExporter{}
 	st, h := start(t, Config{Evaluator: allowAll(), Exporter: exp,
-		Capture: capture.NewPolicy(capture.Config{DefaultLevel: capture.LevelFull}, nil)})
+		Capture: live(capture.NewPolicy(capture.Config{DefaultLevel: capture.LevelFull}, nil))})
 	sendHeaders(t, st, ":scheme", "https", "x-request-id", "rid-t")
 	sendBody(t, st, reqBody, false)
 	sendTrailers(t, st)
@@ -232,5 +240,49 @@ func TestEncodedBodyModelUnreadable(t *testing.T) {
 		if got := r.C7().Gateway["model_unreadable"] == true; got != tt.unreadable {
 			t.Errorf("encoding %q: C7 model_unreadable %v", tt.encoding, got)
 		}
+	}
+}
+
+// A policy swapped mid-transaction applies to the next transaction only.
+func TestCapturePolicySwapKeepsInFlightTransactions(t *testing.T) {
+	exp := &fakeExporter{}
+	policy := live(capture.NewPolicy(capture.Config{DefaultLevel: capture.LevelFull}, nil))
+	st, h := start(t, Config{Evaluator: allowAll(), Capture: policy, Exporter: exp})
+	sendHeaders(t, st, ":scheme", "https", "x-request-id", "rid-old")
+	policy.Store(capture.NewPolicy(capture.Config{}, nil))
+	sendBody(t, st, reqBody, true)
+	recv(t, st)
+	must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extprocv3.HttpHeaders{Headers: hdrs(":status", "200")}}}))
+	recv(t, st)
+	must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseBody{
+		ResponseBody: &extprocv3.HttpBody{Body: []byte("answer"), EndOfStream: true}}}))
+	recv(t, st)
+	must(t, st.CloseSend())
+	h.waitRecords(t, 1)
+	txs := exp.all()
+	if len(txs) != 1 || txs[0].Level != capture.LevelFull {
+		t.Fatalf("in-flight transaction: %d exported %+v", len(txs), txs)
+	}
+	var body string
+	for _, f := range txs[0].Fragments {
+		if f.Part == capture.Body {
+			body += string(f.Data)
+		}
+	}
+	if body != reqBody+"answer" {
+		t.Fatalf("in-flight transaction lost its bodies after the swap: %q", body)
+	}
+
+	// The next transaction uses the new policy and records nothing.
+	st2, err := h.client.Process(context.Background())
+	must(t, err)
+	sendHeaders(t, st2, ":scheme", "https", "x-request-id", "rid-new")
+	sendBody(t, st2, reqBody, true)
+	recv(t, st2)
+	must(t, st2.CloseSend())
+	h.waitRecords(t, 2)
+	if n := len(exp.all()); n != 1 {
+		t.Fatalf("%d transactions exported after the swap to none", n)
 	}
 }

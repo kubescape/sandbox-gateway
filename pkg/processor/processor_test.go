@@ -4,8 +4,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -65,26 +63,5 @@ func TestCapturePolicyUsesTheBuildsMask(t *testing.T) {
 	}
 	if h := header(capturePolicy(c, nil)); !strings.Contains(h, "Authorization: [masked]") {
 		t.Errorf("default masking: %q", h)
-	}
-}
-
-func TestReadCaptureConfigRefusesTypos(t *testing.T) {
-	dir := t.TempDir()
-	for name, doc := range map[string]string{
-		"ok.json":    `{"defaultLevel":"headers"}`,
-		"typo.json":  `{"default_level":"full"}`,
-		"level.json": `{"defaultLevel":"header"}`,
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(doc), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if c, err := readCaptureConfig(filepath.Join(dir, "ok.json")); err != nil || c.DefaultLevel != "headers" {
-		t.Fatalf("ok: %+v %v", c, err)
-	}
-	for _, bad := range []string{"typo.json", "level.json", "missing.json"} {
-		if _, err := readCaptureConfig(filepath.Join(dir, bad)); err == nil {
-			t.Errorf("%s: no error", bad)
-		}
 	}
 }

@@ -169,14 +169,51 @@ func ParseConfig(r io.Reader) (Config, error) {
 	if err := d.Decode(&c); err != nil {
 		return c, fmt.Errorf("capture config: %w", err)
 	}
+	return c, c.validate()
+}
+
+// ProtocolMajor is the capture config protocol major version the gateway reads.
+const ProtocolMajor = "1"
+
+// ParseDownloaded reads the capture config the backend serves. It ignores
+// fields the gateway does not read, refuses another protocolVersion major and
+// any bad value present, and records nothing unless enabled is true.
+func ParseDownloaded(r io.Reader) (Config, error) {
+	var d struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		Enabled         bool   `json:"enabled"`
+		Config
+	}
+	if err := json.NewDecoder(r).Decode(&d); err != nil {
+		return Config{}, fmt.Errorf("capture config: %w", err)
+	}
+	if v := strings.TrimSpace(d.ProtocolVersion); v != "" {
+		if major, _, _ := strings.Cut(v, "."); major != ProtocolMajor {
+			return Config{}, fmt.Errorf("capture config: protocolVersion %q, want major %s", v, ProtocolMajor)
+		}
+	}
+	if err := d.validate(); err != nil {
+		return Config{}, err
+	}
+	if !d.Enabled {
+		return Config{}, nil
+	}
+	return d.Config, nil
+}
+
+// validate refuses unknown levels and negative caps.
+func (c Config) validate() error {
 	known := func(l Level) bool { return l == LevelNone || l == LevelHeaders || l == LevelFull }
 	if c.DefaultLevel != "" && !known(c.DefaultLevel) {
-		return c, fmt.Errorf("capture config: unknown defaultLevel %q", c.DefaultLevel)
+		return fmt.Errorf("capture config: unknown defaultLevel %q", c.DefaultLevel)
 	}
 	for i, rule := range c.Rules {
 		if !known(rule.Level) {
-			return c, fmt.Errorf("capture config: rule %d: unknown level %q", i, rule.Level)
+			return fmt.Errorf("capture config: rule %d: unknown level %q", i, rule.Level)
 		}
 	}
-	return c, nil
+	if c.MaxFragmentBytes < 0 || c.MaxTransactionBytes < 0 {
+		return fmt.Errorf("capture config: negative cap (maxFragmentBytes %d, maxTransactionBytes %d)", c.MaxFragmentBytes, c.MaxTransactionBytes)
+	}
+	return nil
 }

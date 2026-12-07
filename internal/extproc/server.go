@@ -119,8 +119,9 @@ type Config struct {
 	// (internal/renumber). Removal has no rule yet (plan decision 8): only
 	// test programs set it.
 	Remove func() renumber.Filter
-	// Capture decides what each transaction records; nil records nothing.
-	Capture *capture.Policy
+	// Capture holds what each transaction records; nil or empty records nothing.
+	// A transaction keeps the policy it began with.
+	Capture *atomic.Pointer[capture.Policy]
 	// Exporter receives each captured transaction; nil drops them.
 	Exporter capture.Exporter
 	Emit     func(Record) // called once per transaction; default logs JSON
@@ -293,6 +294,14 @@ func (s *Server) budget() time.Duration {
 		return s.cfg.ChunkBudget
 	}
 	return DefaultChunkBudget
+}
+
+// capturePolicy is the capture policy now; nil records nothing.
+func (s *Server) capturePolicy() *capture.Policy {
+	if s.cfg.Capture == nil {
+		return nil
+	}
+	return s.cfg.Capture.Load()
 }
 
 // txn is the per-stream state. One ext_proc stream is one HTTP transaction.
@@ -631,7 +640,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			return immediate(frameworkDeny(), s.auditMeta(t)), nil
 		}
 		if s.cfg.Exporter != nil {
-			t.capture = s.cfg.Capture.Begin(t.rec.TransactionID, h[":scheme"], t.rec.Authority,
+			t.capture = s.capturePolicy().Begin(t.rec.TransactionID, h[":scheme"], t.rec.Authority,
 				t.rec.Method, t.rec.Path, t.workload())
 			t.capture.Headers(capture.Request, t.rec.Method+" "+t.rec.Path, withHost(t.headers, t.rec.Authority))
 		}
