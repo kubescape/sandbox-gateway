@@ -12,8 +12,8 @@ github.com/Azure/azure-sdk-for-go/sdk/internal v1.13.0 h1:Terj1CMW4+NY5CpWjSRkqL
 github.com/Azure/azure-sdk-for-go/sdk/internal v1.13.0/go.mod h1:7Ut2Qw9vcwpLW5Q4MBy43uSxXS7tK2yjs94OJ6j5thE=
 github.com/anthropics/anthropic-sdk-go v1.84.0 h1:mnAhggc5H5A98JYmhQELT+j4J89PYBFKnnSvUTNwNd8=
 github.com/anthropics/anthropic-sdk-go v1.84.0/go.mod h1:GThfYqPJoaQ/6pmibCI98Cr4y5su2FXMUHn3NrSSnIc=
-github.com/armosec/armoapi-go v0.0.781-0.20261204173941-da3e8f8b5d02 h1:jAlUNQJ0mRBaZFezrmT+eI/5Y/sWARD2kECxYYLZPoE=
-github.com/armosec/armoapi-go v0.0.781-0.20261204173941-da3e8f8b5d02/go.mod h1:Nnrd79nDBmvlRGWLmx9Rze7D1PJKvy6ksJ06BrF9G1w=
+github.com/armosec/armoapi-go v0.0.783 h1:KB0HjOpOkLUOh7oeQfn/KeM1HZCrw1U7zAmPsARLIkQ=
+github.com/armosec/armoapi-go v0.0.783/go.mod h1:Nnrd79nDBmvlRGWLmx9Rze7D1PJKvy6ksJ06BrF9G1w=
 github.com/aws/aws-sdk-go-v2 v1.48.2 h1:TDS0/5Z/UjdvmB0jg+8j6a80n5OCRyvrn3aOtZ6z0M4=
 github.com/aws/aws-sdk-go-v2 v1.48.2/go.mod h1:XwfdWCjuiyYPbYF4ObLoa5I25KjV0ry6d105smVjNKY=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.29 h1:LfdRwpJ0Dfh+vpqHevmmnFnMoc3/lfB4pdHOfWpLfH4=
