@@ -326,13 +326,21 @@ func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryServ
 	}()
 
 	for {
+		// One snapshot of every kind per pass, then routes before listeners: a pushed
+		// listener never comes ahead of the routes set before it.
 		s.mu.Lock()
 		changed := s.changed
+		snap := make(map[string]kindSnap, len(s.kinds))
+		for typeURL, k := range s.kinds {
+			snap[typeURL] = kindSnap{k: k, version: k.version, res: k.res, wildcard: k.wildcard}
+		}
 		s.mu.Unlock()
-		// Routes first: only names already subscribed go, so a listener never waits on stale routes.
 		for _, typeURL := range []string{RouteTypeURL, ListenerTypeURL} {
-			if err := st.push(typeURL); err != nil {
+			if err := st.push(typeURL, snap[typeURL]); err != nil {
 				return err
+			}
+			if f := betweenPushes.Load(); typeURL == RouteTypeURL && f != nil {
+				(*f)()
 			}
 		}
 		select {
@@ -410,12 +418,17 @@ func (st *stream) onRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 }
 
 // push sends what differs from what this stream holds, once Envoy asked for the kind.
-func (st *stream) push(typeURL string) error {
+// kindSnap is one kind's state as a push pass saw it.
+type kindSnap struct {
+	k        *kind
+	version  string
+	res      map[string]*discoveryv3.Resource
+	wildcard bool
+}
+
+func (st *stream) push(typeURL string, snap kindSnap) error {
 	s := st.s
-	s.mu.Lock()
-	k := s.kinds[typeURL]
-	version, current, wildcard := k.version, k.res, k.wildcard
-	s.mu.Unlock()
+	k, version, current, wildcard := snap.k, snap.version, snap.res, snap.wildcard
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	ss := st.sent[typeURL]
@@ -634,6 +647,9 @@ func (st *stream) remove(names []string) {
 		}
 	}
 }
+
+// betweenPushes, set only by tests, runs after a pass's route push and before its listener push.
+var betweenPushes atomic.Pointer[func()]
 
 // onRemove, set only by tests, runs inside remove's lock before the send.
 var onRemove func(st *stream, names []string)

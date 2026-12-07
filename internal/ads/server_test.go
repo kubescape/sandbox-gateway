@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -740,18 +741,22 @@ func TestRoutesArePushedBeforeListeners(t *testing.T) {
 	if e.next(ListenerTypeURL, time.Second) == nil || e.next(RouteTypeURL, time.Second) == nil {
 		t.Fatal("no first push")
 	}
-	// Both change while the stream waits: the routes go out first.
-	r.srv.mu.Lock() // set both before the stream wakes
-	changed := r.srv.changed
-	r.srv.changed = make(chan struct{})
-	r.srv.mu.Unlock()
-	if _, err := r.srv.SetRoutes(routes("egress_tls", "b")); err != nil {
-		t.Fatal(err)
+	// Both change between a pass's route push and its listener push, the window CI hit.
+	var once sync.Once
+	hook := func() {
+		once.Do(func() {
+			if _, err := r.srv.SetRoutes(routes("egress_tls", "b")); err != nil {
+				t.Error(err)
+			}
+			if _, err := r.srv.SetListeners(listener("egress", 18450)); err != nil {
+				t.Error(err)
+			}
+		})
 	}
-	if _, err := r.srv.SetListeners(listener("egress", 18450)); err != nil {
-		t.Fatal(err)
-	}
-	close(changed)
+	betweenPushes.Store(&hook)
+	t.Cleanup(func() { betweenPushes.Store(nil) })
+	// Wake the stream for a pass: Envoy subscribes to a route name not set yet.
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_http"}})
 	first := <-e.resp
 	if first.GetTypeUrl() != RouteTypeURL {
 		t.Fatalf("first push after both changed is %s", first.GetTypeUrl())
