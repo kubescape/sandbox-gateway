@@ -41,7 +41,9 @@ Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0
 
 ## The redirect listener
 
-`internal/xds` builds the listener `egress` on port 18443 (`-listener-port`). Its listener filters are `original_dst`, `tls_inspector` and `http_inspector`. They wait up to 1 s (`-listener-filter-timeout`) for the client's first bytes; with `continue_on_listener_filters_timeout` a client that sends nothing in time goes on to the L4 chain with no bytes lost. Server-first protocols pay that wait on every connection until the Rust listener filter replaces the two inspectors.
+`internal/xds` builds the listener `egress` on port 18443 (`-listener-port`). Its listener filters are `original_dst`, then the module's `sniff` filter (`-listener-filter=module`, the default; see `docs/features/envoy-modules.md`). `-listener-filter=stock` puts Envoy's `tls_inspector` and `http_inspector` there instead, with everything else the same; it is the rollback, and the only choice for a stock Envoy image. They wait up to 1 s (`-listener-filter-timeout`) for the client's first bytes; with `continue_on_listener_filters_timeout` a client that sends nothing in time goes on to the L4 chain with no bytes lost. Server-first protocols pay that wait on every connection for now.
+
+Where the two differ: `sniff` drains CR/LF before an HTTP/1 request line and sends it to the HTTP chain (the stock inspectors send it to L4), and closes a connection whose bytes look like TLS but are not a ClientHello it accepts (the stock inspectors send it to L4, uninspected). A ClientHello that stalls past the timeout goes to the TLS chain with `sniff`, and to L4 with the stock inspectors.
 
 It has three chains, rendered from `internal/xds/templates/`:
 

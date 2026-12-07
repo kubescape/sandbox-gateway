@@ -42,14 +42,18 @@ jobs:
         with: { persist-credentials: false }
       - name: Toolchain
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+      # The Envoy SDK's build script runs bindgen, which needs libclang.
+      - name: libclang
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
       - name: Format
         run: |
           cargo fmt --check
           (cd fuzz && cargo fmt --check)
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # --all-features includes the panic trigger, which the panic test needs.
       - name: Tests
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --all-features
 
   # A few minutes per PR, half an hour nightly. A crash prints the input as Base64.
   fuzz:
@@ -100,3 +104,26 @@ jobs:
         run: |
           docker run --rm --entrypoint sh sandbox-gateway-envoy:ci -c \
             'envoy --version && test -d "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH" && ls -l "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH"'
+      # Loads the module into a listener the way the node controller configures it, and checks
+      # that the shipped module has no panic trigger.
+      - name: Envoy loads the sniff filter
+        run: |
+          docker run --rm -i --entrypoint sh sandbox-gateway-envoy:ci -c \
+            'cat > /tmp/sniff.yaml && envoy --mode validate -c /tmp/sniff.yaml && ! grep -aq "sniff: panic trigger" "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH/libsandbox_gateway.so"' <<'EOF'
+          static_resources:
+            listeners:
+            - address: { socket_address: { address: 0.0.0.0, port_value: 18443 } }
+              listener_filters:
+              - name: sandbox_gateway.sniff
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.listener.dynamic_modules.v3.DynamicModuleListenerFilter
+                  dynamic_module_config: { name: sandbox_gateway, do_not_close: true }
+                  filter_name: sniff
+              filter_chains:
+              - filters:
+                - name: tcp
+                  typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy, stat_prefix: t, cluster: c }
+            clusters:
+            - name: c
+              load_assignment: { cluster_name: c, endpoints: [] }
+          EOF

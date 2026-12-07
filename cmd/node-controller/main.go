@@ -57,6 +57,7 @@ func main() {
 	healthPort := flag.Uint("health-port", 18444, "port of the health listener node-agent probes")
 	filterTimeout := flag.Duration("listener-filter-timeout", time.Second, "how long the redirect listener waits for a client's first bytes before it goes to the L4 chain")
 	tlsTimeout := flag.Duration("tls-connect-timeout", 5*time.Second, "bound on a downstream TLS handshake, the wait for its leaf included")
+	listenerFilter := flag.String("listener-filter", xds.ListenerFilterModule, "protocol detection on the redirect listener: module (the gateway's sniff filter; needs the gateway's Envoy image) or stock (Envoy's tls_inspector and http_inspector)")
 	tlsCluster := flag.String("tls-cluster", "orig_dst_tls", "bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock")
 	issuerURL := flag.String("issuer-url", "", "base URL of the operator's intermediate signing endpoint, e.g. https://operator.kubescape.svc:8446")
 	issuerToken := flag.String("issuer-token", "/var/run/secrets/sandbox-gateway/token", "projected service-account token sent to the issuer; read on every request")
@@ -78,6 +79,14 @@ func main() {
 	slog.SetDefault(log)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	listeners := xds.Config{
+		Port: uint32(*port), HealthPort: uint32(*healthPort),
+		ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
+		TLSCluster: *tlsCluster, ListenerFilter: *listenerFilter,
+	}
+	if _, err := listeners.Egress(nil); err != nil {
+		fatal(log, "listener config", err)
+	}
 
 	// The intermediate: from the operator, or from a stand-in root in test stacks.
 	authority := ca.NewAuthority(*leafTTL, nil)
@@ -138,11 +147,7 @@ func main() {
 	go server.Run(ctx, authority.Replaced)
 	ctrl := &controller.Controller{
 		View: view, Listeners: server, Log: log, NodeAddrs: localAddrs,
-		Config: xds.Config{
-			Port: uint32(*port), HealthPort: uint32(*healthPort),
-			ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
-			TLSCluster: *tlsCluster,
-		},
+		Config: listeners,
 	}
 	go ctrl.Run(ctx)
 

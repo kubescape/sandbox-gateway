@@ -36,8 +36,10 @@ import (
 
 	// The chain templates name these extensions by type URL.
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
+	dynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/dynamic_modules/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
+	dynamicmodulelistenerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/dynamic_modules/v3"
 	httpinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/http_inspector/v3"
 	originaldstv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/original_dst/v3"
 	tlsinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
@@ -63,7 +65,21 @@ const (
 	HealthChain    = "health"
 )
 
-// application protocols http_inspector sets, as the matcher input quotes them.
+// Values of Config.ListenerFilter.
+const (
+	// ListenerFilterModule is the gateway's sniff filter (modules/filters).
+	ListenerFilterModule = "module"
+	// ListenerFilterStock is Envoy's tls_inspector and http_inspector, for rollback.
+	ListenerFilterStock = "stock"
+)
+
+// The dynamic module Envoy loads from its module search path, and its listener filter.
+const (
+	moduleName  = "sandbox_gateway"
+	sniffFilter = "sniff"
+)
+
+// application protocols the listener filter sets, as the matcher input quotes them.
 var httpProtocols = []string{"'http/1.1'", "'http/1.0'", "'h2c'"}
 
 // Config holds what is the same for every build of the listener. These are
@@ -80,6 +96,9 @@ type Config struct {
 	// TLSConnectTimeout bounds a TLS handshake, the wait for its leaf
 	// included. Default 5s.
 	TLSConnectTimeout time.Duration
+	// ListenerFilter detects the protocol: ListenerFilterModule (default) or
+	// ListenerFilterStock.
+	ListenerFilter string
 	// Clusters defined in Envoy's bootstrap.
 	ExtProcCluster, TLSCluster, PlainCluster      string
 	ProcessorHealthCluster, NodeControllerCluster string
@@ -97,6 +116,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.TLSConnectTimeout <= 0 {
 		c.TLSConnectTimeout = 5 * time.Second
+	}
+	if c.ListenerFilter == "" {
+		c.ListenerFilter = ListenerFilterModule
 	}
 	def := func(v *string, d string) {
 		if *v == "" {
@@ -137,18 +159,30 @@ func (c Config) Egress(sources []netip.Addr) (*listenerv3.Listener, error) {
 		}
 		chains = append(chains, fc)
 	}
-	var filters []*listenerv3.ListenerFilter
-	for _, f := range []struct {
+	type filter struct {
 		name string
 		msg  proto.Message
-	}{
-		// Restores the address the pod was connecting to, which the kernel answers
-		// from the connection table. Every chain forwards there. It does not hand
-		// the connection to another listener (use_original_dst is unset).
-		{"envoy.filters.listener.original_dst", &originaldstv3.OriginalDst{}},
-		{"envoy.filters.listener.tls_inspector", &tlsinspectorv3.TlsInspector{}},
-		{"envoy.filters.listener.http_inspector", &httpinspectorv3.HttpInspector{}},
-	} {
+	}
+	// Restores the address the pod was connecting to, which the kernel answers
+	// from the connection table. Every chain forwards there. It does not hand
+	// the connection to another listener (use_original_dst is unset).
+	detect := []filter{{"envoy.filters.listener.original_dst", &originaldstv3.OriginalDst{}}}
+	switch c.ListenerFilter {
+	case ListenerFilterModule:
+		// Closes TLS-looking bytes that are not a ClientHello it accepts, so they never reach L4.
+		detect = append(detect, filter{moduleName + "." + sniffFilter, &dynamicmodulelistenerv3.DynamicModuleListenerFilter{
+			DynamicModuleConfig: &dynamicmodulesv3.DynamicModuleConfig{Name: moduleName, DoNotClose: true},
+			FilterName:          sniffFilter,
+		}})
+	case ListenerFilterStock:
+		detect = append(detect,
+			filter{"envoy.filters.listener.tls_inspector", &tlsinspectorv3.TlsInspector{}},
+			filter{"envoy.filters.listener.http_inspector", &httpinspectorv3.HttpInspector{}})
+	default:
+		return nil, fmt.Errorf("xds: listener filter %q is neither %q nor %q", c.ListenerFilter, ListenerFilterModule, ListenerFilterStock)
+	}
+	var filters []*listenerv3.ListenerFilter
+	for _, f := range detect {
 		a, err := anypb.New(f.msg)
 		if err != nil {
 			return nil, err

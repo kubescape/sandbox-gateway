@@ -38,7 +38,8 @@ spec:
       - name: node-controller
         image: sandbox-gateway/node-controller:@TAG@
         imagePullPolicy: Never
-        args: [--dev-self-signed, --gen-ca, --ca-cert, /certs/ca.crt, --ca-key, /certs/ca.key, --tls-cluster, upstream]
+        # Stock Envoy image below: no module.
+        args: [--dev-self-signed, --gen-ca, --ca-cert, /certs/ca.crt, --ca-key, /certs/ca.key, --tls-cluster, upstream, --listener-filter=stock]
         env:
         - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
         - {name: SANDBOX_GATEWAY_SOCKET_GID, value: "101"}

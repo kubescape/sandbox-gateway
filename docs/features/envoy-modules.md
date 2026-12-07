@@ -9,7 +9,7 @@ scope: repo
 
 The gateway's own Envoy code is written in Rust and loaded as Envoy dynamic modules. It lives in `modules/`, a Cargo workspace, and ships in an image built from Envoy's official one (`build/envoy/Dockerfile`).
 
-Today the workspace holds one library crate, `wire`, which classifies the first bytes a client sends. A listener filter that uses it to replace Envoy's `tls_inspector` and `http_inspector` comes next; it will be the first crate that builds a `.so`.
+The workspace holds two crates. `wire` classifies the first bytes a client sends. `filters` builds the module Envoy loads, `libsandbox_gateway.so`, with one listener filter so far: `sniff`, which uses `wire` to replace Envoy's `tls_inspector` and `http_inspector` on the redirect listener.
 
 ## Why Rust
 
@@ -21,6 +21,7 @@ A module runs inside Envoy, on traffic from the sandboxed pods. A panic that esc
 |---|---|
 | `modules/Cargo.toml` | The workspace. `[workspace.dependencies]` pins Envoy's Rust SDK (`envoy-proxy-dynamic-modules-rust-sdk`) to the git tag `v1.40.2`, the Envoy release the gateway runs. Module crates take it with `workspace = true`. |
 | `modules/rust-toolchain.toml` | Rust 1.97.1, the version Envoy v1.40.2 builds its own Rust with. |
+| `modules/filters` | The module, a `cdylib` named `sandbox_gateway`. Clippy denies indexing and unchecked arithmetic here too. The feature `panic-trigger` exists for the integration test only (see below). |
 | `modules/wire` | The classifier. No Envoy dependency, no `unsafe`, and clippy denies indexing and unchecked arithmetic in it, so out-of-bounds reads and overflows are compile errors rather than panics. |
 | `modules/fuzz` | The `cargo-fuzz` target `classify` and its seed corpus. A workspace of its own, since it builds with nightly and sanitizer flags. |
 | `build/envoy/Dockerfile` | `envoyproxy/envoy:v1.40.2` with every `lib*.so` the workspace builds under `/usr/local/lib/envoy/modules`, which is `ENVOY_DYNAMIC_MODULES_SEARCH_PATH`. The builder has clang and libclang, which the SDK's build script needs for bindgen. |
@@ -57,14 +58,42 @@ It is a pure function: no state between calls and no I/O, and its work is linear
 
 **`Need(n)` never asks for more than the decision takes.** Waiting for `n` more bytes before calling again can't miss a verdict. Inside a TLS record body `n` is exact: no byte there can decide anything until the message is complete. The bytes of a record header or a handshake header can each decide on their own (a wrong content type, a message that isn't a ClientHello), so there `n` is 1. On an HTTP request line `n` is always 1, because any byte can end the line or break it. The tests check this at every prefix of every vector. The fuzz target checks it at every prefix of every input up to 1 KiB, and at 16 prefixes of longer inputs.
 
+## The sniff listener filter
+
+The node controller puts it on the redirect listener after `original_dst`, as `sandbox_gateway.sniff` (`-listener-filter=module`, the default). It takes no config, and refuses any. It peeks at up to `MAX_READ` bytes (16,708: the largest ClientHello the classifier takes, `MAX_HELLO` plus its header in `MAX_RECORDS` records), never reads them, and calls `wire::classify` each time more arrive:
+
+| Verdict | What the filter sets | Chain |
+|---|---|---|
+| `Tls` | transport protocol `tls`, the server name lowercased, the ALPN list | `tls` |
+| `Http` | drains the leading CR/LF bytes off the socket, then application protocol `http/1.1` or `http/1.0` | `http` |
+| `H2Preface` | application protocol `h2c` | `http` |
+| `Need` | nothing, and waits; on bytes that start a TLS record it sets transport protocol `tls` at once | waits |
+| `Other`, bytes whose first byte after any CR/LF is 0x16 | closes the socket, counts `sniff_tls_denied` and logs the peer at info | none |
+| `Other`, anything else | nothing | `l4` |
+
+- **The server name is lowercased** before it is set, so the access log, the processor's `connection.requested_server_name` and the chain matcher see one spelling. With the stock inspectors on Envoy 1.40.2 the access log shows it lowercase too; the filter doesn't rely on that. The leaf itself comes from the SNI in the handshake (the `sni` certificate mapper reads BoringSSL's, not the filter's); the CA lowercases names, so every spelling gets the same leaf.
+- **TLS-looking bytes never reach L4.** A record the classifier refuses (not a ClientHello, malformed, a duplicate extension, more than 64 records) is closed. Envoy's `tls_inspector` sends such bytes to L4, which forwards them uninspected.
+- **The listener filter timeout still applies** (`listener_filters_timeout` 1 s, `continue_on_listener_filters_timeout`). When it fires, Envoy goes on with what the filter has set so far. A client that sent nothing goes to L4, as before. A client that stalled inside a ClientHello already has transport protocol `tls`, so it goes to the TLS chain, whose handshake timeout ends it; it never reaches L4.
+- **Server-first destinations** still pay the 1 s wait. `known_server_first` in `sniff.rs` is where a cache of (pod, destination) pairs that the server spoke first on will let `on_accept` skip it; today it always says no.
+- **Counters**: `sniff_tls`, `sniff_http` (h2c included), `sniff_l4` and `sniff_tls_denied`, under Envoy's dynamic-module stats namespace.
+
+**Panics.** The SDK catches a panic at every exported entry point, but on its own it returns `StopIteration` and leaves the socket open. Envoy would then send it on at the timeout. So each connection's filter is wrapped in the SDK's `CatchUnwind`, which closes that socket and poisons the filter; other connections and Envoy keep running. The `panic-trigger` feature makes a connection that starts with `SANDBOX-GATEWAY-PANIC` panic in `on_data`. The integration test's image is built with it, the shipped image without it, and the image job checks that the shipped `.so` doesn't contain the trigger.
+
+**Rollback.** `-listener-filter=stock` renders Envoy's `tls_inspector` and `http_inspector` instead, with the same chains, matcher and timeout. It works with the stock Envoy image too. The module needs the gateway's Envoy image: with stock Envoy, the module listener is refused.
+
 ## Build, test and fuzz
 
-You need Docker. The commands mount `modules/` into the official Rust image.
+You need Docker. The commands mount `modules/` into the official Rust image. The Envoy SDK's build script runs bindgen, which needs libclang, and the image doesn't have it:
 
 ```bash
-docker run --rm -v "$PWD/modules:/src" -w /src rust:1.97.1-bookworm \
-  sh -c 'cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
+docker run --rm -v "$PWD/modules:/src" -w /src rust:1.97.1-bookworm sh -c '
+  apt-get update -qq && apt-get install -y -qq libclang-dev >/dev/null &&
+  cargo fmt --check &&
+  cargo clippy --locked --workspace --all-targets --all-features -- -D warnings &&
+  cargo test --locked --workspace --all-features'
 ```
+
+The `filters` unit tests run outside Envoy: they drive the filter through the SDK's mocks, and `lib.rs` stubs the two host log callbacks the SDK's panic guard links against. `--all-features` adds the panic test.
 
 Fuzzing needs nightly and `cargo-fuzz`. CI pins both (`FUZZ_TOOLCHAIN` and `CARGO_FUZZ_VERSION` in `.github/workflows/modules.yaml`). Pass a scratch corpus directory first, so new inputs don't land in the committed seeds:
 
@@ -83,7 +112,7 @@ The fuzz target checks more than "no panic":
 - For inputs up to 1 KiB it classifies every prefix. It finds the first prefix with a verdict, checks that no earlier `Need(n)` reaches past it, and that every later prefix gets the same verdict.
 - Longer inputs get the same check at 16 prefixes, against the input's length instead of the exact decision point.
 
-To build the Envoy image:
+To build the Envoy image (add `--build-arg MODULE_FEATURES=filters/panic-trigger` for a test image):
 
 ```bash
 docker build -f build/envoy/Dockerfile -t sandbox-gateway-envoy .
@@ -104,6 +133,8 @@ The tests split these into records of many sizes. They also build a Chrome-shape
 ## CI
 
 `.github/workflows/modules.yaml` runs on changes under `modules/` or `build/envoy/`:
-- **Rust fmt, clippy and tests**: `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test`, on Rust 1.97.1.
+- **Rust fmt, clippy and tests**: `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test`, with all features, on Rust 1.97.1. The job installs libclang for the SDK's bindgen.
 - **Fuzz classify**: 3 minutes per PR. A nightly run does 30 minutes.
-- **Envoy image with modules**: builds `build/envoy/Dockerfile` for amd64 and arm64, then runs the amd64 image (`envoy --version` and the module directory). The modules compile in `ubuntu:22.04` pinned to the digest Envoy v1.40.2's image is built from. That makes them link against the glibc Envoy runs with (2.35). The image is built, not pushed.
+- **Envoy image with modules**: builds `build/envoy/Dockerfile` for amd64 and arm64, then runs the amd64 image: `envoy --version`, the module directory, `envoy --mode validate` on a listener with the `sniff` filter, and a check that the shipped module has no panic trigger. The modules compile in `ubuntu:22.04` pinned to the digest Envoy v1.40.2's image is built from. That makes them link against the glibc Envoy runs with (2.35). The image is built, not pushed.
+
+The integration test (`test/integration/run.sh`, in `pr-created.yaml`) runs the gateway's Envoy image built with the panic trigger. With the module it checks: CR/LF before a request line reaches the HTTP chain; a 1.6 KiB ClientHello split over four records and writes gets its leaf; a mixed-case SNI is logged lowercase and gets the same leaf as the lowercase name; a TLS record that is not a ClientHello is closed and not logged on L4; a ClientHello that stalls past the timeout doesn't reach L4; and a panic closes its own connection fast, while a held TLS connection and new calls keep working. `LISTENER_FILTER=stock test/integration/run.sh` runs the stock inspectors instead.

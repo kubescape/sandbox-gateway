@@ -1,7 +1,8 @@
 // Command tlshold opens one TLS connection through the gateway, keeps it open
 // and idle for a while, then sends a request on it. It prints "alive
-// <status>" when the connection still answered, "dead <error>" when it did
-// not.
+// <status> <leaf serial> <leaf names>" when the connection still answered,
+// "dead <error>" when it did not. It sends -host as the SNI exactly as given:
+// net/http would lowercase it.
 //
 // The integration test uses it to keep a filter chain busy while the
 // listener is updated: a connection that Envoy drained answers nothing.
@@ -16,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -55,5 +57,6 @@ func main() {
 		os.Exit(1)
 	}
 	_ = resp.Body.Close()
-	fmt.Println("alive", resp.StatusCode)
+	leaf := conn.ConnectionState().PeerCertificates[0]
+	fmt.Println("alive", resp.StatusCode, leaf.SerialNumber.Text(16), strings.Join(leaf.DNSNames, ","))
 }

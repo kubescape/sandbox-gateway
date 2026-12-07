@@ -26,7 +26,7 @@ Envoy 1.40 is the minimum version. CI runs 1.40.2.
 | `internal/sse`, `internal/streamfmt`, `internal/renumber`, `internal/eventstream`, `internal/wsframe`, `pkg/jsonscan` | Stream parsing: server-sent events, the Anthropic and OpenAI stream formats, removing and renumbering streamed items, AWS event stream (Bedrock), WebSocket frames, and request JSON fields. |
 | `internal/record`, `internal/otlpemit` | The verdict record (contract C7), and sending it as OTLP logs. |
 | `deploy/envoy/envoy.yaml` | The Envoy config. |
-| `modules/`, `build/envoy` | Envoy dynamic modules in Rust (so far the classifier for a connection's first bytes: TLS ClientHello, HTTP/1 request line, h2 preface) and the Envoy image that carries them. See [docs/features/envoy-modules.md](docs/features/envoy-modules.md). |
+| `modules/`, `build/envoy` | Envoy dynamic modules in Rust (the classifier for a connection's first bytes, and the `sniff` listener filter that replaces Envoy's TLS and HTTP inspectors) and the Envoy image that carries them. See [docs/features/envoy-modules.md](docs/features/envoy-modules.md). |
 | `test/` | Test fixtures (`mock-anthropic`, `sniflood`, `latbench`, `streamcheck`, `processor-it`), the integration stack, the SDK job (`test/sdk`), the latency bench (`test/bench`) and spikes (`test/spike`). |
 
 ## Build and test

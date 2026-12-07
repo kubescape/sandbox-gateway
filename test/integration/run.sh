@@ -18,6 +18,11 @@
 # sheds requests, a pod over its request limit gets the provider's overload error, and the
 # node status says overloaded.
 #
+# The module's sniff listener filter (LISTENER_FILTER=stock runs Envoy's inspectors instead):
+# CR/LF before a request line reaches the HTTP chain, a split ClientHello gets its leaf, a
+# mixed-case SNI gets one lowercase leaf, TLS-looking bytes that are not a ClientHello and a
+# ClientHello that stalls never reach L4, and a panic closes only its own connection.
+#
 # SDK=1 runs the SDK job instead: the processor removes the first tool or
 # function call of each response (-remove-first-tool), and the Python and Node
 # provider SDKs stream three scenarios through Envoy, trusting only the gateway
@@ -103,6 +108,8 @@ raw() { local svc=$1; shift; "${COMPOSE[@]}" run --rm -T --no-deps "$svc" rawcon
 envoylog() { for _ in $(seq 1 20); do "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep "\"kind\":\"$1\"" | grep -E "$2" | tail -1 > "generated/$3" || true; [ -s "generated/$3" ] && break; sleep 1; done; cat "generated/$3"; }
 # Milliseconds field of a rawconn line.
 ms() { echo "$1" | awk '{print $2}'; }
+# L4 connections Envoy has logged from a source address.
+l4count() { "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"l4"' | grep -c "\"downstream\":\"$1:" || true; }
 echo "--- run-envoy.sh sets the heap limit from the container's memory limit"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep 'run-envoy:' | tail -1 | tee generated/heap.txt
 grep -q 'heap limit 858993440 bytes (memory limit 1073741824)' generated/heap.txt
@@ -195,6 +202,64 @@ for _ in $(seq 1 20); do
   sleep 1
 done
 [ "$n" -gt "$(cat generated/l4-count.txt)" ]
+
+echo "--- protocol detection: ${LISTENER_FILTER:-module}"
+echo "--- CR/LF before an HTTP request line is drained, then the HTTP chain"
+out=$(raw client-other --send '\r\n\r\nGET /v1/crlf-check HTTP/1.1\r\nHost: mock-anthropic:8080\r\n\r\n')
+echo "$out"
+envoylog access '"path":"/v1/crlf-check"' crlf-access.json
+grep -q '"chain":"http"' generated/crlf-access.json
+
+echo "--- a ClientHello padded past a segment and split over records and writes gets its leaf"
+out=$(raw client --hello --sni "split-$RANDOM.example.org" --pad 1500 --split 512)
+echo "$out"
+echo "$out" | grep -q '^serverhello '
+
+echo "--- a mixed-case SNI is lowercased; every spelling gets the same lowercase leaf"
+# tlshold sends the SNI as given (Go's HTTP client would lowercase it).
+n=$RANDOM
+"${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt \
+  --host "Mixed-$n.Example.ORG" --hold 0s 2>/dev/null | tee generated/mixed.txt
+grep -q "^alive .* mixed-$n.example.org$" generated/mixed.txt
+envoylog access "\"sni\":\"mixed-$n.example.org\"" mixed-access.json
+grep -q '"chain":"tls"' generated/mixed-access.json
+"${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt \
+  --host "mixed-$n.example.org" --hold 0s 2>/dev/null | tee generated/mixed-lower.txt
+[ "$(awk '{print $3}' generated/mixed.txt)" = "$(awk '{print $3}' generated/mixed-lower.txt)" ]
+
+echo "--- a TLS record that is not a ClientHello is closed, never sent to L4"
+before=$(l4count 172.30.0.21)
+out=$(raw client --hex 160301000402000000) # a ServerHello record
+echo "$out"
+echo "$out" | grep -q '^closed .* 0$'
+sleep 2
+[ "$(l4count 172.30.0.21)" = "$before" ]
+envoystat sniff_tls_denied | tee generated/denied-stat.txt
+grep -Eq 'sniff_tls_denied: [1-9]' generated/denied-stat.txt
+
+echo "--- a ClientHello that stalls past the listener filter timeout goes to the TLS chain, not L4"
+before=$(l4count 172.30.0.21)
+out=$(raw client --hex 1603010200)
+echo "$out"
+echo "$out" | grep -Eq '^(alert:[0-9]+|closed) '
+sleep 2
+[ "$(l4count 172.30.0.21)" = "$before" ]
+
+echo "--- a panic in the module closes its own connection; Envoy and the others keep working"
+"${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt --host api.anthropic.com --hold 8s > generated/hold-panic.txt 2>/dev/null &
+hold=$!
+sleep 2
+before=$(l4count 172.30.0.22)
+out=$(raw client-other --send 'SANDBOX-GATEWAY-PANIC\r\n')
+echo "$out"
+echo "$out" | grep -q '^closed .* 0$'
+[ "$(ms "$out")" -lt 900 ]
+wait "$hold" || true
+cat generated/hold-panic.txt
+grep -q '^alive ' generated/hold-panic.txt
+"${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -q 'caught panic: sniff: panic trigger'
+[ "$(l4count 172.30.0.22)" = "$before" ]
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
 
 echo "--- a connection with no recorded destination is not forwarded"
 out=$(raw client-noentry --send 'PING\r\n')
