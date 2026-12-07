@@ -127,7 +127,10 @@ func bodyHosts(sections []v1alpha1.HTTPSection) (hosts []hostPattern, all bool) 
 }
 
 // hostPattern matches a normalized host: nodot one not ending in a dot, dot one that does.
-type hostPattern struct{ nodot, dot string }
+type hostPattern struct {
+	nodot, dot string
+	twoDots    string // matches with up to two trailing dots, as the evaluator matches a pattern
+}
 
 // Parts of a host pattern. The host holds no colon: unusualAuthority took those.
 const (
@@ -143,6 +146,9 @@ func authorityRegex(p hostPattern) string {
 	}
 	if p.dot != "" {
 		alts = append(alts, p.dot+`\.`)
+	}
+	if p.twoDots != "" {
+		alts = append(alts, p.twoDots+`\.{0,2}`)
 	}
 	return `(?i)(?:` + strings.Join(alts, "|") + `)(?::[^:]*)?`
 }
@@ -264,8 +270,7 @@ func policyPattern(entry string) (hostPattern, bool) {
 		labels[i] = strings.Join(parts, notDotChars+"*")
 	}
 	// The evaluator drops a trailing dot twice for a pattern, so up to two are allowed.
-	x := prefix + strings.Join(labels, `\.`)
-	return hostPattern{nodot: x, dot: x + `\.`}, true
+	return hostPattern{twoDots: prefix + strings.Join(labels, `\.`)}, true
 }
 
 // normalizeHost drops a port and a trailing dot and lowers the case, as capture does.

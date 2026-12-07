@@ -286,7 +286,7 @@ Its attributes use the C7 names as they are:
 | `upstream_content_encoding` | only when the upstream answered with an encoding other than `identity` |
 | `conn_local_addr`, `conn_local_port`, `orig_dst` | the join key. `request_position` is never sent (above) |
 
-Everything else the processor measured goes under `gateway.`: the transaction id, authority, method, path and protocol, status, how the transaction ended, byte and event counts, timings, the reject reason, and the kernel half of the identity.
+Everything else the processor measured goes under `gateway.`: the transaction id, authority, method, path and protocol, status, how the transaction ended, byte and event counts, timings, the reject reason, and the kernel half of the identity. `gateway.headers_only` is `true` on a transaction whose route sent no bodies, however it ended (denied, shed, aborted or `headers_only`).
 
 Each export carries three resource attributes: `service.name` (`sandbox-egress-gateway`), `k8s.node.name` (from `NODE_NAME`) and `account`, the tenant, from `ACCOUNT_ID`. The backend's ingester keys records on `account` (SUB-9954).
 

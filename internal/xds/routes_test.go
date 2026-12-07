@@ -413,19 +413,39 @@ func TestStreamAllStreamsEveryRoute(t *testing.T) {
 	}
 }
 
+// A wildcard pattern is written once with up to two trailing dots, so a long one still fits.
+func TestALongWildcardPolicyHostFits(t *testing.T) {
+	entry := strings.Repeat("x*", 120) + ".example.com" // 252 characters
+	p, ok := policyHost(entry)
+	if !ok {
+		t.Fatalf("%q does not fit", entry)
+	}
+	re := regexp.MustCompile(`^(?:` + authorityRegex(p) + `)$`)
+	for host, want := range map[string]bool{"xayx.example.com": false, strings.Repeat("x", 120) + ".example.com": true,
+		strings.Repeat("x", 120) + ".example.com.": true, strings.Repeat("x", 120) + ".example.com..:443": true, strings.Repeat("x", 120) + ".example.com...": false} {
+		if got := re.MatchString(host); got != want {
+			t.Errorf("%s: match %v, want %v", host, got, want)
+		}
+	}
+	// Negative control: the pattern written twice, once per trailing-dot form, does not fit.
+	if fits(authorityRegex(hostPattern{nodot: p.twoDots, dot: p.twoDots + `\.`})) {
+		t.Fatal("the duplicated form fits too; the test shows nothing")
+	}
+}
+
 func TestHostsThatDoNotFitAreNeverRendered(t *testing.T) {
 	long := strings.Repeat("a", maxHost-len(".com")) + ".com"
 	if _, ok, err := ruleMatchers(capture.Rule{Host: long}); !ok || err != nil {
 		t.Fatalf("a 253-character host is a valid name: %v %v", ok, err)
 	}
-	stars := strings.Repeat("x*", 120) + ".example.com" // 252 characters
+	stars := strings.Repeat("x*", 125) + "." + long // over the DNS limit
 	for _, r := range []capture.Rule{{Host: "a" + long}, {HostSuffix: "a" + long}} {
 		if _, _, err := ruleMatchers(r); !errors.Is(err, errTooBig) {
 			t.Fatalf("%+v: err %v, want errTooBig", r, err)
 		}
 	}
 	if _, ok := policyHost(stars); ok {
-		t.Fatal("a 120-star pattern was rendered")
+		t.Fatal("a pattern over the DNS limit was rendered")
 	}
 	other := request{"https", "example.org", "/"}
 	// A full rule that cannot be expressed streams everything; a headers rule is left out.

@@ -221,7 +221,7 @@
                   "name": ":authority",
                   "stringMatch": {
                     "safeRegex": {
-                      "regex": "(?i)(?:[^:]*\\.openai\\.azure\\.com\\.?|[^:]*\\.openai\\.azure\\.com\\.\\.)(?::[^:]*)?"
+                      "regex": "(?i)(?:[^:]*\\.openai\\.azure\\.com\\.{0,2})(?::[^:]*)?"
                     }
                   }
                 }

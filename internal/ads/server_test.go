@@ -761,3 +761,46 @@ func TestRoutesArePushedBeforeListeners(t *testing.T) {
 		t.Fatal("the listener change was not pushed")
 	}
 }
+
+// A reconnect holding only some route configurations has not accepted the whole set.
+func TestAPartialRouteReconnectIsNotAcceptedUntilEveryRouteIsHeld(t *testing.T) {
+	r := newRig(t, MinterConfig{})
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "a"), routes("egress_http", "a")); err != nil {
+		t.Fatal(err)
+	}
+	e := r.connect(t)
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_tls", "egress_http"}})
+	held := map[string]string{}
+	for _, res := range e.next(RouteTypeURL, time.Second).GetResources() {
+		held[res.GetName()] = res.GetVersion()
+	}
+	current, _, _, _ := r.srv.RouteVersion()
+	// A restarted node controller; Envoy comes back holding egress_tls only.
+	r2 := newRig(t, MinterConfig{})
+	if _, err := r2.srv.SetRoutes(routes("egress_tls", "a"), routes("egress_http", "a")); err != nil {
+		t.Fatal(err)
+	}
+	e2 := r2.connect(t)
+	e2.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_tls"},
+		InitialResourceVersions: map[string]string{"egress_tls": held["egress_tls"]}})
+	time.Sleep(200 * time.Millisecond)
+	if _, acked, _, _ := r2.srv.RouteVersion(); acked != "" {
+		t.Fatalf("acked %q holding only egress_tls", acked)
+	}
+	// Once egress_http is subscribed, sent and ACKed, the set is accepted.
+	e2.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_http"}})
+	resp := e2.next(RouteTypeURL, time.Second)
+	if resp == nil || !slices.Equal(names(resp.GetResources()), []string{"egress_http"}) {
+		t.Fatalf("push = %v", resp)
+	}
+	e2.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResponseNonce: resp.GetNonce()})
+	waitFor(t, func() bool { _, acked, _, _ := r2.srv.RouteVersion(); return acked == current })
+	// Negative control: a reconnect holding both is accepted with nothing sent.
+	r3 := newRig(t, MinterConfig{})
+	if _, err := r3.srv.SetRoutes(routes("egress_tls", "a"), routes("egress_http", "a")); err != nil {
+		t.Fatal(err)
+	}
+	e3 := r3.connect(t)
+	e3.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_tls", "egress_http"}, InitialResourceVersions: held})
+	waitFor(t, func() bool { _, acked, _, _ := r3.srv.RouteVersion(); return acked == current })
+}

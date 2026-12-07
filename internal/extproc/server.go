@@ -800,8 +800,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 	case *extprocv3.ProcessingRequest_ResponseHeaders:
 		h := headerMap(v.ResponseHeaders.GetHeaders())
 		t.rec.Status = h[":status"]
-		// Envoy asks upstream for identity; a provider that compresses anyway leaves the
-		// processor blind to the body, so record it.
+		// Streamed routes ask upstream for identity (headers-only ones keep the client's); a compressed body is recorded.
 		if ce := h["content-encoding"]; ce != "" && ce != "identity" {
 			t.rec.ContentEncoding = ce
 		}

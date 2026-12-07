@@ -436,7 +436,7 @@ func (st *stream) push(typeURL string) error {
 	if len(resp.Resources) == 0 && len(resp.RemovedResources) == 0 {
 		// A reconnecting Envoy that already holds every current resource has
 		// accepted them; nothing is sent, so no ACK will come.
-		if ss.held {
+		if ss.held && holdsAll(ss.versions, current) {
 			ss.held = false
 			s.mu.Lock()
 			if k.version == version {
@@ -461,6 +461,16 @@ func (st *stream) push(typeURL string) error {
 	ss.nonces[resp.GetNonce()] = version
 	k.pushes.Add(1)
 	return nil
+}
+
+// holdsAll reports whether held has every resource of current at its version.
+func holdsAll(held map[string]string, current map[string]*discoveryv3.Resource) bool {
+	for name, r := range current {
+		if held[name] != r.GetVersion() {
+			return false
+		}
+	}
+	return true
 }
 
 // onSecretRequest answers every name asked for. Names Envoy already holds
