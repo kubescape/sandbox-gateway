@@ -1,0 +1,591 @@
+{
+  "capture-config-unknown": {
+    "name": "egress_tls",
+    "virtualHosts": [
+      {
+        "name": "all",
+        "domains": [
+          "*"
+        ],
+        "routes": [
+          {
+            "match": {
+              "prefix": "/"
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "responseHeadersToRemove": [
+      "alt-svc"
+    ],
+    "requestHeadersToRemove": [
+      "x-envoy-external-address"
+    ]
+  },
+  "default-full": {
+    "name": "egress_tls",
+    "virtualHosts": [
+      {
+        "name": "all",
+        "domains": [
+          "*"
+        ],
+        "routes": [
+          {
+            "match": {
+              "prefix": "/"
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "responseHeadersToRemove": [
+      "alt-svc"
+    ],
+    "requestHeadersToRemove": [
+      "x-envoy-external-address"
+    ]
+  },
+  "empty-config": {
+    "name": "egress_tls",
+    "virtualHosts": [
+      {
+        "name": "all",
+        "domains": [
+          "*"
+        ],
+        "routes": [
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/"
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "responseHeadersToRemove": [
+      "alt-svc"
+    ],
+    "requestHeadersToRemove": [
+      "x-envoy-external-address"
+    ]
+  },
+  "policy-model-rule-with-hosts": {
+    "name": "egress_tls",
+    "virtualHosts": [
+      {
+        "name": "all",
+        "domains": [
+          "*"
+        ],
+        "routes": [
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:api\\.openai\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:[^:]*\\.openai\\.azure\\.com\\.{0,2})(?::[^:]*)?"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/"
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "responseHeadersToRemove": [
+      "alt-svc"
+    ],
+    "requestHeadersToRemove": [
+      "x-envoy-external-address"
+    ]
+  },
+  "policy-model-rule-without-host": {
+    "name": "egress_tls",
+    "virtualHosts": [
+      {
+        "name": "all",
+        "domains": [
+          "*"
+        ],
+        "routes": [
+          {
+            "match": {
+              "prefix": "/"
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "responseHeadersToRemove": [
+      "alt-svc"
+    ],
+    "requestHeadersToRemove": [
+      "x-envoy-external-address"
+    ]
+  },
+  "rule-matching-everything": {
+    "name": "egress_tls",
+    "virtualHosts": [
+      {
+        "name": "all",
+        "domains": [
+          "*"
+        ],
+        "routes": [
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:(?:[^:]*\\.)?a\\.example\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/"
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "responseHeadersToRemove": [
+      "alt-svc"
+    ],
+    "requestHeadersToRemove": [
+      "x-envoy-external-address"
+    ]
+  },
+  "rules-mixed": {
+    "name": "egress_tls",
+    "virtualHosts": [
+      {
+        "name": "all",
+        "domains": [
+          "*"
+        ],
+        "routes": [
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:api\\.[^:]*[^:.]\\.?|api\\.(?:[^:]*\\.)?\\.)(?::[^:]*)?"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:(?:[^:]*\\.)?api\\.example\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":scheme",
+                  "stringMatch": {
+                    "exact": "https",
+                    "ignoreCase": true
+                  }
+                },
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:[^:]*\\.openai\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
+                },
+                {
+                  "name": ":path",
+                  "stringMatch": {
+                    "contains": "/v1/"
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/"
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "responseHeadersToRemove": [
+      "alt-svc"
+    ],
+    "requestHeadersToRemove": [
+      "x-envoy-external-address"
+    ]
+  }
+}

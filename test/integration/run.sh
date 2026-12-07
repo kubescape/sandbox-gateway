@@ -16,7 +16,10 @@
 # renewal; a node controller restart under a live connection; a node controller outage; a
 # change of root; and the name cap. Under overload the health listener still answers, Envoy
 # sheds requests, a pod over its request limit gets the provider's overload error, and the
-# node status says overloaded.
+# node status says overloaded. Last, the body mode per route: a capture config change
+# reaches Envoy over RDS and a live stream survives it, while a changed chain cuts one; a
+# headers-only route sends the processor no body and does not ask for identity; and the
+# capture config's first match holds where Envoy's domain precedence would differ.
 #
 # Protocol detection, in both modes: a request line over 8 KiB reaches the HTTP chain, a split
 # ClientHello gets its leaf, a mixed-case SNI gets one lowercase leaf. With the module only
@@ -45,7 +48,8 @@ cleanup() {
 trap cleanup EXIT
 
 ./make-envoy-config.sh
-mkdir -p generated
+mkdir -p generated/capture
+rm -f generated/capture/config.json # no capture config at start: every route streams
 "${COMPOSE[@]}" build
 
 if [ "${SDK:-}" = 1 ]; then
@@ -469,11 +473,14 @@ until_stats '"overloaded":false'
 # 200, and the node is overloaded only for a node-limit shed. The stub table makes both
 # clients one pod.
 shed() {
+  slow_seen=$("${COMPOSE[@]}" logs --no-color --no-log-prefix mock-anthropic | grep -c '"model":"slow"' || true)
   PROCESSOR_LIMIT="--$1=1" "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
   for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
   "${COMPOSE[@]}" run --rm -T --no-deps client-other httpget -timeout 30s -host api.anthropic.com \
     -post '{"model":"slow","stream":true,"max_tokens":8,"messages":[]}' http://envoy:18443/v1/messages > generated/slow.txt 2>&1 &
   slow=$!
+  # The slow request must hold the slot first; it reaches the mock once admitted.
+  for _ in $(seq 1 20); do "${COMPOSE[@]}" logs --no-color --no-log-prefix mock-anthropic | grep -c '"model":"slow"' | grep -qx "$(( slow_seen + 1 ))" && break; sleep 0.5; done
   "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
     --expect-status 529 --wait 8s | tee generated/shed.json
   grep -q '"status":529,.*overloaded_error' generated/shed.json
@@ -493,6 +500,106 @@ shed max-pod-requests pod_limit false
 echo "--- over the node's request limit requests are shed, and the node is overloaded"
 shed max-node-requests node_limit true
 "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+
+echo "--- body mode per route: a capture config change is an RDS update, and a live stream survives it"
+# Prints the value of one Envoy counter.
+counter() { envoystat "$1" | sed -E 's/^[0-9]{3} //' | grep -E "^$1: " | awk '{print $2}' | tail -1 || true; }
+until_stats '"routes":\{"acked":"[0-9a-f]+"'
+# The processor declares it needs only the bodies the policies show; until then every route streams.
+until_stats '"processor_bodies":"per-route"'
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --model slow --wait 0 > generated/rds-live.json 2>&1 &
+live=$!
+sleep 2
+modified=$(counter listener_manager.listener_modified)
+in_place=$(counter listener_manager.listener_in_place_updated)
+rds=$(counter http.egress_tls.rds.egress_tls.update_success)
+echo "before: listener_modified=$modified in_place_updated=$in_place rds_update_success=$rds"
+# api. is full and api.anthropic.com only headers: the first rule wins. Envoy's domain
+# precedence would pick the exact name. A 253-character host needs the bootstrap's RE2 limit.
+long="$(printf 'a%.0s' $(seq 1 249)).com"
+printf '{"defaultLevel":"headers","rules":[{"hostPrefix":"api.","level":"full"},{"host":"api.anthropic.com","level":"headers"},{"host":"%s","level":"full"}]}\n' "$long" > generated/capture/.config.json
+mv generated/capture/.config.json generated/capture/config.json
+for _ in $(seq 1 30); do [ "$(counter http.egress_tls.rds.egress_tls.update_success)" -gt "$rds" ] && break; sleep 1; done
+# The update must land while the stream is still open.
+mid_rds=$(counter http.egress_tls.rds.egress_tls.update_success)
+kill -0 "$live" 2>/dev/null || { echo "FAIL: the stream ended before the route update landed"; exit 1; }
+echo "mid-stream: rds_update_success=$mid_rds, stream still open"
+[ "$mid_rds" -gt "$rds" ]
+wait "$live"
+cat generated/rds-live.json
+grep -q '"stop_reason":"end_turn"' generated/rds-live.json
+after_modified=$(counter listener_manager.listener_modified)
+after_in_place=$(counter listener_manager.listener_in_place_updated)
+after_rds=$(counter http.egress_tls.rds.egress_tls.update_success)
+echo "after:  listener_modified=$after_modified in_place_updated=$after_in_place rds_update_success=$after_rds"
+[ "$after_rds" -gt "$rds" ] && [ "$after_modified" = "$modified" ] && [ "$after_in_place" = "$in_place" ]
+ncstats | grep -Eo '"routes":\{[^}]*\}' | tee generated/routes-stats.txt
+if grep -Eq '"rejected":"[0-9a-f]+' generated/routes-stats.txt; then
+  echo "FAIL: Envoy rejected the routes"; exit 1
+fi
+
+echo "--- a headers-only route sends the processor no body and keeps the client's accept-encoding"
+"${COMPOSE[@]}" run --rm -T --no-deps client-other httpget -timeout 10s \
+  -post '{"model":"headers-only","stream":true,"max_tokens":8,"messages":[]}' http://envoy:18443/v1/messages 2>&1 | result | tee generated/headers-only.txt
+grep -q '^200 ' generated/headers-only.txt
+sleep 1
+"${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"envoy:18443"' | tail -1 | tee generated/headers-only-record.json
+grep -q '"headers_only":true' generated/headers-only-record.json
+grep -q '"request_bytes":0' generated/headers-only-record.json
+grep -q '"response_chunks":0' generated/headers-only-record.json
+"${COMPOSE[@]}" logs --no-color --no-log-prefix mock-anthropic | grep '"model":"headers-only"' | tail -1 | tee generated/headers-only-upstream.json
+grep -q '"accept_encoding":"gzip"' generated/headers-only-upstream.json
+# Negative control: the first rule streams api.anthropic.com, so its body reaches the
+# processor and identity is asked for.
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --model streamed-route --wait 0 | grep -q '"stop_reason":"end_turn"'
+sleep 1
+"${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"api.anthropic.com"' | tail -1 | tee generated/streamed-record.json
+if grep -q '"headers_only":true' generated/streamed-record.json; then
+  echo "FAIL: the api. rule comes first and must stream"; exit 1
+fi
+grep -Eq '"request_bytes":[1-9]' generated/streamed-record.json
+grep -Eq '"sse_events":[1-9]' generated/streamed-record.json
+"${COMPOSE[@]}" logs --no-color --no-log-prefix mock-anthropic | grep '"model":"streamed-route"' | tail -1 | tee generated/streamed-upstream.json
+grep -q '"accept_encoding":"identity"' generated/streamed-upstream.json
+
+echo "--- a headers-only route waits for a slow header answer (ext_proc message_timeout)"
+PROCESSOR_DELAY=--fault-delay-request-headers=1s "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
+"${COMPOSE[@]}" run --rm -T --no-deps client-other httpget -timeout 15s \
+  -post '{"model":"slow-headers","stream":true,"max_tokens":8,"messages":[]}' http://envoy:18443/v1/messages 2>&1 | result | tee generated/slow-headers.txt
+"${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
+grep -q '^200 ' generated/slow-headers.txt
+
+echo "--- a capped request holds its slot on a headers-only route until its response ends"
+# With every route headers-only, the slow request and the probe both run without bodies.
+rds=$(counter http.egress_tls.rds.egress_tls.update_success)
+printf '{"defaultLevel":"headers"}\n' > generated/capture/.config.json
+mv generated/capture/.config.json generated/capture/config.json
+for _ in $(seq 1 30); do [ "$(counter http.egress_tls.rds.egress_tls.update_success)" -gt "$rds" ] && break; sleep 1; done
+[ "$(counter http.egress_tls.rds.egress_tls.update_success)" -gt "$rds" ]
+shed max-node-requests node_limit true
+# The slow request's record: no body seen, ended at the end of its response.
+"${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"downstream":"172.30.0.22' | grep '"status":"200"' | tail -1 | tee generated/headers-only-slow.json
+grep -q '"headers_only":true' generated/headers-only-slow.json
+grep -q '"ended":"headers_only"' generated/headers-only-slow.json
+"${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
+
+echo "--- negative control: a changed chain cuts a live stream"
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --model slow --wait 0 > generated/chain-live.json 2>&1 &
+live=$!
+sleep 2
+in_place=$(counter listener_manager.listener_in_place_updated)
+NC_TLS_CONNECT_TIMEOUT=4s "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+if wait "$live"; then
+  cat generated/chain-live.json
+  echo "FAIL: the stream survived a chain change, so the check above proves nothing"; exit 1
+fi
+cat generated/chain-live.json
+for _ in $(seq 1 10); do [ "$(counter listener_manager.listener_in_place_updated)" -gt "$in_place" ] && break; sleep 1; done
+echo "in_place_updated: $in_place -> $(counter listener_manager.listener_in_place_updated)"
+[ "$(counter listener_manager.listener_in_place_updated)" -gt "$in_place" ]
 
 echo "--- envoy access log"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"access"' | tail -1

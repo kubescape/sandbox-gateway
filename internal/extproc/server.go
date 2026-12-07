@@ -30,6 +30,7 @@ import (
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -66,6 +67,19 @@ const (
 	DefaultMaxEvaluatorCalls = 64
 	// callbackBudget bounds DenyResponse and StreamError (decision 12).
 	callbackBudget = 200 * time.Millisecond
+	// MessageTimeout is Envoy's bound on an answer to headers on a headers-only route (ext_proc message_timeout).
+	MessageTimeout = 15 * time.Second
+)
+
+// HeaderAnswerBudget is the longest an answer to request headers can take: a lookup, a DNS lookup, two evaluator calls and a deny.
+func HeaderAnswerBudget(chunkBudget time.Duration) time.Duration {
+	if chunkBudget <= 0 {
+		chunkBudget = DefaultChunkBudget
+	}
+	return lookup.Timeout + resolveTimeout + 2*chunkBudget + callbackBudget
+}
+
+const (
 
 	// RuleEvaluatorTimeout is the rule on a request the evaluator could not
 	// decide: a call stalled, panicked or found no free slot after evaluation
@@ -79,8 +93,9 @@ const (
 
 // Faults are test-only behaviours for the hostile tests.
 type Faults struct {
-	StallAfterChunks    int // stop answering after this many response body chunks; 0 = off
-	EarlyEOSAfterEvents int // end the response after this many SSE events with synthetic terminal events; 0 = off
+	StallAfterChunks    int           // stop answering after this many response body chunks; 0 = off
+	EarlyEOSAfterEvents int           // end the response after this many SSE events with synthetic terminal events; 0 = off
+	DelayRequestHeaders time.Duration // wait this long before answering request headers; 0 = off
 }
 
 // Config configures the processor.
@@ -229,7 +244,9 @@ type Record struct {
 	WatchdogFired     bool     `json:"watchdog_fired,omitempty"`
 	WebSocket         *WSStats `json:"websocket,omitempty"`
 	ObservabilityMode bool     `json:"observability_mode,omitempty"`
-	Ended             string   `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
+	// HeadersOnly: the route sends no body, so the request is decided at its headers.
+	HeadersOnly bool   `json:"headers_only,omitempty"`
+	Ended       string `json:"ended"` // eos | trailers | headers_only | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
 }
 
 // Verdict is the evaluator's verdict as the record carries it.
@@ -327,6 +344,7 @@ type txn struct {
 	sections           []plugin.PolicySection
 	in                 input // the decision table's input, set by the policy stage
 	headers            http.Header
+	bodyUnsent         bool              // the request has a body Envoy does not send on this route
 	eval               *evaluation       // nil when the request is not being evaluated
 	capture            *capture.Recorder // nil when nothing is recorded
 	held               []byte            // the newest request chunk, not forwarded until the verdict
@@ -475,7 +493,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	for {
 		req, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			emit("stream_closed")
+			emit(t.closedHow())
 			return nil
 		}
 		if err != nil {
@@ -506,6 +524,14 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			emit(t.rec.Ended)
 		}
 	}
+}
+
+// closedHow names a stream Envoy closed: on a headers-only route the processor cannot tell a finished response from an abort.
+func (t *txn) closedHow() string {
+	if t.rec.HeadersOnly && t.rec.Status != "" {
+		return "headers_only"
+	}
+	return "stream_closed"
 }
 
 // identify finds who sent the request, from the kernel table and node-agent's
@@ -610,6 +636,9 @@ func identityFields(id *Identity) map[string]any {
 func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn, req *extprocv3.ProcessingRequest) (*extprocv3.ProcessingResponse, error) {
 	switch v := req.Request.(type) {
 	case *extprocv3.ProcessingRequest_RequestHeaders:
+		if d := s.cfg.Faults.DelayRequestHeaders; d > 0 {
+			time.Sleep(d)
+		}
 		h := headerMap(v.RequestHeaders.GetHeaders())
 		t.rec.TransactionID = h["x-request-id"]
 		t.rec.Authority = h[":authority"]
@@ -625,6 +654,8 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if strings.EqualFold(h["upgrade"], "websocket") {
 			t.rec.WebSocket = &WSStats{}
 		}
+		// Only the first message carries it; a route Envoy runs headers-only sends NONE.
+		t.rec.HeadersOnly = req.GetProtocolConfig() != nil && req.GetProtocolConfig().GetRequestBodyMode() == extprocfilterv3.ProcessingMode_NONE
 		var sni, destination string
 		if a := req.GetAttributes()["envoy.filters.http.ext_proc"]; a != nil {
 			f := a.GetFields()
@@ -678,10 +709,11 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if s.cfg.Evaluator == nil {
 			return resp, nil
 		}
-		// A request with no body, and a WebSocket upgrade, are decided here.
-		// The client sets the upgrade header, so it must not be a way around
-		// the evaluator: Classify gets an empty body and frames are never fed.
-		noBody := v.RequestHeaders.GetEndOfStream() || t.rec.WebSocket != nil
+		// A request with no body, a WebSocket upgrade, and a headers-only route are decided here.
+		// The client sets the upgrade header, so it must not be a way around the evaluator:
+		// Classify gets an empty body and frames are never fed.
+		noBody := v.RequestHeaders.GetEndOfStream() || t.rec.WebSocket != nil || t.rec.HeadersOnly
+		t.bodyUnsent = t.rec.HeadersOnly && !v.RequestHeaders.GetEndOfStream() && t.rec.WebSocket == nil
 		if blocked := s.startEvaluation(t, noBody); blocked != nil {
 			return blocked, nil
 		}
@@ -768,8 +800,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 	case *extprocv3.ProcessingRequest_ResponseHeaders:
 		h := headerMap(v.ResponseHeaders.GetHeaders())
 		t.rec.Status = h[":status"]
-		// Envoy asks upstream for identity; a provider that compresses anyway leaves the
-		// processor blind to the body, so record it.
+		// Streamed routes ask upstream for identity (headers-only ones keep the client's); a compressed body is recorded.
 		if ce := h["content-encoding"]; ce != "" && ce != "identity" {
 			t.rec.ContentEncoding = ce
 		}

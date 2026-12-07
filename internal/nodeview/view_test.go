@@ -99,6 +99,33 @@ func TestOnlySelectedPodsAreListed(t *testing.T) {
 	}
 }
 
+// Only the http sections of policies selecting a pod on this node are kept.
+func TestHTTPSectionsOfPoliciesOnTheNode(t *testing.T) {
+	withRule := func(u *unstructured.Unstructured, rule string) *unstructured.Unstructured {
+		_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"name": rule, "action": "deny",
+			"target": map[string]any{"llm": map[string]any{"model": []any{"x"}}}}}, "spec", "http", "rules")
+		return u
+	}
+	snap := build("node-a",
+		us(pod("team", "a", "node-a", "10.0.0.1", map[string]any{"app": "a"}),
+			pod("team", "far", "node-b", "10.0.0.9", map[string]any{"app": "far"})),
+		us(namespace("team", nil)),
+		us(withRule(nsPolicy("team", "zz", map[string]any{"app": "a"}, "enforce", true), "second"),
+			withRule(nsPolicy("team", "aa", map[string]any{"app": "a"}, "enforce", true), "first"),
+			// Negative controls: a policy for a pod on another node, and one in mode off.
+			withRule(nsPolicy("team", "elsewhere", map[string]any{"app": "far"}, "enforce", true), "elsewhere"),
+			withRule(nsPolicy("team", "off", map[string]any{"app": "a"}, "off", true), "off")))
+	var rules []string
+	for _, s := range snap.HTTP {
+		for _, r := range s.Rules {
+			rules = append(rules, r.Name)
+		}
+	}
+	if !reflect.DeepEqual(rules, []string{"first", "second"}) {
+		t.Fatalf("rules = %v, want the two policies on the node, in name order", rules)
+	}
+}
+
 func TestWhatAppliesToNothing(t *testing.T) {
 	on := map[string]any{"app": "a"}
 	cases := []struct {

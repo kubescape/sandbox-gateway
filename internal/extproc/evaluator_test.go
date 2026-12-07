@@ -10,10 +10,13 @@ import (
 	"testing"
 	"time"
 
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
 
 const testBudget = 200 * time.Millisecond
@@ -179,6 +182,60 @@ func TestWebSocketUpgradeDecidedOnHeaders(t *testing.T) {
 	}
 	if c, e, _, _ := h.eval.counts(); c != 1 || e != 1 || h.eval.body() != "" {
 		t.Fatalf("classify %d, evaluate %d, fed %q", c, e, h.eval.body())
+	}
+}
+
+// A headers-only route never sends the body, so the request is decided at its headers.
+func TestAHeadersOnlyRouteIsDecidedAtTheHeaders(t *testing.T) {
+	headers := func(st extprocv3.ExternalProcessor_ProcessClient, pc *extprocv3.ProtocolConfiguration) {
+		t.Helper()
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource), ProtocolConfig: pc,
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com")}}}))
+	}
+	st, h := start(t, Config{Evaluator: enforceDeny()})
+	headers(st, &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE, ResponseBodyMode: extprocfilterv3.ProcessingMode_NONE})
+	if r := recv(t, st); !is403(r) {
+		t.Fatalf("want a 403 at the headers, got %v", r)
+	}
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; !rec.HeadersOnly || rec.Ended != "denied" {
+		t.Fatalf("record: %+v", rec)
+	}
+	if c, e, _, _ := h.eval.counts(); c != 1 || e != 1 || h.eval.body() != "" {
+		t.Fatalf("classify %d, evaluate %d, fed %q", c, e, h.eval.body())
+	}
+
+	// Classify reads an error, not an empty body, so a model rule fails closed.
+	readErr := func(eos bool) error {
+		t.Helper()
+		ev := allowAll()
+		got := make(chan error, 1)
+		ev.classifyHook = func(body io.Reader) { _, err := body.Read(make([]byte, 1)); got <- err }
+		st, _ := start(t, Config{Evaluator: ev})
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+			ProtocolConfig: &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE},
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: eos,
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com")}}}))
+		recv(t, st)
+		return <-got
+	}
+	if err := readErr(false); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("Classify read %v, want the unsent-body error", err)
+	}
+	// Negative control: a request with no body reads a plain end of body.
+	if err := readErr(true); !errors.Is(err, io.EOF) {
+		t.Fatalf("a request with no body read %v", err)
+	}
+
+	// Negative control: a streamed route waits for the body before deciding.
+	st, h = start(t, Config{Evaluator: enforceDeny()})
+	headers(st, &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_FULL_DUPLEX_STREAMED})
+	if r := recv(t, st); r.GetRequestHeaders() == nil {
+		t.Fatalf("a streamed request was decided before its body: %v", r)
+	}
+	if _, e, _, _ := h.eval.counts(); e != 0 {
+		t.Fatalf("evaluated %d times before the body", e)
 	}
 }
 
@@ -625,5 +682,40 @@ func TestDenyVerdictKeptWhenDenyResponseSaturated(t *testing.T) {
 	must(t, st.CloseSend())
 	if rec := h.waitRecords(t, 1)[0]; rec.Ended != "denied" || rec.Degraded || rec.Verdict.Rule != fakeRuleID {
 		t.Fatalf("record: %+v", rec)
+	}
+}
+
+// A headers-only record says so: the model is not unreadable, and a closed stream is not an abort.
+func TestAHeadersOnlyRecordSaysHeadersOnly(t *testing.T) {
+	run := func(pc *extprocv3.ProtocolConfiguration, kv ...string) Record {
+		t.Helper()
+		st, h := start(t, Config{Evaluator: evaluator.New(providers.Registry{})})
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource), ProtocolConfig: pc,
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(append([]string{":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com"}, kv...)...)}}}))
+		recv(t, st)
+		if pc != nil {
+			must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HttpHeaders{Headers: hdrs(":status", "200", "content-type", "text/event-stream")}}}))
+			recv(t, st)
+		}
+		must(t, st.CloseSend())
+		return h.waitRecords(t, 1)[0]
+	}
+	rec := run(&extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE, ResponseBodyMode: extprocfilterv3.ProcessingMode_NONE})
+	if !rec.HeadersOnly || rec.ModelUnreadable || rec.Ended != "headers_only" || rec.Provider != "anthropic" {
+		t.Fatalf("record: headers_only %v, model_unreadable %v, ended %q, provider %q", rec.HeadersOnly, rec.ModelUnreadable, rec.Ended, rec.Provider)
+	}
+	// Negative controls: an encoded body is unreadable, and a stream closed before any response is a plain close.
+	st, h := start(t, Config{Evaluator: evaluator.New(providers.Registry{})})
+	sendHeaders(t, st, "content-encoding", "gzip")
+	sendBody(t, st, "x", true)
+	recv(t, st)
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; !rec.ModelUnreadable || rec.HeadersOnly {
+		t.Fatalf("encoded body record: model_unreadable %v, headers_only %v", rec.ModelUnreadable, rec.HeadersOnly)
+	}
+	if rec := run(nil); rec.Ended != "stream_closed" {
+		t.Fatalf("a stream closed before any response ended %q", rec.Ended)
 	}
 }

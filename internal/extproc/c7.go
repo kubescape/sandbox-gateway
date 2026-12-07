@@ -73,6 +73,9 @@ func (r Record) C7() record.Record {
 	if r.HostUnverified {
 		g["host_unverified"] = true
 	}
+	if r.HeadersOnly {
+		g["headers_only"] = true
+	}
 	if id := r.Identity; id != nil {
 		g["binding_id"] = int(id.BindingID)
 		g["cgroup_id"] = int64(id.CgroupID) //nolint:gosec // an id, carried as is

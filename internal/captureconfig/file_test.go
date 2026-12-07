@@ -99,6 +99,35 @@ func TestWatcherReloads(t *testing.T) {
 	}
 }
 
+// The node controller watches with OnChange only; it fires once per change.
+func TestWatcherOnChangeFiresOncePerChange(t *testing.T) {
+	var mu sync.Mutex
+	var got []capture.Level
+	w := &Watcher{Path: filepath.Join(t.TempDir(), "c.json"), Every: 5 * time.Millisecond, OnChange: func(c capture.Config) {
+		mu.Lock()
+		got = append(got, c.DefaultLevel)
+		mu.Unlock()
+	}}
+	seen := func() []capture.Level { mu.Lock(); defer mu.Unlock(); return append([]capture.Level(nil), got...) }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+	must(t, WriteFile(w.Path, capture.Config{DefaultLevel: capture.LevelFull}))
+	waitFor(t, func() bool { return len(seen()) == 1 })
+	// Negative control: the same config again, and a bad file, call nothing.
+	must(t, WriteFile(w.Path, capture.Config{DefaultLevel: capture.LevelFull}))
+	write(t, w.Path, `{"defaultLevel":"everything"}`)
+	waitFor(t, func() bool { return w.Stats()["failures"].(int64) > 0 })
+	must(t, WriteFile(w.Path, capture.Config{DefaultLevel: capture.LevelHeaders}))
+	waitFor(t, func() bool { return len(seen()) == 2 })
+	if s := seen(); s[0] != capture.LevelFull || s[1] != capture.LevelHeaders {
+		t.Fatalf("OnChange saw %v", s)
+	}
+	if w.Stats()["loaded"] != true {
+		t.Fatalf("stats %v", w.Stats())
+	}
+}
+
 // Readers never see part of a file: each read parses, while the writer keeps replacing it.
 func TestWriteFileIsAtomic(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "capture-config.json")

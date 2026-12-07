@@ -8,11 +8,13 @@ import (
 	"testing"
 	"time"
 
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/record"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
 
 // exactlyOne waits for the first record, then checks no second one follows.
@@ -172,5 +174,43 @@ func TestNoRequestPositionAcrossRestart(t *testing.T) {
 		if got := requestOn(t, h, 9, "HTTP/2"); got != nil {
 			t.Fatalf("%s, HTTP/2: position %v", srv, got)
 		}
+	}
+}
+
+// OTLP consumers can tell a headers-only transaction however it ended.
+func TestC7MarksHeadersOnly(t *testing.T) {
+	noBody := &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE, ResponseBodyMode: extprocfilterv3.ProcessingMode_NONE}
+	send := func(st extprocv3.ExternalProcessor_ProcessClient, pc *extprocv3.ProtocolConfiguration) {
+		t.Helper()
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource), ProtocolConfig: pc,
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com")}}}))
+		recv(t, st)
+	}
+	// Denied at the headers.
+	st, h := start(t, Config{Evaluator: enforceDeny()})
+	send(st, noBody)
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; rec.Ended != "denied" || rec.C7().Gateway["headers_only"] != true {
+		t.Fatalf("denied: ended %q, gateway %v", rec.Ended, rec.C7().Gateway["headers_only"])
+	}
+	// Shed: a second headers-only request over the pod's limit.
+	first, h := start(t, Config{MaxPodRequests: 1, Providers: providers.Registry{}})
+	send(first, noBody)
+	second := h.stream(t)
+	send(second, noBody)
+	must(t, second.CloseSend())
+	rec := h.waitRecords(t, 1)[0]
+	if rec.Ended != "shed" || rec.C7().Gateway["headers_only"] != true {
+		t.Fatalf("shed: ended %q, gateway %v", rec.Ended, rec.C7().Gateway["headers_only"])
+	}
+	// Negative control: a streamed record has no headers_only attribute.
+	st, h = start(t, Config{Evaluator: enforceDeny()})
+	send(st, &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_FULL_DUPLEX_STREAMED})
+	sendBody(t, st, reqBody, true)
+	recv(t, st)
+	must(t, st.CloseSend())
+	if _, ok := h.waitRecords(t, 1)[0].C7().Gateway["headers_only"]; ok {
+		t.Fatal("a streamed record says headers_only")
 	}
 }

@@ -7,17 +7,17 @@ scope: repo
 
 # Node controller
 
-The node controller is the gateway's control process on one node. It serves Envoy its listeners and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`.
+The node controller is the gateway's control process on one node. It serves Envoy its listeners, the routes of its two HTTP chains and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the listeners and routes are built by `internal/xds`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`.
 
 The plan the node controller was built from is `docs/superpowers/plans/2026-11-24-node-controller.md`.
 
 ## What runs where
 
-Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds the clusters, the ADS config, the stats and memory settings, the overload manager and the admin socket. The listeners and the leaves come from the node controller.
+Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds the clusters, the ADS config, the stats and memory settings, the overload manager and the admin socket. The listeners, the routes and the leaves come from the node controller.
 
 | Socket | Served by | Used by | For |
 |---|---|---|---|
-| `/run/kubescape-sandbox/xds.sock` | node controller (gRPC) | Envoy | delta ADS: listeners and leaf certificates on one stream |
+| `/run/kubescape-sandbox/xds.sock` | node controller (gRPC) | Envoy | delta ADS: listeners, routes and leaf certificates on one stream |
 | `/run/kubescape-sandbox/gateway.sock` | node controller (HTTP) | Envoy | `GET /healthz/certs` for the health listener |
 | `/run/kubescape-sandbox/processor-health.sock` | processor (HTTP) | Envoy | `GET /healthz/processor` for the health listener |
 | `/run/kubescape-sandbox/extproc.sock` | processor | Envoy | `ext_proc` |
@@ -29,9 +29,10 @@ Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0
 
 ## Envoy bootstrap
 
-- `ads_config` is `DELTA_GRPC` to the `xds` cluster, and `lds_config` is `ads: {}`. Listeners and secrets share the one stream. With a per-secret `api_config_source` Envoy opened one gRPC stream per secret, capped by the cluster's `max_requests`, and new names hung at 1,023.
+- `ads_config` is `DELTA_GRPC` to the `xds` cluster, and `lds_config` is `ads: {}`. Listeners, routes and secrets share the one stream. With a per-secret `api_config_source` Envoy opened one gRPC stream per secret, capped by the cluster's `max_requests`, and new names hung at 1,023.
 - `node.id` and `node.cluster` are set. Without them Envoy 1.40.2 passes `--mode validate` and then aborts on the first handshake.
 - A `stats_matcher` excludes `^sds\..*` and `.*on_demand_secret\.ssl\.certificate\..*`. Per-name stats cost about 9 KiB a name and nothing reads them. The certificate time on the health listener comes from the node controller, not from Envoy stats.
+- `layered_runtime` raises `re2.max_program_size.error_level` to 2048, and keeps an admin layer. The routes match capture rule hosts with RE2 regexes, and Envoy refuses one over program size 100 by default. Measured on 1.40.2 with `--mode validate`: `api.anthropic.com` as a rule host gives 64, a 253-character host about 530, and the default limit refused it (`RE2 program size of 532 > max program size of 100`). With the layer the same config validates.
 - `memory_allocator_manager` releases up to 100 MiB of freed memory a second. tcmalloc keeps freed pages otherwise, so memory freed by released names would stay in the pod's RSS.
 - The overload manager watches the heap (`fixed_heap`, read every 250 ms). At 90% of `max_heap_size_bytes` `shrink_heap` gives memory back; at 98% `stop_accepting_requests` answers new requests on the redirect listener with `503 envoy overloaded`. Nothing refuses connections: a refused connection fails the pod's call with no answer at all. See "Overload" below.
 - Envoy must be started with `deploy/envoy/run-envoy.sh`, never with `envoy -c` on the file itself. The script reads the container's memory limit from its cgroup (`memory.max`, or v1 `memory.limit_in_bytes`), writes the bootstrap with `max_heap_size_bytes` at 80% of it (`ENVOY_HEAP_PERCENT`, a whole number from 1 to 99) to `/run/sandbox-gateway/envoy.yaml`, and execs Envoy on that, passing its arguments on. The value in the file is a placeholder: with it, a container limit near or under 1 GiB gets Envoy OOM-killed before overload fires, the probes fail and the gate opens. With no memory limit the script refuses to start unless `ENVOY_MAX_HEAP_BYTES` is set; a value at or over the memory limit is refused too. The Envoy container therefore must have a memory limit. `internal/xds/bootstrap_test.go` runs the script against fake cgroups.
@@ -64,9 +65,10 @@ The TLS chain:
 
 Both HTTP chains share one connection manager (`hcm.yaml`):
 
-- `ext_proc` in `FULL_DUPLEX_STREAMED` mode with `failure_mode_allow: false`, passing `source.address`, `destination.address`, `connection.requested_server_name` and `request.protocol`;
+- `ext_proc` in `FULL_DUPLEX_STREAMED` mode with `failure_mode_allow: false` and `message_timeout: 15s`, passing `source.address`, `destination.address`, `connection.requested_server_name` and `request.protocol`;
+- routes over RDS (`rds`, route configuration `egress_tls` or `egress_http`, on the same ADS stream, `initial_fetch_timeout: 0s`), so a route change replaces no chain; see "Body mode per route";
 - one virtual host for every `Host`; policy runs on the `Host` in the processor;
-- `accept-encoding: identity` on the upstream request, after `ext_proc`, and `alt-svc` removed from responses;
+- `accept-encoding: identity` on the upstream request of a streamed route only, after `ext_proc`, and `alt-svc` removed from responses;
 - the remote address from the socket (`use_remote_address`, `skip_xff_append`), and WebSocket upgrades allowed.
 
 The listener never parses PROXY protocol: the pod writes the first bytes of the connection, and the pod's identity is keyed on the remote address.
@@ -118,13 +120,14 @@ For the Envoy container of the gateway DaemonSet, the chart must set a memory li
 
 ## Reconcile
 
-`internal/controller` rebuilds both listeners when the node view changes and every 30 seconds, and hands them to the ADS server, which pushes only the listeners that changed. Nothing is built before the node view has synced: a listener from half a view would reset pods it does not know yet. Certificates are not part of the loop.
+`internal/controller` rebuilds the routes and both listeners when the node view changes (pods or policy objects), when the capture config changes, and every 30 seconds, and hands them to the ADS server, which pushes only what changed. Changes that land within 100 ms of each other are built once. The routes are set before the listeners, which name them. Nothing is built before the node view has synced: a listener from half a view would reset pods it does not know yet. Certificates are not part of the loop.
 
 ## ADS
 
 `internal/ads.Server` serves the delta Aggregated Discovery Service; the state-of-the-world transport is refused.
 
-- **Listeners.** Each listener has a version, the hash of its encoding. A stream gets the listeners whose version differs from what it holds and `removed_resources` for any it holds that are gone. A reconnecting Envoy sends the versions it holds in `initial_resource_versions`, so nothing it already has is sent again; when it already holds every current listener, that counts as accepted, since no ACK will come. ACKs and NACKs are tracked by nonce; a NACK is logged with its reason and Envoy keeps the last listeners it accepted.
+- **Listeners.** Each listener has a version, the hash of its encoding. A stream gets the listeners whose version differs from what it holds and `removed_resources` for any it holds that are gone. A reconnecting Envoy sends the versions it holds in `initial_resource_versions`, so nothing it already has is sent again; when it already holds every current listener, that counts as accepted, since no ACK will come. For routes, which go only to subscribed names, that holds only once Envoy holds every current route configuration; a reconnect holding `egress_tls` alone is not an acceptance of the set. ACKs and NACKs are tracked by nonce; a NACK is logged with its reason and Envoy keeps the last listeners it accepted.
+- **Routes.** The same, for the route configurations, except that a stream gets only the names Envoy subscribed to (Envoy subscribes when a listener names them over `rds`). A route NACK is tracked apart from a listener NACK (`/stats`, `routes`) and kicks the reconcile loop. Each push pass takes one snapshot of every kind under one lock and pushes routes, then listeners, from it. The reconcile loop sets routes before listeners, so a pushed listener never comes ahead of the routes set before it, and a host that newly needs its body is never briefly headers-only. (Reading each kind on its own let a pass push the old routes and then a listener set a moment later.)
 - **Secrets.** Every name Envoy asks for gets an answer: a leaf, or the name in `removed_resources`, which fails that handshake at once. A refusal is not cached by Envoy; it asks again on the next connection. A stream that ends while a name waits has no one left to answer.
 - **Reconnects.** Names Envoy held on the old stream arrive in `initial_resource_versions`. They are adopted without the rate limit, since they were admitted once. A name whose version is current is not sent again. One held from before a node controller restart is minted again and pushed. Names Envoy was still waiting for are asked again in the subscribe list and go through the normal path. Adoption stops as soon as the stream closes.
 - **Maintenance.** Every minute (`-renew-every`), and at once when the intermediate is replaced, idle names are released and every leaf whose version moved on since it was sent is pushed on each stream. A release is sent under the same lock as the stream's record of what it holds, so a fresh leaf for that name goes out before it or after it, never in between. If a name is released while its leaf is being read or renewed, a leaf minted in that gap is dropped again, so the authority holds only cached names.
@@ -203,7 +206,7 @@ The download:
 - The parsed config is written only when it differs from the last one written, compared field by field, or when the file has gone away; a reordered or re-spaced body, or a change in a field the gateway ignores, writes nothing. It is written to `-capture-config-file` as a temp file in the same directory renamed over the old one, in the form the processor's strict parser reads, without HTML escaping. A result over 1 MiB, which the processor would not read, is refused and counted as a failure.
 - Any failure (a network error, a timeout, a status other than 200, an oversized body, a payload that does not parse, a failed write) leaves the file as it is: the processor keeps recording by the last good config. Nothing switches capture off on failures. Before the first good download there is no file, and the processor records nothing. The file is in an `emptyDir`, so it outlives a node controller restart.
 
-The processor reloads the file when it changes; see the processor doc. Failures are logged and counted on the debug server (`/stats`, `capture_config`: `fetches`, `failures`, `applied`, `last_success_unix`, `last_error`). The node status has no capture config field yet.
+The processor reloads the file when it changes; see the processor doc. The node controller reads the same file back (every 5 seconds) for the routes, so with no download `-capture-config-file` must name the file the processor reads. Failures are logged and counted on the debug server (`/stats`, `capture_config`: `fetches`, `failures`, `applied`, `last_success_unix`, `last_error`). The node status has no capture config field yet.
 
 What the chart needs for the download:
 
@@ -262,12 +265,50 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-report-receiver-url` | | base URL (https) the capture config is downloaded from; empty turns the download off |
 | `-cloud-config` | `/etc/config/clusterData.json` | cluster name and account for the download |
 | `-credentials-dir` | `/etc/credentials` | the cloud secret (`account`, `accessKey`), read on every download |
-| `-capture-config-file` | `/run/sandbox-gateway-capture/config.json` | where the downloaded capture config is written for the processor |
+| `-capture-config-file` | `/run/sandbox-gateway-capture/config.json` | where the downloaded capture config is written for the processor, and read back for the routes |
+| `-stream-all-bodies` | off | stream every request body, whatever the processor declares |
 | `-capture-config-interval` | 5m | how often the capture config is downloaded |
 | `-view-file` | | pods and policy objects from a YAML file, for test stacks; no status object is written |
 | `-debug-addr` | off | `/stats` and `/debug/vars`, no authentication |
 
 Sockets are created with mode 0660. `SANDBOX_GATEWAY_SOCKET_GID` sets their group, so Envoy can connect.
+
+## Body mode per route
+
+`ext_proc` runs `FULL_DUPLEX_STREAMED` on every request in the connection manager, and each route can turn bodies off with `ExtProcPerRoute`: headers sent, bodies `NONE`, request trailers skipped, response trailers sent. The last keeps the ext_proc stream open until the response ends, so a capped request holds its in-flight slot (see below). Only a request whose body the processor needs streams it. `Config.Routes` (`internal/xds/routes.go`) builds the same route list for both chains; only the upstream cluster differs.
+
+Which routes stream:
+
+- With no capture config read yet, one route streams everything, as every request did before.
+- A policy rule that reads the body streams the hosts it names: a rule with an `llm` `model` or `account`, in its target or in one of its exceptions, in a policy object that selects a pod on the node. Rules decided from the host alone (`host`, `destClass`, `llm` `provider` or `region`) read no body. Such a rule with no `host`, or with a host entry the routes cannot express (an invalid or over-long pattern, an IPv6 literal), streams every route, and nothing else is built. Each other host entry gets its own route, matched as the evaluator matches it (a name exactly, or a pattern, which the evaluator matches with up to two trailing dots; the pattern is written once, followed by `\.{0,2}`, so a 252-character pattern with 120 stars still fits).
+- Until the processor says it needs only the bodies the policies show, every route streams. Its health body carries `"bodies":"per-route"` or `"all"`: the built-in rule evaluator (or none) says `per-route`, and a build that registers its own evaluator says `all`, since it may read any body. The node controller asks every 5 seconds (`internal/controller.Bodies`); no answer keeps the last one. `-stream-all-bodies` streams every route whatever the processor says.
+- A capture rule at level `full` streams; `headers` and `none` do not. The default level decides the last route.
+
+Order. The capture config's rules are first match, and Envoy's virtual host domains would reorder them (an exact name beats `*.example.com`, which beats a prefix). So there is one virtual host `*`, and the routes are in the capture config's order, each matching on header matchers: `:scheme` exact (case-insensitive) for `protocol`, an RE2 regex on `:authority` for `host`, `hostPrefix` and `hostSuffix`, and `:path` contains for `pathContains`. The regexes match the host as the capture config normalizes it: case-insensitive, with an optional `:port` and one trailing dot dropped. Streaming more than a rule asks for only costs work, so the routes that just stream come first: an `:authority` with a bracket or two colons (an IPv6 literal, or a value whose host is not cut at one colon), then the policy hosts, then the capture rules in order, then the default. Routes just before the last that have its mode are dropped. A rule host with a colon or a bracket matches no host these routes see and is left out.
+
+Every regex is kept within RE2 program size 1024, half the bootstrap's limit. Its size is estimated from Go's compiled program (measured on 1.40.2: RE2's is Go's plus about 4 for a plain host, up to 1.3 times Go's for many-star patterns). A host longer than 253 characters or a regex over that size cannot be expressed: a `full` capture rule or a policy host like that streams every route, and a `headers` or `none` rule is left out (falling through to a later rule only ever streams more). Envoy refusing a route set anyway (a bootstrap without the raised limit, for one) makes the ADS server kick the loop, which then sets one route that streams everything in place of the refused set (`/stats` `route_fallbacks`). The same fallback covers routes that cannot be built. A route failure never holds back the listeners.
+
+`internal/xds/routes_test.go` checks the order against `capture.Policy.Level` itself: 400 random configs over hosts with ports, trailing dots, case, IPv6 literals and paths with queries, each request routed by an RE2 simulation of Envoy's first match (Go's `regexp` is RE2). A config where Envoy's domain precedence would differ (`hostPrefix: api.` full before `host: api.example.com` headers) streams `api.example.com`; the same rules in Envoy's precedence would not, and the check sees it.
+
+The processor gets `protocol_config` with `request_body_mode: NONE` on a headers-only route and decides the request at its headers (see the processor doc). The record says `headers_only`. On a headers-only route `Classify` reads an error, not an empty body, so a request to a model provider has a model that cannot be read: a deny on a model or account matches it, an allow does not. That covers the seconds after a policy or capture config change before the routes follow (each side reads on its own check): such a request fails closed, and a newly `full` capture host is recorded at headers only.
+
+With bodies `NONE`, Envoy's `message_timeout` (default 200 ms) applies to the processor's answer to the headers, which can take a node-agent lookup (2 s), a DNS lookup (2 s), two evaluator calls (`-chunk-budget`, 3 s each) and a deny answer. The connection manager sets 15 s (`extproc.MessageTimeout`), and the processor refuses to start with a `-chunk-budget` whose sum would exceed it. Measured on 1.40.2 before it was set: with the processor answering the headers after 1 s, a headers-only request got `504`.
+
+### A route change drains nothing
+
+Routes come over RDS on the same delta ADS stream, so a capture config or policy change replaces no filter chain. Measured on Envoy 1.40.2 in `test/integration/run.sh`, with Envoy run with `--drain-time-s 2 --drain-strategy immediate`:
+
+A 10-second SSE stream (`streamcheck --model slow`, HTTP/2 on the TLS chain) is open while the capture config file changes. Envoy's counters before and after (`/stats` on the admin socket), and the client's result:
+
+```
+before: listener_modified=0 in_place_updated=0 rds_update_success=1
+{"status":200,"proto":"HTTP/2.0",...,"events":45,"content_deltas":40,"stop_reason":"end_turn","message_stop":true}
+after:  listener_modified=0 in_place_updated=0 rds_update_success=2
+```
+
+The route update was applied (`rds.egress_tls.update_success` rose), no listener or chain changed, and the stream completed. Requests after the update took the new routes (see "What the tests cover"). The control: the same stream while the TLS chain changes (the node controller restarted with `-tls-connect-timeout 4s`) ends with `unexpected EOF` about 2 seconds later, and `listener_in_place_updated` goes from 0 to 1. On a chain change Envoy drains the old chain and closes its connections at the drain time. Before this change the routes were inline in the chains, so any route change was that chain change. The fallback (the processor answering `mode_override`) was not needed.
+
+Envoy sends `protocol_config` with the route's overridden mode: on a headers-only route the processor's record shows `headers_only: true`, `request_bytes` 0 and `response_chunks` 0.
 
 ## Node view
 
@@ -287,6 +328,8 @@ Pods the view leaves out:
 
 - a pod on another node, a pod with no address yet, and a pod that has finished (its address may already belong to another pod);
 - a pod on the host network. Its connections carry the node's address, which every host process shares, so it never reaches the redirect listener.
+
+`Snapshot.HTTP` holds the `http` sections of the policy objects that select at least one pod on the node, in namespace and name order. The routes read them (see "Body mode per route").
 
 `Snapshot.OnNode` lists the address of every pod on the node, selected or not. The health listener uses it to accept on-node sources only.
 
@@ -309,6 +352,9 @@ Pods the view leaves out:
 | In-cluster names | `svc`, `cluster.local` and names under them are refused and counted in `RefusedInCluster`, not `RefusedName`. Negative control: look-alikes such as `svc.example.com` and `xcluster.local` are minted |
 | Reconnects | held names are adopted without the rate limit; a held name whose version is current is not sent again but is still renewed |
 | Listeners | nothing before the first set; deltas with `removed_resources`; ACK and NACK tracked; a reconnecting Envoy gets only what it lacks |
+| Routes | nothing before Envoy asks; only subscribed names; ACK tracked and a NACK kept apart from the listeners'. Negative control: a change to an unsubscribed name sends nothing |
+| A route change pushes no listener | after a route change only a route response comes. Negative control: a listener change pushes the listener |
+| Routes across a reconnect | held route versions are not sent again. Negative control: a stale one is |
 
 `internal/intermediate` runs the client against an `httptest` issuer that signs the way the operator does and serves TLS from a root-signed leaf. Each security check has a negative control: the test case that must fail when that check is removed was run with the check removed, and failed.
 
@@ -342,6 +388,31 @@ Pods the view leaves out:
 | Atomic writes | a reader that keeps parsing the file while it is rewritten never sees part of one |
 | Reload race | eight goroutines begin and record transactions while the policy is swapped every millisecond; each transaction records as its own level says |
 
+`internal/xds/routes_test.go` and `internal/controller` cover the body mode per route. Each test's negative control is named:
+
+| Rule | Check |
+|---|---|
+| Golden routes | a matrix: no capture config, empty, default `full`, mixed rules, a rule matching everything, a policy model rule with hosts and without (`testdata/routes.golden.json`) |
+| First match | 400 random configs: every request is streamed exactly when `capture.Policy.Level` says `full` (or its `:authority` is an IPv6 literal). Negative controls: the test fails with the subdomain match removed, with the trailing-dot form removed, and with the IPv6 route removed |
+| Envoy's precedence would differ | `hostPrefix: api.` full before `host: api.example.com` headers streams `api.example.com`. Negative control: the same rules in Envoy's domain precedence do not, and the check counts mismatches |
+| Identity only where streamed | every route either asks for identity or is headers-only, never both or neither, and no route configuration adds headers to all routes. Negative control: the matrix holds both kinds |
+| Policy rules that read the body | a model rule on a host or pattern streams that host only; with no host, everything; an account rule and a model in an exception stream too. Negative controls: a provider rule and a host rule stream nothing |
+| Policy hosts | every host the evaluator matches an entry against streams (the evaluator itself decides). Negative control: the routes do not stream everything |
+| Long hosts | a 253-character host is built, a 254-character one is not |
+| Untranslatable policy hosts | a 240-`*` pattern, `*` and an IPv6 literal stream every route. Negative control: a plain name streams its host only. Two trailing dots on a pattern host stream (with the second dot form removed, the evaluator check fails) |
+| `-stream-all-bodies` | one streamed route. Negative control: without it, level `none` streams no ordinary host |
+| Regexes fit | a 254-character host and a 120-star pattern are not rendered; an unexpressible `full` rule and policy host stream everything, an unexpressible `headers` rule leaves the default. Negative control: every regex in the golden matrix fits, a 400-wildcard regex does not, and with the size check removed the test fails |
+| Refused routes | a route set the fake ADS reports refused is replaced by one stream-all route, counted. Negative control: accepted routes are used as built. The ADS server reports exactly the refused set and kicks (negative control: another set is not refused) |
+| Route failures | a failing route push still sets the listeners. Negative control: no reconcile counts as completed |
+| Push order | routes and listeners changed between a pass's route push and its listener push (forced by a test hook): the routes still go out first, 200 of 200 runs under `-race`. Negative control: with each kind read on its own, 20 of 20 runs push the listener first |
+| Partial route reconnect | a reconnect holding only `egress_tls` is not acked until `egress_http` is sent and acked. Negative control: holding both is acked with nothing sent; without the guard the test fails |
+| Long wildcard policy hosts | a 252-character, 120-star pattern fits and matches with zero to two trailing dots and a port, not three. Negative control: the same pattern written twice (once per dot form) does not fit |
+| `gateway.headers_only` in C7 | a denied and a shed headers-only record carry it. Negative control: a streamed record does not |
+| The processor's bodies | `per-route` from the processor makes routes per route, no answer keeps it, `all` streams everything again; the health body says `per-route` or `all` (negative control: `all` is the default) |
+| The loop | routes follow the capture config and the node's policies; a burst of changes in one settle window is built once. Negative control: changes further apart are built apart |
+| The processor | a request whose `protocol_config` says `NONE` is decided at its headers, and `Classify` reads the unsent-body error (negative control: with no body it reads a plain end). Negative control: one that says `FULL_DUPLEX_STREAMED` waits for its body (and with the fix removed the first case is not decided at the headers) |
+| The node view | the http sections of the policies on the node, in name order. Negative controls: a policy for a pod on another node and one in mode `off` are left out |
+
 `internal/extproc` checks that a policy swapped between a transaction's headers and its body leaves that transaction recorded in full, and that the next transaction uses the new policy.
 
 `test/integration/run.sh` (CI job "Integration (Envoy v1.40.2)") runs the node controller image, Envoy at the pinned version, a test build of the processor and a mock provider. There is no API server and no redirect: the node is `test/integration/node.yaml`, and `test/origdst` supplies each connection's original destination (the mock's TLS port for one client, its plain HTTP port for another). Decrypted TLS requests go to the mock's cluster (`-tls-cluster`). Leaves live 40 seconds, the handshake bound is 3 seconds and the cap is 24, so the rules show within one run. `test/rawconn` sends a hand-built ClientHello with any SNI, since Go's TLS client never sends an IP literal.
@@ -362,6 +433,13 @@ Pods the view leaves out:
 | The cap | past 24 cached names a new name is refused and counted, and a cached name still works |
 | The heap limit | Envoy runs through `run-envoy.sh` with a 1 GiB container limit, and logs a heap limit of 80% of it |
 | Envoy overloaded | Envoy restarted with `ENVOY_MAX_HEAP_BYTES=1048576`: `stop_accepting_requests` is active, all three health paths answer 200, a request gets `503 envoy overloaded`, and the node status says overloaded. Back on the shipped bootstrap it says not overloaded. Negative control: without `bypass_overload_manager` on the health listener, `/healthz/envoy` fails and the run stops there |
+| A route change drains nothing | a 10 s SSE stream is open while the capture config changes: RDS `update_success` rises while the stream is still open, `listener_modified` and `listener_in_place_updated` do not, and the stream completes. Negative control: the same stream while the TLS chain changes (node controller restarted with `-tls-connect-timeout 4s`) is cut, and `listener_in_place_updated` rises |
+| Headers-only routes | a plain request to a host no rule names reaches the processor with no body (`headers_only`, `request_bytes` 0, `response_chunks` 0), and the upstream gets the client's `accept-encoding: gzip`. Negative control: `api.anthropic.com`, streamed by the first rule, reaches it with its body and SSE events, and the upstream gets `identity` |
+| A capped request on a headers-only route | with every route headers-only and `-max-node-requests=1`, a second inference request while a slow one streams gets the 529, and the slow one's record ends `headers_only` once its response ends. Negative control: with response trailers skipped (the first version of this route), measured on 1.40.2, the slow request's record ended about 1 s in (`stream_error`) and the second request got 200 |
+| The processor declares its bodies | `processor-it -per-route-bodies`: the node controller's `/stats` shows `processor_bodies: per-route` before the route checks |
+| Slow header answers | with the processor answering request headers after 1 s (`-fault-delay-request-headers`), a headers-only request gets `200`. Negative control: without `message_timeout` it got `504` (measured before the setting was added) |
+| First match in Envoy | `hostPrefix: api.` full before `host: api.anthropic.com` headers: Envoy streams `api.anthropic.com` (the negative control above) |
+| A 253-character rule host | Envoy accepts the routes (no route NACK) |
 | Processor limits | with `-max-pod-requests=1`, then `-max-node-requests=1`: a second inference request while a slow one holds the slot gets Anthropic's 529 `overloaded_error` and the slow one completes; the health path stays 200; the node is overloaded for the node limit only; the next request goes through |
 
 Not covered here: the rate limit (the unit tests cover it).

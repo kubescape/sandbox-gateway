@@ -32,7 +32,8 @@ services:
               # live 40 seconds, so they are renewed during the run, a short handshake
               # bound for the hung case, and a cap the last check fills.
               "--name-cap", "24", "--leaf-ttl", "40s", "--renew-every", "5s",
-              "--tls-connect-timeout", "3s",
+              # NC_TLS_CONNECT_TIMEOUT changes the TLS chain, for run.sh's drain check.
+              "--tls-connect-timeout", "${NC_TLS_CONNECT_TIMEOUT:-3s}",
               # LISTENER_FILTER=stock runs Envoy's own inspectors instead of the module.
               "--listener-filter=${LISTENER_FILTER:-module}",
               "--debug-addr", "0.0.0.0:9101"]
@@ -40,6 +41,8 @@ services:
     - run-gateway:/run/kubescape-sandbox
     - certs:/certs
     - ./node.yaml:/etc/it/node.yaml:ro
+    # The capture config the routes follow, written by run.sh; none at start, so every route streams.
+    - ./generated/capture:/run/sandbox-gateway-capture:ro
     - envoy-admin:/run/sandbox-gateway
 
   processor:
@@ -54,10 +57,12 @@ services:
     # The SDK run sets IT_POLICIES to its own policy file, and
     # PROCESSOR_EDIT=--remove-first-tool to remove the first tool call of each response.
     # PROCESSOR_LIMIT=--max-pod-requests=1 makes run.sh's second request in flight shed.
-    command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock",
+    # PROCESSOR_DELAY slows the answer to request headers, for the headers-only timeout check.
+    # --per-route-bodies: the test evaluator reads only the model, so routes may be headers-only.
+    command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock", "--per-route-bodies",
               "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
               "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}",
-              "${PROCESSOR_LIMIT:---max-pod-requests=64}"]
+              "${PROCESSOR_LIMIT:---max-pod-requests=64}", "${PROCESSOR_DELAY:---fault-delay-request-headers=0s}"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - ${IT_POLICIES:-./policies.yaml}:/etc/it/policies.yaml:ro
@@ -113,7 +118,8 @@ services:
       admin-dir: { condition: service_completed_successfully }
     # Started the way the gateway starts it: run-envoy.sh sets the heap limit to 80% of the
     # memory limit. ENVOY_MAX_HEAP_BYTES=1048576 gives one Envoy is over at once.
-    command: ["sh", "/etc/envoy/run-envoy.sh", "--log-level", "info"]
+    # A short drain, so run.sh sees a replaced chain cut its streams.
+    command: ["sh", "/etc/envoy/run-envoy.sh", "--log-level", "info", "--drain-time-s", "2", "--drain-strategy", "immediate"]
     mem_limit: 1g
     environment:
       ENVOY_MAX_HEAP_BYTES: ${ENVOY_MAX_HEAP_BYTES:-}

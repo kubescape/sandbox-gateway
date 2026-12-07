@@ -1,6 +1,7 @@
 // Package nodeview is the node controller's view of the cluster: the pods
 // scheduled on this node, and which of them a policy object with an http
-// section selects. Only those reach the redirect listener.
+// section selects. Only those reach the redirect listener. The http sections
+// of those objects decide which routes stream bodies to the processor.
 package nodeview
 
 import (
@@ -32,6 +33,8 @@ type Snapshot struct {
 	// OnNode holds the address of every pod on the node, selected or not.
 	// Pods on the host network are left out: they use the node's address.
 	OnNode []netip.Addr
+	// HTTP holds the http sections of policies selecting one of Pods, by namespace and name.
+	HTTP []v1alpha1.HTTPSection
 }
 
 // Source gives the current snapshot. Implementations are safe for
@@ -62,7 +65,9 @@ type podInfo struct {
 // policy is the part of a policy object the view reads.
 type policy struct {
 	namespace string // empty for a cluster policy
+	name      string
 	cluster   bool
+	http      v1alpha1.HTTPSection
 	pods      labels.Selector
 	spaces    labels.Selector // cluster policies only
 }
@@ -102,7 +107,7 @@ func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 	var spec v1alpha1.PolicySpec
 	var podSel metav1.LabelSelector
 	var nsSel *metav1.LabelSelector
-	p := policy{namespace: u.GetNamespace()}
+	p := policy{namespace: u.GetNamespace(), name: u.GetName()}
 	switch u.GetKind() {
 	case "SandboxPolicy":
 		var obj v1alpha1.SandboxPolicy
@@ -127,6 +132,7 @@ func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 	if spec.HTTP == nil || spec.Mode == "off" {
 		return policy{}, false
 	}
+	p.http = *spec.HTTP
 	var err error
 	if p.pods, err = metav1.LabelSelectorAsSelector(&podSel); err != nil {
 		return policy{}, false
@@ -170,6 +176,14 @@ func build(node string, pods, namespaces, policies []*unstructured.Unstructured)
 			applying = append(applying, p)
 		}
 	}
+	sort.Slice(applying, func(i, j int) bool {
+		a, b := applying[i], applying[j]
+		if a.namespace != b.namespace {
+			return a.namespace < b.namespace
+		}
+		return a.name < b.name
+	})
+	used := make([]bool, len(applying))
 	var snap Snapshot
 	onNode := map[netip.Addr]bool{}
 	for _, u := range pods {
@@ -181,10 +195,9 @@ func build(node string, pods, namespaces, policies []*unstructured.Unstructured)
 			onNode[a] = true
 		}
 		selected := false
-		for _, p := range applying {
+		for i, p := range applying {
 			if p.selects(pod, nsLabels) {
-				selected = true
-				break
+				selected, used[i] = true, true
 			}
 		}
 		if !selected {
@@ -203,6 +216,11 @@ func build(node string, pods, namespaces, policies []*unstructured.Unstructured)
 	})
 	for a := range onNode {
 		snap.OnNode = append(snap.OnNode, a)
+	}
+	for i, p := range applying {
+		if used[i] {
+			snap.HTTP = append(snap.HTTP, p.http)
+		}
 	}
 	sort.Slice(snap.OnNode, func(i, j int) bool { return snap.OnNode[i].Less(snap.OnNode[j]) })
 	return snap

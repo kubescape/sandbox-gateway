@@ -52,8 +52,10 @@ type Config struct {
 	StaleAfter time.Duration
 	// HealthSocket serves GET /healthz/processor (decision 3); empty turns it off.
 	HealthSocket string
-	ChunkBudget  time.Duration
-	Faults       extproc.Faults
+	// PerRouteBodies declares the evaluator needs only the bodies the policies show; the node controller then streams per route.
+	PerRouteBodies bool
+	ChunkBudget    time.Duration
+	Faults         extproc.Faults
 	// Remove is extproc.Config.Remove; only test programs set it.
 	Remove func() renumber.Filter
 	// Capture and Exporter are extproc.Config's; nil Capture records nothing.
@@ -84,6 +86,7 @@ func Flags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&c.Listen, "listen", "unix:///run/kubescape-sandbox/extproc.sock", "gRPC listen address: unix:///path or host:port")
 	fs.IntVar(&c.Faults.StallAfterChunks, "fault-stall-after-chunks", 0, "TEST ONLY: stop answering after N response chunks")
 	fs.IntVar(&c.Faults.EarlyEOSAfterEvents, "fault-early-eos-after-events", 0, "TEST ONLY: end the response after N SSE events with synthetic terminal events")
+	fs.DurationVar(&c.Faults.DelayRequestHeaders, "fault-delay-request-headers", 0, "TEST ONLY: wait this long before answering request headers")
 	fs.DurationVar(&c.ChunkBudget, "chunk-budget", extproc.DefaultChunkBudget, "watchdog and evaluator budget: end the response fail-closed if one chunk takes longer than this, and fail a request whose evaluator call does; 0 disables the watchdog")
 	fs.IntVar(&c.MaxEvaluatorCalls, "max-evaluator-calls", extproc.DefaultMaxEvaluatorCalls, "evaluator calls in flight, stuck ones included; past it a request is decided by the pod's fail posture")
 	fs.IntVar(&c.MaxPodRequests, "max-pod-requests", extproc.DefaultMaxPodRequests, "inference requests in flight per pod; past it the pod's new ones are shed with the provider's overload error; 0 is no limit")
@@ -142,6 +145,9 @@ func Run(ctx context.Context, c Config) error {
 		policies = c.Policies
 		go c.Policies.Run(ctx)
 	}
+	if b := extproc.HeaderAnswerBudget(c.ChunkBudget); b > extproc.MessageTimeout {
+		return fmt.Errorf("app: -chunk-budget %v lets an answer to headers take %v, over Envoy's %v message_timeout", c.ChunkBudget, b, extproc.MessageTimeout)
+	}
 	srv := extproc.New(extproc.Config{
 		Policies:          policies,
 		Stale:             tracker,
@@ -182,12 +188,12 @@ func Run(ctx context.Context, c Config) error {
 		if err != nil {
 			return fmt.Errorf("app: health socket: %w", err)
 		}
-		hs := &http.Server{Handler: health(srv, c.Evaluator, c.Policies), ReadHeaderTimeout: 5 * time.Second}
+		hs := &http.Server{Handler: health(srv, c.Evaluator, c.Policies, c.PerRouteBodies), ReadHeaderTimeout: 5 * time.Second}
 		go func() { _ = hs.Serve(hl) }()
 		go func() { <-ctx.Done(); _ = hs.Close() }()
 	}
-	if c.Faults.StallAfterChunks > 0 || c.Faults.EarlyEOSAfterEvents > 0 {
-		log.Warn("fault injection enabled", "stall_after_chunks", c.Faults.StallAfterChunks, "early_eos_after_events", c.Faults.EarlyEOSAfterEvents)
+	if c.Faults != (extproc.Faults{}) {
+		log.Warn("fault injection enabled", "stall_after_chunks", c.Faults.StallAfterChunks, "early_eos_after_events", c.Faults.EarlyEOSAfterEvents, "delay_request_headers", c.Faults.DelayRequestHeaders)
 	}
 
 	lis, err := runutil.Listen(c.Listen)
@@ -216,7 +222,11 @@ func EvaluatorState(e plugin.Evaluator) string {
 // health serves GET /healthz/processor (decision 3): 503 until the policy
 // informers have synced once, then 200 with the evaluator state and the
 // counters the node controller reads. Shedding never fails it.
-func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource) http.Handler {
+func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource, perRoute bool) http.Handler {
+	bodies := "all"
+	if perRoute {
+		bodies = "per-route"
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz/processor", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "application/json")
@@ -232,6 +242,7 @@ func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource) http.Handle
 			"overloaded":          srv.Overloaded(),
 			"nodeLimitSheds":      srv.NodeLimitSheds(),
 			"podLimitSheds":       srv.PodLimitSheds(),
+			"bodies":              bodies,
 		})
 	})
 	return mux

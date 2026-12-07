@@ -1,8 +1,9 @@
 # Envoy bootstrap for the per-node egress gateway. Floor: Envoy 1.40 (tested image: 1.40.2).
 #
 # This file holds only what never changes while Envoy runs: the clusters, the stats and
-# memory settings and the admin socket. The two listeners and every leaf certificate come
-# from the node controller over one delta ADS stream. The redirect listener:
+# memory settings and the admin socket. The two listeners, the routes of the two HTTP
+# chains and every leaf certificate come from the node controller over one delta ADS
+# stream. The redirect listener:
 #
 #   redirected pod connection -> original_dst restores the destination, then the
 #   listener filters wait up to 1s for the client's first bytes
@@ -35,8 +36,8 @@ admin:
   address: { pipe: { path: /run/sandbox-gateway/envoy-admin.sock, mode: 432 } }
 
 dynamic_resources:
-  # One delta stream for listeners and secrets. Per-secret streams were capped by the
-  # cluster's max_requests, and new names hung past 1,023.
+  # One delta stream for listeners, routes and secrets. Per-secret streams were capped by
+  # the cluster's max_requests, and new names hung past 1,023.
   ads_config:
     api_type: DELTA_GRPC
     transport_api_version: V3
@@ -49,6 +50,15 @@ dynamic_resources:
     # starts while the node controller is down would come up with no redirect listener
     # and look healthy; this way it serves nothing until it has its listeners.
     initial_fetch_timeout: 0s
+
+# Route host regexes reach RE2 program size ~530 for a 253-character host; the default limit is 100.
+layered_runtime:
+  layers:
+  - name: static
+    static_layer:
+      re2.max_program_size.error_level: 2048
+  - name: admin
+    admin_layer: {}
 
 # Per-name stats cost about 9 KiB a name and nothing reads them; the certificate time
 # comes from the node controller, not from these.

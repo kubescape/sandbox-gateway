@@ -2,9 +2,36 @@ package xds
 
 import (
 	"testing"
+	"time"
 
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+
+	"github.com/kubescape/sandbox-gateway/internal/extproc"
 )
+
+// Envoy's message_timeout must be the bound the processor checks its header-answer budget against.
+func TestTheMessageTimeoutIsTheProcessorsBound(t *testing.T) {
+	l, err := Config{}.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hcm hcmv3.HttpConnectionManager
+	if err := l.GetFilterChains()[0].GetFilters()[0].GetTypedConfig().UnmarshalTo(&hcm); err != nil {
+		t.Fatal(err)
+	}
+	var ep extprocfilterv3.ExternalProcessor
+	if err := hcm.GetHttpFilters()[0].GetTypedConfig().UnmarshalTo(&ep); err != nil {
+		t.Fatal(err)
+	}
+	if got := ep.GetMessageTimeout().AsDuration(); got != extproc.MessageTimeout || got < extproc.HeaderAnswerBudget(0) {
+		t.Fatalf("message_timeout %v, processor bound %v, default budget %v", got, extproc.MessageTimeout, extproc.HeaderAnswerBudget(0))
+	}
+	// Negative control: the 200ms Envoy default would not hold one evaluator call.
+	if extproc.HeaderAnswerBudget(0) <= 200*time.Millisecond {
+		t.Fatal("the budget is no longer than Envoy's default")
+	}
+}
 
 // The transaction id is the x-request-id, which is safe only while Envoy
 // regenerates it on every pod request instead of keeping the client's.

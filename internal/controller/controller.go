@@ -1,10 +1,11 @@
 // Package controller is the node controller's reconcile loop. It turns the
-// node view into the listeners Envoy runs. Certificates are not its concern:
-// Envoy asks for those on demand.
+// node view and the capture config into the listeners and routes Envoy runs.
+// Certificates are not its concern: Envoy asks for those on demand.
 package controller
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/netip"
 	"sync"
@@ -12,20 +13,29 @@ import (
 	"time"
 
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 )
 
-// Listeners is where the built listeners go. *ads.Server satisfies it.
-type Listeners interface {
+// XDS is where the built listeners and routes go. *ads.Server satisfies it.
+type XDS interface {
 	SetListeners(listeners ...*listenerv3.Listener) (changed bool, err error)
+	SetRoutes(routes ...*routev3.RouteConfiguration) (changed bool, err error)
+	RoutesRejected(routes ...*routev3.RouteConfiguration) bool
 }
 
 // Controller owns the loop. Set every exported field before Run.
 type Controller struct {
-	View      nodeview.Source
-	Listeners Listeners
+	View nodeview.Source
+	XDS  XDS
+	// Capture returns the capture config, nil while it is not known. Nil
+	// streams every request. Call Kick after it changes.
+	Capture func() *capture.Config
+	// StreamAll reports whether every request must stream; nil streams per route.
+	StreamAll func() bool
 	// NodeAddrs returns the node's own addresses, for the health listener's
 	// on-node check. Nil means none beyond the pods' and loopback.
 	NodeAddrs func() []netip.Addr
@@ -40,8 +50,8 @@ type Controller struct {
 	kickOnce sync.Once
 	kick     chan struct{}
 
-	// Reconciles counts completed runs; Errors the ones that failed.
-	Reconciles, Errors atomic.Int64
+	// Reconciles counts completed runs; Errors the ones that failed; RouteFallbacks the stream-all routes set instead.
+	Reconciles, Errors, RouteFallbacks atomic.Int64
 }
 
 func (c *Controller) kickChan() chan struct{} {
@@ -99,9 +109,9 @@ func (c *Controller) Run(ctx context.Context) {
 	}
 }
 
-// Reconcile builds the listeners for the node as it is now and hands them to
-// Listeners. Before the view has synced it does nothing: a listener built
-// from half a view would reset pods it does not know yet.
+// Reconcile builds the listeners and routes for the node as it is now and
+// hands them to XDS. Before the view has synced it does nothing: a listener
+// built from half a view would reset pods it does not know yet.
 func (c *Controller) Reconcile(_ context.Context) error {
 	if !c.View.Synced() {
 		return nil
@@ -111,6 +121,12 @@ func (c *Controller) Reconcile(_ context.Context) error {
 	for _, p := range snap.Pods {
 		pods = append(pods, p.Addrs...)
 	}
+	in := xds.RouteInput{Sections: snap.HTTP, StreamAll: c.StreamAll != nil && c.StreamAll()}
+	if c.Capture != nil {
+		in.Capture = c.Capture()
+	}
+	// Routes first: the listeners name them. A route failure never holds back the listeners.
+	routes, routesChanged, routeErr := c.setRoutes(in)
 	egress, err := c.Config.Egress(pods)
 	if err != nil {
 		return err
@@ -125,13 +141,39 @@ func (c *Controller) Reconcile(_ context.Context) error {
 	if err != nil {
 		return err
 	}
-	changed, err := c.Listeners.SetListeners(egress, health)
+	changed, err := c.XDS.SetListeners(egress, health)
 	if err != nil {
 		return err
 	}
-	c.Reconciles.Add(1)
 	if changed {
 		c.Log.Info("listeners updated", "pods", len(snap.Pods), "on_node", len(snap.OnNode))
 	}
+	if routesChanged {
+		c.Log.Info("routes updated", "routes", len(routes[0].GetVirtualHosts()[0].GetRoutes()), "capture_config_known", in.Capture != nil, "policies", len(snap.HTTP))
+	}
+	if routeErr != nil {
+		return routeErr
+	}
+	c.Reconciles.Add(1)
 	return nil
+}
+
+// errRejected is a route set an Envoy refused.
+var errRejected = errors.New("envoy rejected these routes")
+
+// setRoutes sets the routes for in; if they cannot be built or were refused, one route that streams everything.
+func (c *Controller) setRoutes(in xds.RouteInput) ([]*routev3.RouteConfiguration, bool, error) {
+	routes, err := c.Config.Routes(in)
+	if err == nil && c.XDS.RoutesRejected(routes...) {
+		err = errRejected
+	}
+	if err != nil {
+		c.RouteFallbacks.Add(1)
+		c.Log.Error("routes not used; every request streams", "error", err)
+		if routes, err = c.Config.Routes(xds.RouteInput{}); err != nil {
+			return nil, false, err
+		}
+	}
+	changed, err := c.XDS.SetRoutes(routes...)
+	return routes, changed, err
 }
