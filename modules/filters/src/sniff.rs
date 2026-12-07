@@ -61,6 +61,11 @@ pub fn decide(buf: &[u8]) -> Verdict {
             drain: 0,
             protocol: "h2c",
         },
+        // Past the classifier's limits, never L4: the HTTP chain parses it with its own limits.
+        Class::HttpOverLimit => Verdict::Http {
+            drain: 0,
+            protocol: "http/1.1",
+        },
         Class::Need(_) if buf.len() < MAX_READ => Verdict::Wait {
             tls: buf.first() == Some(&TLS_HANDSHAKE),
         },
@@ -179,6 +184,8 @@ impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for Sniff {
     }
 
     fn on_data(&mut self, envoy: &mut ELF, _data_length: usize) -> Status {
+        // Set first, so a panic below (socket closed by CatchUnwind) is not counted as a timeout.
+        self.done = true;
         let verdict = match envoy.get_buffer_chunk() {
             Some(chunk) => {
                 #[cfg(feature = "panic-trigger")]

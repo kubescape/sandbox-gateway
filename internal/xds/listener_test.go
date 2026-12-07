@@ -350,7 +350,7 @@ func TestEveryConnectionGoesToItsOriginalDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	// original_dst runs first, so the address is restored for every connection.
-	if filters := filterNames(l); filters[0] != "envoy.filters.listener.original_dst" {
+	if filters := filterNames(l); len(filters) == 0 || filters[0] != "envoy.filters.listener.original_dst" {
 		t.Fatalf("listener filters = %v", filters)
 	}
 	if got := l.GetListenerFiltersTimeout().AsDuration(); got != time.Second || !l.GetContinueOnListenerFiltersTimeout() {

@@ -112,6 +112,22 @@ fn http_verdicts_drain_leading_crlf() {
             protocol: "h2c"
         }
     );
+    // Over the classifier's HTTP limits: the HTTP chain, never L4.
+    let long = [b"GET /".as_slice(), &vec![b'a'; wire::MAX_REQUEST_LINE]].concat();
+    let flood = [
+        &[b'\n'; wire::MAX_LEADING_CRLF + 1][..],
+        b"GET / HTTP/1.1\r\n",
+    ]
+    .concat();
+    for b in [long, flood] {
+        assert_eq!(
+            decide(&b),
+            Verdict::Http {
+                drain: 0,
+                protocol: "http/1.1"
+            }
+        );
+    }
 }
 
 #[test]
@@ -140,7 +156,6 @@ fn other_bytes_go_to_l4() {
         b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n",
         b"\x00\x00\x00\x00",
         b"GET / HTTP/2.0\r\n",
-        &[b'\r'; wire::MAX_LEADING_CRLF + 1],
     ] {
         assert_eq!(decide(b), Verdict::L4, "{b:?}");
     }
@@ -371,4 +386,24 @@ fn a_panic_closes_only_its_socket() {
     f.expect_close_socket().times(1).return_const(());
     let mut filter = config.new_listener_filter(&mut f);
     assert_eq!(filter.on_data(&mut f, 0), Status::StopIteration);
+}
+
+#[cfg(feature = "panic-trigger")]
+#[test]
+fn a_panic_after_a_partial_hello_is_not_a_timeout() {
+    let mut c = MockEnvoyListenerFilterConfig::new();
+    c.expect_define_counter()
+        .returning(|_| Ok(EnvoyCounterId(0)));
+    let config = Config::new(&mut c, b"").unwrap();
+    let mut f = MockEnvoyListenerFilter::new();
+    with_bytes(&mut f, GO_PQ_H2[..100].to_vec());
+    f.expect_set_detected_transport_protocol().return_const(());
+    let mut filter = config.new_listener_filter(&mut f);
+    assert_eq!(filter.on_data(&mut f, 0), Status::StopIteration);
+    let mut g = MockEnvoyListenerFilter::new();
+    with_bytes(&mut g, PANIC_TRIGGER.to_vec());
+    g.expect_close_socket().times(1).return_const(());
+    assert_eq!(filter.on_data(&mut g, 0), Status::StopIteration);
+    drop(filter);
+    assert_eq!(config.tls_timeouts.load(Ordering::Relaxed), 0);
 }

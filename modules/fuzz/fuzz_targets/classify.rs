@@ -1,11 +1,20 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wire::{Class, classify};
+use wire::{Class, MAX_LEADING_CRLF, MAX_REQUEST_LINE, classify, crlf_prefix};
 
 fuzz_target!(|data: &[u8]| {
     let full = classify(data);
     let decided = !matches!(full, Class::Need(_));
+    // Over the HTTP limits only once a limit's worth of bytes is in.
+    if full == Class::HttpOverLimit {
+        assert!(
+            crlf_prefix(data) > MAX_LEADING_CRLF
+                || data.len() >= crlf_prefix(data).saturating_add(MAX_REQUEST_LINE),
+            "HttpOverLimit on {} bytes",
+            data.len()
+        );
+    }
 
     // A caller that waits for each Need(n) reaches the same verdict and never waits past the data.
     let mut k = 0;
