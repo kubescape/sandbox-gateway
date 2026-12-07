@@ -1,8 +1,10 @@
 // Command mock serves the gateway's provider-shaped answers to the provider
 // SDKs: under /deny every request gets the evaluator's DenyResponse; under
+// /overload the answer to a request shed under overload; under
 // /stream a stream starts and ends with its StreamError; under /fail a 500,
 // which the SDKs retry, as the control for the request count. The provider
-// comes from the path. GET /_count gives the requests seen per path and resets them.
+// comes from the path. GET /_count gives the requests seen per path and resets them;
+// GET /_gaps gives the seconds between those requests, before /_count resets them.
 package main
 
 import (
@@ -24,6 +26,14 @@ import (
 
 var ev = evaluator.New(providers.Registry{})
 
+// hostOf is a host each provider serves inference on.
+var hostOf = map[string]string{
+	"anthropic": "api.anthropic.com",
+	"openai":    "api.openai.com",
+	"bedrock":   "bedrock-runtime.us-east-1.amazonaws.com",
+	"sagemaker": "runtime.sagemaker.us-east-1.amazonaws.com",
+}
+
 // providerOf picks the provider from the API path.
 func providerOf(path string) string {
 	switch {
@@ -42,21 +52,41 @@ func main() {
 	flag.Parse()
 	var mu sync.Mutex
 	counts := map[string]int{}
+	var times []time.Time
+	http.HandleFunc("/_gaps", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		gaps := []float64{}
+		for i := 1; i < len(times); i++ {
+			gaps = append(gaps, float64(times[i].Sub(times[i-1]).Milliseconds())/1000)
+		}
+		_ = json.NewEncoder(w).Encode(gaps)
+	})
 	http.HandleFunc("/_count", func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		_ = json.NewEncoder(w).Encode(counts)
-		counts = map[string]int{}
+		counts, times = map[string]int{}, nil
 	})
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		counts[r.URL.Path]++
+		times = append(times, time.Now())
 		mu.Unlock()
 		kind, path, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 		path = "/" + path
 		provider := providerOf(path)
 		if kind == "fail" {
 			http.Error(w, `{"error":{"type":"api_error","message":"control"}}`, http.StatusInternalServerError)
+			return
+		}
+		if kind == "overload" {
+			st, h, body := evaluator.OverloadResponse(providers.Registry{}, hostOf[provider])
+			for k, vs := range h {
+				w.Header()[k] = vs
+			}
+			w.WriteHeader(st)
+			_, _ = w.Write(body)
 			return
 		}
 		if kind == "deny" {

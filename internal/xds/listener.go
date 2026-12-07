@@ -190,7 +190,7 @@ func (c Config) checkClusters() error {
 // the node itself and loopback. Any other source gets no chain and is reset.
 //
 // Like the redirect listener, the sources are in the matcher, so a pod
-// coming or going is applied in place.
+// coming or going is applied in place. It bypasses the overload manager.
 func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 	c = c.withDefaults()
 	if err := c.checkClusters(); err != nil {
@@ -219,6 +219,9 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 			Address: "0.0.0.0", PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: c.HealthPort},
 		}}},
 		FilterChains: []*listenerv3.FilterChain{fc},
+		// Overload actions shed requests on every other listener. A loaded gateway
+		// still answers its probes, so node-agent keeps the redirect.
+		BypassOverloadManager: true,
 		FilterChainMatcher: &matcherv3.Matcher{
 			MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
 				Input:    source,

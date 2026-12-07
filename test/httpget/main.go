@@ -5,6 +5,7 @@
 //	httpget http://host:port/path
 //	httpget -unix /path/to.sock http://name/path     over a unix socket
 //	httpget -post '{"json":true}' ...                POST that body
+//	httpget -host api.anthropic.com ...              send this Host header
 package main
 
 import (
@@ -22,24 +23,35 @@ import (
 func main() {
 	unix := flag.String("unix", "", "connect to this unix socket instead of the URL's host")
 	post := flag.String("post", "", "POST this body as application/json instead of a GET")
+	host := flag.String("host", "", "send this Host header instead of the URL's")
+	timeout := flag.Duration("timeout", 3*time.Second, "give up on the whole request after this long")
 	flag.Parse()
 	if flag.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: httpget [-unix socket] [-post body] <url>")
 		os.Exit(2)
 	}
-	c := http.Client{Timeout: 3 * time.Second}
+	c := http.Client{Timeout: *timeout}
 	if *unix != "" {
 		c.Transport = &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", *unix)
 		}}
 	}
-	var resp *http.Response
-	var err error
+	method, body := http.MethodGet, io.Reader(nil)
 	if *post != "" {
-		resp, err = c.Post(flag.Arg(0), "application/json", strings.NewReader(*post))
-	} else {
-		resp, err = c.Get(flag.Arg(0))
+		method, body = http.MethodPost, strings.NewReader(*post)
 	}
+	req, err := http.NewRequest(method, flag.Arg(0), body)
+	if err != nil {
+		fmt.Println("000", err)
+		os.Exit(1)
+	}
+	if *post != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if *host != "" {
+		req.Host = *host
+	}
+	resp, err := c.Do(req)
 	if err != nil {
 		fmt.Println("000", err)
 		os.Exit(1)

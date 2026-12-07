@@ -9,11 +9,11 @@ scope: repo
 
 The node controller is the gateway's control process on one node. It serves Envoy its listeners and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`.
 
-The plan for what is not built yet (overload settings) is `docs/superpowers/plans/2026-11-24-node-controller.md`.
+The plan the node controller was built from is `docs/superpowers/plans/2026-11-24-node-controller.md`.
 
 ## What runs where
 
-Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds the clusters, the ADS config, the stats and memory settings and the admin socket. The listeners and the leaves come from the node controller.
+Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds the clusters, the ADS config, the stats and memory settings, the overload manager and the admin socket. The listeners and the leaves come from the node controller.
 
 | Socket | Served by | Used by | For |
 |---|---|---|---|
@@ -33,6 +33,8 @@ Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0
 - `node.id` and `node.cluster` are set. Without them Envoy 1.40.2 passes `--mode validate` and then aborts on the first handshake.
 - A `stats_matcher` excludes `^sds\..*` and `.*on_demand_secret\.ssl\.certificate\..*`. Per-name stats cost about 9 KiB a name and nothing reads them. The certificate time on the health listener comes from the node controller, not from Envoy stats.
 - `memory_allocator_manager` releases up to 100 MiB of freed memory a second. tcmalloc keeps freed pages otherwise, so memory freed by released names would stay in the pod's RSS.
+- The overload manager watches the heap (`fixed_heap`, read every 250 ms). At 90% of `max_heap_size_bytes` `shrink_heap` gives memory back; at 98% `stop_accepting_requests` answers new requests on the redirect listener with `503 envoy overloaded`. Nothing refuses connections: a refused connection fails the pod's call with no answer at all. See "Overload" below.
+- Envoy must be started with `deploy/envoy/run-envoy.sh`, never with `envoy -c` on the file itself. The script reads the container's memory limit from its cgroup (`memory.max`, or v1 `memory.limit_in_bytes`), writes the bootstrap with `max_heap_size_bytes` at 80% of it (`ENVOY_HEAP_PERCENT`, a whole number from 1 to 99) to `/run/sandbox-gateway/envoy.yaml`, and execs Envoy on that, passing its arguments on. The value in the file is a placeholder: with it, a container limit near or under 1 GiB gets Envoy OOM-killed before overload fires, the probes fail and the gate opens. With no memory limit the script refuses to start unless `ENVOY_MAX_HEAP_BYTES` is set; a value at or over the memory limit is refused too. The Envoy container therefore must have a memory limit. `internal/xds/bootstrap_test.go` runs the script against fake cgroups.
 - Clusters: `orig_dst_tls` (`ORIGINAL_DST`, upstream TLS against the system bundle, `auto_sni` and `auto_san_validation`), `orig_dst` (`ORIGINAL_DST`, plain), `xds`, `ext_proc`, `processor_health`, `node_controller`. There is no dynamic forward proxy: the upstream is always the original destination, never one picked from the `Host` or the SNI.
 
 `internal/xds/bootstrap_test.go` parses and validates the file and checks these settings and that every cluster a chain names exists.
@@ -97,7 +99,20 @@ The listener takes connections from this node only. Its matcher lists the addres
 
 Both listeners arrive in one ADS response. An Envoy that starts while the node controller is down opens neither: the probe gets a refused connection, not a healthy answer with no redirect listener behind it.
 
-Overload settings are not configured yet. Envoy's global request shedding also answers 503 on this listener, which would make a loaded gateway look dead; the plan's open item 2 has the measurement and the options.
+The listener sets `bypass_overload_manager`, so overload never fails a probe and node-agent keeps the redirect (see "Overload").
+
+## Overload
+
+An overloaded gateway keeps the redirect, sheds new requests, and says so in the node status. Two layers shed:
+
+1. **The processor**, first: per-pod and node caps on inference requests in flight. A shed request gets the provider's own overload error (Anthropic 529 `overloaded_error`, OpenAI 503, Bedrock 503 `ServiceUnavailableException`), which the SDKs retry. See the processor doc, "Overload shedding".
+2. **Envoy**, as a backstop near its heap limit: `stop_accepting_requests` (bootstrap, above). Envoy rejects these before `ext_proc` runs and before its local reply mappers can tell one provider from another, so the answer is a plain `503 envoy overloaded`, which every SDK also retries as a 5xx.
+
+Envoy's overload actions apply to every connection manager, the health listener's included: measured on 1.40.2 with an injected resource monitor, `stop_accepting_requests` made the health listener answer `503 envoy overloaded` on every path. With `bypass_overload_manager: true` on the health listener only, the same pressure left `/healthz/envoy` at 200 while the redirect listener answered 503. The redirect listener does not bypass.
+
+The node status's `overloaded` is true while an Envoy action that sheds is active, for 30 seconds after Envoy's `downstream_rq_overload_close` counters rise (so a burst between two reads still shows), or for 30 seconds after the processor shed a request at its node limit. `shrink_heap` alone sheds nothing and does not count; neither does a pod at its own limit, which the processor counts in `podLimitSheds`.
+
+For the Envoy container of the gateway DaemonSet, the chart must set a memory limit and start Envoy with `deploy/envoy/run-envoy.sh` (mounted from a ConfigMap, for example), with the bootstrap at `/etc/envoy/envoy.yaml` and `/run/sandbox-gateway` writable.
 
 ## Reconcile
 
@@ -116,7 +131,7 @@ Overload settings are not configured yet. Envoy's global request shedding also a
 
 `internal/ads.Minter` decides which names get a leaf.
 
-- **Any SNI.** A name is minted if it is a hostname outside the reserved `.invalid` domain. That keeps the no-SNI default and the synthetic namespace the listener filter will use (`*.nosni.invalid`) out of reach of the SNI path. Names under `svc` and `cluster.local`, and those names themselves, are refused too: the operator's intermediate may not sign them, and in-cluster destinations are not redirected. All of these are counted as refused names. An IP literal sent as SNI is refused: leaves with an IP SAN come only from the SNI-less path. (`ca.Authority` mints an IP SAN for an IP name, for that path.) A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
+- **Any SNI.** A name is minted if it is a hostname outside the reserved `.invalid` domain. That keeps the no-SNI default and the synthetic namespace the listener filter will use (`*.nosni.invalid`) out of reach of the SNI path. Names under `svc` and `cluster.local`, and those names themselves, are refused too, because the operator's intermediate may not sign them. In-cluster traffic is redirected like any other egress, so TLS to such a name fails at the handshake. Short in-cluster names (`my-svc`, `my-svc.ns`) cannot be told apart from other hostnames by the SNI alone, so they are minted. The refused ones are counted as `RefusedInCluster`, apart from the other refused names (`RefusedName`), on the debug page only for now. An IP literal sent as SNI is refused: leaves with an IP SAN come only from the SNI-less path. (`ca.Authority` mints an IP SAN for an IP name, for that path.) A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
 - **Cap.** At most 5000 names are cached (`-name-cap`), new names in flight included. A new name past the cap is refused and counted in `refusedOverCap`; cached names keep working.
 - **Global mint rate limit.** New names take a token from one node-wide bucket: 100 per second (`-mint-rate`), burst 50 (`-mint-burst`). A name that finds no token waits for one, up to 1.5 s (`-mint-max-delay`). One whose wait would be longer is refused at once, without waiting first. Both the delayed and the refused names count in `mintRateLimited`. Cached names, renewals and adopted names never take a token. The ask is one SNI with no pod, so the limit cannot be per pod: one pod can use up the node's budget, and new names then fail their handshake for every pod on the node while cached names keep working.
 - **One mint per name.** Concurrent asks for the same new name share one mint.
@@ -204,7 +219,7 @@ What the chart needs for the download:
 | `envoy.up`, `envoy.version` | Envoy's admin socket (`/server_info`); down when it does not answer or is not live |
 | `processor.up`, `processor.evaluator` | the processor's health path; `unavailable` unless it answers 200 and says `available` |
 | `nodeController.up` | true while at least one Envoy has an ADS stream open |
-| `overloaded` | true when any of Envoy's `overload.*.active` gauges is set |
+| `overloaded` | true while an Envoy `overload.*.active` gauge other than `shrink_heap` is set, for 30 seconds after Envoy's `http.*.downstream_rq_overload_close` counters rise, or while the processor's health body says `overloaded` (a node-limit shed in the last 30 seconds) |
 | `names.cached`, `names.minted`, `names.cap` | the minter: names cached now, new names minted since start, the cap |
 | `mintRateLimited` | new names the rate limit delayed or refused since start |
 | `refusedOverCap` | new names refused over the cap since start |
@@ -217,7 +232,7 @@ The writer creates the object if it is missing, with an owner reference to the N
 
 RBAC it needs: `get` and `create` on `sandboxgatewaynodestatuses`, `update` on `sandboxgatewaynodestatuses/status`, and `get` on `nodes` for the owner reference.
 
-With `-view-file` there is no API server and no status object is written.
+With `-view-file` there is no API server and no status object is written. The debug server's `/stats` shows the status as it would be written, under `status`.
 
 ## Flags
 
@@ -288,7 +303,7 @@ Pods the view leaves out:
 | Renewal | nothing is pushed before half the leaf's life; past it the new leaf is pushed with a later expiry |
 | A new intermediate | every cached leaf is pushed again |
 | An expired intermediate | past its expiry the maintenance pass refuses every held name, and new and cached asks are refused; a new intermediate serves again. Negative control: an hour before expiry nothing is refused. `internal/ca` also checks that a second before expiry still mints and expiry itself does not |
-| In-cluster names | `svc`, `cluster.local` and names under them are refused and counted. Negative control: look-alikes such as `svc.example.com` and `xcluster.local` are minted |
+| In-cluster names | `svc`, `cluster.local` and names under them are refused and counted in `RefusedInCluster`, not `RefusedName`. Negative control: look-alikes such as `svc.example.com` and `xcluster.local` are minted |
 | Reconnects | held names are adopted without the rate limit; a held name whose version is current is not sent again but is still renewed |
 | Listeners | nothing before the first set; deltas with `removed_resources`; ACK and NACK tracked; a reconnecting Envoy gets only what it lacks |
 
@@ -342,8 +357,11 @@ Pods the view leaves out:
 | No listener without the node controller | an Envoy started while it is down refuses connections on the health port |
 | The root can change | with a new root the fingerprint changes and a client trusting only the new root verifies |
 | The cap | past 24 cached names a new name is refused and counted, and a cached name still works |
+| The heap limit | Envoy runs through `run-envoy.sh` with a 1 GiB container limit, and logs a heap limit of 80% of it |
+| Envoy overloaded | Envoy restarted with `ENVOY_MAX_HEAP_BYTES=1048576`: `stop_accepting_requests` is active, all three health paths answer 200, a request gets `503 envoy overloaded`, and the node status says overloaded. Back on the shipped bootstrap it says not overloaded. Negative control: without `bypass_overload_manager` on the health listener, `/healthz/envoy` fails and the run stops there |
+| Processor limits | with `-max-pod-requests=1`, then `-max-node-requests=1`: a second inference request while a slow one holds the slot gets Anthropic's 529 `overloaded_error` and the slow one completes; the health path stays 200; the node is overloaded for the node limit only; the next request goes through |
 
-Not covered here: overload, the rate limit (the unit tests cover it).
+Not covered here: the rate limit (the unit tests cover it).
 
 ### Node status against a real API server
 

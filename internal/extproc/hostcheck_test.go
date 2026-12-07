@@ -4,12 +4,18 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
+	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"google.golang.org/protobuf/types/known/structpb"
+	"sigs.k8s.io/yaml"
 )
 
 // fakeDNS answers from a table and counts lookups.
@@ -257,5 +263,189 @@ func TestAnUnattributedConnectionCostsNoLookup(t *testing.T) {
 	plainRequest(t, h, "example.org", "203.0.113.5:80")
 	if dns.calls != 1 {
 		t.Fatalf("%d lookups for an attributed connection", dns.calls)
+	}
+}
+
+func TestASingleLabelHostToAPrivateDestinationIsUnverifiedWithoutALookup(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"my-svc": addrs("10.96.0.10"), "public": addrs("203.0.113.5")}}
+	c := newHostCache(dns.resolve, nil)
+	for _, host := range []string{"my-svc", "MY-SVC.", "my-svc:8080"} {
+		for _, dst := range []string{"10.96.0.10:80", "172.16.0.1:80", "192.168.1.1:80", "100.64.0.1:80", "127.0.0.1:80", "169.254.169.254:80", "[fd00::1]:80", "[::ffff:10.96.0.10]:80"} {
+			if !c.hostUnverified(context.Background(), host, "", dst) {
+				t.Errorf("%s -> %s: a single label was verified", host, dst)
+			}
+		}
+	}
+	if dns.calls != 0 {
+		t.Fatalf("%d lookups for single labels to private destinations", dns.calls)
+	}
+	// Negative controls: an IP Host equal to the private destination, and a single label to a public one.
+	if c.hostUnverified(context.Background(), "10.96.0.10:80", "", "[::ffff:10.96.0.10]:80") {
+		t.Fatal("an IP Host equal to the private destination was unverified")
+	}
+	if c.hostUnverified(context.Background(), "public", "", "203.0.113.5:80") || dns.calls != 1 {
+		t.Fatalf("a single label to a public destination: calls = %d", dns.calls)
+	}
+}
+
+func TestMultiLabelHostsToAPrivateDestinationAreResolved(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{
+		"corp.internal":                 addrs("10.1.2.3"),
+		"my-svc.ns.svc.cluster.local":   addrs("10.96.0.10"),
+		"other.ns.svc.cluster.local":    addrs("10.96.0.99"),
+		"db.corp.example":               addrs("10.1.2.4"),
+		"my-svc.ns.svc.cluster.example": addrs("10.96.0.11"),
+		"my-svc.svc.svc.cluster.local":  addrs("10.96.0.12"),
+	}}
+	c := newHostCache(dns.resolve, nil)
+	for _, tc := range []struct {
+		host, dst string
+		want      bool
+	}{
+		{"corp.internal", "10.1.2.3:80", false},                 // a private zone, as is
+		{"my-svc.ns", "10.96.0.10:80", false},                   // through name.ns.svc.<domain>
+		{"my-svc.ns:8080", "[::ffff:10.96.0.10]:8080", false},   // IPv4-mapped destination
+		{"my-svc.ns.svc", "10.96.0.10:80", false},               // through name.ns.svc.<domain>
+		{"my-svc.ns.svc.cluster.local", "10.96.0.10:80", false}, // fully qualified
+		{"db.corp.example", "10.1.2.4:5432", false},             // fully qualified
+		{"my-svc.ns", "10.96.0.99:80", true},                    // resolves elsewhere
+		{"other.ns.svc", "10.96.0.10:80", true},                 // resolves elsewhere
+		{"corp.internal", "10.9.9.9:80", true},                  // resolves elsewhere
+		{"nowhere.ns", "10.96.0.10:80", true},                   // resolves nowhere
+		{"my-svc.svc", "10.96.0.12:80", false},                  // namespace named svc
+		{"my-svc.svc", "10.96.0.10:80", true},                   // namespace named svc, resolves elsewhere
+	} {
+		if got := c.hostUnverified(context.Background(), tc.host, "", tc.dst); got != tc.want {
+			t.Errorf("%s -> %s: unverified = %v, want %v", tc.host, tc.dst, got, tc.want)
+		}
+	}
+	// The cluster domain comes from the search list.
+	c.clusterDomain = "cluster.example"
+	if c.hostUnverified(context.Background(), "my-svc.ns", "", "10.96.0.11:80") {
+		t.Fatal("name.ns was not qualified with the configured cluster domain")
+	}
+}
+
+func TestSystemLookupsAreFullyQualified(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	orig := lookupNetIP
+	t.Cleanup(func() { lookupNetIP = orig })
+	lookupNetIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, host)
+		return nil, errors.New("no such host")
+	}
+	for _, tc := range []struct {
+		host, dst string
+		want      []string
+	}{
+		{"pod-0.headless-svc", "10.0.0.5:80", []string{"pod-0.headless-svc.", "pod-0.headless-svc.svc.cluster.local."}},
+		{"my-svc.svc", "10.0.0.5:80", []string{"my-svc.svc.", "my-svc.svc.svc.cluster.local."}},
+		{"my-svc.ns.svc", "10.0.0.5:80", []string{"my-svc.ns.svc.cluster.local."}},
+		{"ollama.ai.svc.cluster.local", "10.0.0.5:80", []string{"ollama.ai.svc.cluster.local."}},
+		{"public", "203.0.113.5:80", []string{"public."}},
+		{"API.Example.com.", "203.0.113.5:80", []string{"api.example.com."}},
+	} {
+		asked = nil
+		c := newHostCache(nil, nil)
+		c.clusterDomain = "cluster.local"
+		if !c.hostUnverified(context.Background(), tc.host, "", tc.dst) {
+			t.Errorf("%s: verified with no answers", tc.host)
+		}
+		mu.Lock()
+		got := strings.Join(asked, " ")
+		mu.Unlock()
+		if want := strings.Join(tc.want, " "); got != want {
+			t.Errorf("%s: looked up %q, want %q", tc.host, got, want)
+		}
+	}
+}
+
+func TestClusterDomainFromResolvConf(t *testing.T) {
+	for conf, want := range map[string]string{
+		"nameserver 10.96.0.10\nsearch kubescape.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n": "cluster.local",
+		"search ns.svc.corp.k8s. svc.corp.k8s. corp.k8s.\n":                                                            "corp.k8s",
+		"search example.com\n": "cluster.local",
+		"":                     "cluster.local",
+	} {
+		if got := clusterDomainFrom(conf); got != want {
+			t.Errorf("%q: %q, want %q", conf, got, want)
+		}
+	}
+}
+
+const inClusterRules = `
+default: {llm: deny, mcp: deny, other: deny}
+rules:
+  - name: r/allow-ollama
+    target: {host: [ollama.ai.svc.cluster.local, ollama.ai, ollama]}
+    action: allow
+`
+
+// The enforce outcome for plain HTTP to an in-cluster service: name.ns and the
+// fully qualified name satisfy the allow, a single label never does.
+func TestEnforceOnPlainHTTPToAnInClusterService(t *testing.T) {
+	var h v1alpha1.HTTPSection
+	if err := yaml.UnmarshalStrict([]byte(inClusterRules), &h); err != nil {
+		t.Fatal(err)
+	}
+	s := plugin.PolicySection{Ref: plugin.PolicyRef{UID: "uid-ic", Generation: 1}, Mode: "enforce", HTTP: h}
+	dns := &fakeDNS{answers: map[string][]netip.Addr{
+		"ollama.ai.svc.cluster.local": addrs("10.96.0.20"), "ollama": addrs("10.96.0.20"),
+	}}
+	c := newHostCache(dns.resolve, nil)
+	e := evaluator.New(oneProvider{})
+	for _, tc := range []struct{ host, action, rule string }{
+		{"ollama.ai.svc.cluster.local:11434", "allow", "r/allow-ollama"},
+		{"ollama.ai:11434", "allow", "r/allow-ollama"},
+		{"ollama:11434", "deny", "default/other"},
+	} {
+		unverified := c.hostUnverified(context.Background(), tc.host, "", "10.96.0.20:11434")
+		v := e.Evaluate(context.Background(), plugin.Request{Host: tc.host, Method: "POST", Path: "/api/chat",
+			Sections: []plugin.PolicySection{s}, HostUnverified: unverified})
+		if v.Action != tc.action || v.Rule != tc.rule || v.Mode != "enforce" {
+			t.Errorf("%s: got %s/%s/%s, want %s/%s", tc.host, v.Action, v.Rule, v.Mode, tc.action, tc.rule)
+		}
+	}
+}
+
+func TestAPrivateDestinationRecordsTheHostAsSent(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"my-svc": addrs("10.96.0.10")}}
+	f := allowAll()
+	_, h := start(t, Config{Evaluator: f, Resolve: dns.resolve})
+
+	plainRequest(t, h, "my-svc:8080", "10.96.0.10:8080")
+	rec := h.waitRecords(t, 1)[0]
+	if rec.Authority != "my-svc:8080" || !rec.HostUnverified || !f.lastRequest().HostUnverified || !h.lastMeta {
+		t.Fatalf("authority %q, record %v, evaluator %v, access log %v", rec.Authority, rec.HostUnverified, f.lastRequest().HostUnverified, h.lastMeta)
+	}
+}
+
+func TestAFloodOfUniqueHostsDoesNotEvictAHotEntry(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"hot.example": addrs("203.0.113.5")}}
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	c := newHostCache(dns.resolve, func() time.Time { return now })
+	c.max = 16
+	hot := func() { c.hostUnverified(context.Background(), "hot.example", "", "203.0.113.5:80") }
+	hot()
+	for i := 0; i < 1000; i++ {
+		if i%8 == 0 {
+			hot()
+		}
+		c.hostUnverified(context.Background(), "flood-"+strconv.Itoa(i)+".example", "", "203.0.113.5:80")
+	}
+	hot()
+	if got := dns.calls; got != 1+1000 {
+		t.Fatalf("%d lookups; the hot host should have been resolved once", got)
+	}
+	if n := c.lru.Len(); n != 16 || len(c.entries) != 16 {
+		t.Fatalf("cache holds %d/%d entries, want 16", n, len(c.entries))
+	}
+	// Negative control: the oldest flood host was evicted and is resolved again.
+	c.hostUnverified(context.Background(), "flood-0.example", "", "203.0.113.5:80")
+	if dns.calls != 1002 {
+		t.Fatalf("%d lookups; flood-0 should have been evicted", dns.calls)
 	}
 }

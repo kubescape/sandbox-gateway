@@ -30,6 +30,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/renumber"
 	"github.com/kubescape/sandbox-gateway/internal/streamfmt"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
 
 const cgroup = 4242
@@ -103,6 +104,7 @@ func main() {
 		cfg.Policies, refs = static, static.Refs()
 	}
 	cfg.Lookup = stubLookup(refs)
+	cfg.Providers = providers.Registry{}
 	if *removeFirstTool {
 		cfg.Remove = firstTool
 	}

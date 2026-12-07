@@ -30,6 +30,7 @@ type world struct {
 	envoy     envoyadmin.Info
 	envoyErr  error
 	overload  map[string]int64
+	statsErr  error
 	processor Processor
 	counts    ads.Counts
 	ctrlUp    bool
@@ -66,7 +67,7 @@ func writer(wd *world, objs ...runtime.Object) (*Writer, *fake.FakeDynamicClient
 		Now: func() time.Time { return wd.now },
 		Sources: Sources{
 			Envoy:          func(context.Context) (envoyadmin.Info, error) { return wd.envoy, wd.envoyErr },
-			Stats:          func(context.Context, string) (map[string]int64, error) { return wd.overload, nil },
+			Stats:          func(context.Context, string) (map[string]int64, error) { return wd.overload, wd.statsErr },
 			Processor:      func(context.Context) Processor { return wd.processor },
 			Names:          func() ads.Counts { return wd.counts },
 			NodeController: func() bool { return wd.ctrlUp },
@@ -193,7 +194,7 @@ func TestDownProcessesAreReportedDown(t *testing.T) {
 	wd.now = wd.now.Add(10 * time.Second)
 	wd.envoyErr = errors.New("admin socket gone")
 	wd.processor = Processor{}
-	wd.overload = map[string]int64{"overload.envoy.overload_actions.shrink_heap.active": 1}
+	wd.overload = map[string]int64{"overload.envoy.overload_actions.stop_accepting_requests.active": 1}
 	wd.certs = ca.State{}
 	if wrote, err := w.Tick(context.Background()); err != nil || !wrote {
 		t.Fatalf("a change is written: %v %v", wrote, err)
@@ -213,6 +214,84 @@ func TestDownProcessesAreReportedDown(t *testing.T) {
 	}
 	if st.DecryptValidUntil != nil {
 		t.Fatal("no intermediate, no decryptValidUntil")
+	}
+}
+
+// shrink_heap alone sheds nothing; a shed request keeps the node overloaded for
+// OverloadedFor, so a burst between two reads still shows.
+func TestEnvoyOverload(t *testing.T) {
+	wd := newWorld()
+	w, _ := writer(wd)
+	const closes = "http.egress_tls.downstream_rq_overload_close"
+	wd.overload = map[string]int64{"overload.envoy.overload_actions.shrink_heap.active": 1, closes: 7}
+	if w.Build(context.Background()).Overloaded {
+		t.Fatal("shrink_heap alone, and a count from before the first read, are not overloaded")
+	}
+	wd.overload[closes] = 9
+	wd.now = wd.now.Add(5 * time.Second)
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("a rise in shed requests is overloaded")
+	}
+	wd.now = wd.now.Add(OverloadedFor - time.Second)
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("still within the window")
+	}
+	wd.now = wd.now.Add(2 * time.Second)
+	if w.Build(context.Background()).Overloaded {
+		t.Fatal("past the window with no new shed")
+	}
+	wd.overload["overload.envoy.overload_actions.stop_accepting_requests.active"] = 1
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("an active stop_accepting_requests is overloaded")
+	}
+	delete(wd.overload, "overload.envoy.overload_actions.stop_accepting_requests.active")
+
+	// Envoy restarts and sheds before the next read: its count is lower but above zero.
+	wd.now = wd.now.Add(time.Minute)
+	wd.overload[closes] = 2
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("sheds after an Envoy restart are overloaded")
+	}
+	// A restart with no shed since is not.
+	wd.now = wd.now.Add(time.Minute)
+	wd.overload[closes] = 0
+	if w.Build(context.Background()).Overloaded {
+		t.Fatal("a restart with nothing shed is not overloaded")
+	}
+}
+
+// A failed stats read keeps a shed seen within the window.
+func TestEnvoyOverloadSurvivesAFailedRead(t *testing.T) {
+	wd := newWorld()
+	w, _ := writer(wd)
+	const closes = "http.egress_tls.downstream_rq_overload_close"
+	wd.overload = map[string]int64{closes: 1}
+	w.Build(context.Background())
+	wd.overload[closes] = 2
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("a rise is overloaded")
+	}
+	wd.statsErr = errors.New("admin socket timeout")
+	wd.now = wd.now.Add(10 * time.Second)
+	if !w.Build(context.Background()).Overloaded {
+		t.Fatal("a failed read within the window must stay overloaded")
+	}
+	wd.now = wd.now.Add(OverloadedFor)
+	if w.Build(context.Background()).Overloaded {
+		t.Fatal("past the window a failed read is not overloaded")
+	}
+}
+
+// A processor that sheds requests makes the node overloaded, with no Envoy action active.
+func TestProcessorSheddingIsOverloaded(t *testing.T) {
+	wd := newWorld()
+	w, _ := writer(wd)
+	if w.Build(context.Background()).Overloaded {
+		t.Fatal("overloaded with nothing shed and no action active")
+	}
+	wd.processor.Overloaded = true
+	if st := w.Build(context.Background()); !st.Overloaded || !st.Processor.Up {
+		t.Fatalf("status = %+v", st)
 	}
 }
 
@@ -293,7 +372,7 @@ func TestProbeProcessor(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz/processor", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"evaluator":"available","degradedDecisions":5,"stuckEvaluatorCalls":0}`))
+		_, _ = w.Write([]byte(`{"evaluator":"available","degradedDecisions":5,"stuckEvaluatorCalls":0,"overloaded":true,"nodeLimitSheds":2,"podLimitSheds":0}`))
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(lis) }()
@@ -302,7 +381,7 @@ func TestProbeProcessor(t *testing.T) {
 		t.Fatal("503 before the first sync: down")
 	}
 	status = http.StatusOK
-	if p := probe(context.Background()); !p.Up || p.Evaluator != "available" || p.DegradedDecisions != 5 {
+	if p := probe(context.Background()); !p.Up || p.Evaluator != "available" || p.DegradedDecisions != 5 || !p.Overloaded {
 		t.Fatalf("probe = %+v", p)
 	}
 }

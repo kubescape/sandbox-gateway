@@ -54,6 +54,9 @@ func TestEgressGolden(t *testing.T) {
 	if err := l.ValidateAll(); err != nil {
 		t.Fatalf("the listener does not validate: %v", err)
 	}
+	if l.GetBypassOverloadManager() {
+		t.Error("the redirect listener must shed under overload")
+	}
 	got := stable(t, l)
 	const path = "testdata/egress.golden.json"
 	if *update {
@@ -322,6 +325,9 @@ func TestHealthListener(t *testing.T) {
 	}
 	if got := l.GetAddress().GetSocketAddress().GetPortValue(); got != 18444 {
 		t.Fatalf("port %d", got)
+	}
+	if !l.GetBypassOverloadManager() {
+		t.Error("the health listener must bypass the overload manager, or shedding fails the probes")
 	}
 	// Only on-node sources reach the chain; loopback always does.
 	for _, src := range []string{"10.0.0.5", "192.168.1.10", "10.0.0.6", "127.0.0.1"} {

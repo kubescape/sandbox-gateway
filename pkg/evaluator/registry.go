@@ -41,6 +41,12 @@ type ErrorShapes interface {
 	StreamError(provider, message string) (frame []byte, ok bool)
 }
 
+// OverloadShapes is implemented by a Registry that knows the providers' own overload answers.
+type OverloadShapes interface {
+	// OverloadResponse is the provider's overload error, which its SDK retries; ok is false with no known shape.
+	OverloadResponse(provider, message string) (status int, headers http.Header, body []byte, ok bool)
+}
+
 // noRegistry knows no provider: destClass and llm targets match nothing.
 type noRegistry struct{}
 

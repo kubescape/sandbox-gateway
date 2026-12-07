@@ -8,12 +8,13 @@ import (
 	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 )
 
-// Registry implements evaluator.Registry and evaluator.ErrorShapes. It holds no state.
+// Registry implements evaluator.Registry, evaluator.ErrorShapes and evaluator.OverloadShapes. It holds no state.
 type Registry struct{}
 
 var (
 	_ evaluator.Registry        = Registry{}
 	_ evaluator.ErrorShapes     = Registry{}
+	_ evaluator.OverloadShapes  = Registry{}
 	_ evaluator.BodyModelFields = Registry{}
 )
 
@@ -46,4 +47,9 @@ func (Registry) DenyResponse(provider, message string) (int, http.Header, []byte
 // StreamError is the provider's own frame that ends a stream.
 func (Registry) StreamError(provider, message string) ([]byte, bool) {
 	return aiproviders.GatewayStreamError(provider, message)
+}
+
+// OverloadResponse is the provider's own overload error.
+func (Registry) OverloadResponse(provider, message string) (int, http.Header, []byte, bool) {
+	return aiproviders.GatewayOverloadResponse(provider, message)
 }

@@ -30,7 +30,7 @@ func (r Record) C7() record.Record {
 		out.Verdict, out.Mode = plugin.ActionDeny, plugin.ModeEnforce
 		out.Rule = "framework." + strings.ReplaceAll(r.RejectReason, "_", "-")
 	}
-	if r.Ended == "denied" || r.Ended == "rejected" {
+	if r.Ended == "denied" || r.Ended == "rejected" || r.Ended == "shed" {
 		out.DestinationState = record.DestinationBlocked
 	}
 	if id := r.Identity; id != nil {
@@ -61,7 +61,7 @@ func (r Record) C7() record.Record {
 		"watchdog_fired":       r.WatchdogFired,
 	}
 	for k, v := range map[string]string{
-		"reject_reason": r.RejectReason, "ppv2_ignored": r.PPv2Ignored, "evaluator_error": r.EvaluatorError,
+		"reject_reason": r.RejectReason, "shed_reason": r.ShedReason, "ppv2_ignored": r.PPv2Ignored, "evaluator_error": r.EvaluatorError,
 	} {
 		if v != "" {
 			g[k] = v

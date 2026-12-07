@@ -15,7 +15,11 @@ import (
 // forwarded for each answered chunk, and the final frame when one ends the stream.
 func streamThrough(t *testing.T, contentType string, chunks [][]byte, stallAfter int, extraHeaders ...string) (bodies [][]byte, last *extprocv3.StreamedBodyResponse) {
 	t.Helper()
-	_, h := start(t, Config{Evaluator: allowAll(), ChunkBudget: testBudget, Faults: Faults{StallAfterChunks: stallAfter}})
+	budget := DefaultChunkBudget // only stall tests need the watchdog to fire fast
+	if stallAfter > 0 {
+		budget = testBudget
+	}
+	_, h := start(t, Config{Evaluator: allowAll(), ChunkBudget: budget, Faults: Faults{StallAfterChunks: stallAfter}})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	st, err := h.client.Process(ctx)

@@ -23,6 +23,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/extproc"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
 
 type emptyTable struct{}
@@ -191,7 +192,7 @@ func healthGet(t *testing.T, sock string) (int, map[string]any) {
 	}
 }
 
-func runWithHealth(t *testing.T, p PolicySource, conns conntable.Table) (grpcSock, healthSock string) {
+func runWithHealth(t *testing.T, p PolicySource, conns conntable.Table, opts ...func(*Config)) (grpcSock, healthSock string) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "app")
 	if err != nil {
@@ -201,10 +202,11 @@ func runWithHealth(t *testing.T, p PolicySource, conns conntable.Table) (grpcSoc
 	grpcSock, healthSock = filepath.Join(dir, "p.sock"), filepath.Join(dir, "h.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{Listen: "unix://" + grpcSock, HealthSocket: "unix://" + healthSock,
-			Conns: conns, Policies: p, DebugAddr: ""})
-	}()
+	cfg := Config{Listen: "unix://" + grpcSock, HealthSocket: "unix://" + healthSock, Conns: conns, Policies: p, DebugAddr: ""}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	go func() { done <- Run(ctx, cfg) }()
 	t.Cleanup(func() { cancel(); <-done })
 	return grpcSock, healthSock
 }
@@ -232,28 +234,8 @@ func TestDegradedCounterInHealthBody(t *testing.T) {
 	p.synced.Store(true)
 	gs, hs := runWithHealth(t, p, boundTable{})
 	healthGet(t, hs) // up
-	conn, err := grpc.NewClient("passthrough:///p", grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", gs)
-		}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	st, err := extprocv3.NewExternalProcessorClient(conn).Process(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	attrs, _ := structpb.NewStruct(map[string]any{"source.address": "10.0.0.5:4242"})
-	if err := st.Send(&extprocv3.ProcessingRequest{
-		Attributes: map[string]*structpb.Struct{"envoy.filters.http.ext_proc": attrs},
-		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
-			Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":path", RawValue: []byte("/v1/messages")}}}, EndOfStream: true}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.Recv(); err != nil {
+	st := openStream(t, gs)
+	if _, err := sendHeaders(st); err != nil {
 		t.Fatal(err)
 	}
 	_ = st.CloseSend()
@@ -268,4 +250,73 @@ func TestDegradedCounterInHealthBody(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// A shed request leaves the health path at 200. A pod at its own limit is
+// counted; only a node-limit shed makes the body say overloaded.
+func TestShedKeepsHealthUp(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		limit      func(*Config)
+		counter    string
+		overloaded bool
+	}{
+		{"pod limit", func(c *Config) { c.MaxPodRequests = 1 }, "podLimitSheds", false},
+		{"node limit", func(c *Config) { c.MaxNodeRequests = 1 }, "nodeLimitSheds", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) { shedKeepsHealthUp(t, tt.limit, tt.counter, tt.overloaded) })
+	}
+}
+
+func shedKeepsHealthUp(t *testing.T, limit func(*Config), counter string, overloaded bool) {
+	p := &fakePolicies{}
+	p.synced.Store(true)
+	gs, hs := runWithHealth(t, p, boundTable{}, limit, func(c *Config) { c.Providers = providers.Registry{} })
+	if _, body := healthGet(t, hs); body["overloaded"] != false || body[counter] != float64(0) {
+		t.Fatalf("before: %v", body)
+	}
+	held := openStream(t, gs)
+	if r, err := sendHeaders(held); err != nil || r.GetImmediateResponse() != nil {
+		t.Fatalf("first request: %v %v", r, err)
+	}
+	r, err := sendHeaders(openStream(t, gs))
+	if err != nil || r.GetImmediateResponse().GetStatus().GetCode() != 529 {
+		t.Fatalf("second request: %v %v", r, err)
+	}
+	code, body := healthGet(t, hs)
+	if code != http.StatusOK || body["overloaded"] != overloaded || body[counter] != float64(1) {
+		t.Fatalf("after: %d %v", code, body)
+	}
+}
+
+func openStream(t *testing.T, sock string) extprocv3.ExternalProcessor_ProcessClient {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///p", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	st, err := extprocv3.NewExternalProcessorClient(conn).Process(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// sendHeaders sends one request's headers, with no body, and returns the answer.
+func sendHeaders(st extprocv3.ExternalProcessor_ProcessClient) (*extprocv3.ProcessingResponse, error) {
+	attrs, _ := structpb.NewStruct(map[string]any{"source.address": "10.0.0.5:4242"})
+	if err := st.Send(&extprocv3.ProcessingRequest{
+		Attributes: map[string]*structpb.Struct{"envoy.filters.http.ext_proc": attrs},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+			Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+				{Key: ":path", RawValue: []byte("/v1/messages")}, {Key: ":authority", RawValue: []byte("api.anthropic.com")}}}, EndOfStream: true}},
+	}); err != nil {
+		return nil, err
+	}
+	return st.Recv()
 }
