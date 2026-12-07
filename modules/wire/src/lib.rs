@@ -16,6 +16,8 @@ pub enum Class {
     Http { method: String, version: Version },
     /// The HTTP/2 connection preface (h2 with prior knowledge).
     H2Preface,
+    /// HTTP/1 past a limit: a valid request-line prefix of MAX_REQUEST_LINE bytes, or more than MAX_LEADING_CRLF leading CR/LF.
+    HttpOverLimit,
     /// Undecided: no verdict is possible before this many more bytes arrive.
     Need(usize),
     /// Neither, or malformed.
@@ -52,8 +54,9 @@ pub fn crlf_prefix(buf: &[u8]) -> usize {
 /// Classifies the client's first bytes in linear time; after `Need(n)`, wait for `n` more bytes.
 pub fn classify(buf: &[u8]) -> Class {
     let skip = crlf_prefix(buf);
+    // Only an HTTP/1 server skips empty lines, and lenient ones skip more than the cap.
     if skip > MAX_LEADING_CRLF {
-        return Class::Other;
+        return Class::HttpOverLimit;
     }
     let rest = buf.get(skip..).unwrap_or_default();
     match rest.first() {

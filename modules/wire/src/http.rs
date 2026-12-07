@@ -18,7 +18,7 @@ pub(crate) fn request_line(buf: &[u8]) -> Class {
     let line = buf.get(..MAX_REQUEST_LINE).unwrap_or(buf);
     match parse(line) {
         Some(class) => class,
-        None if line.len() >= MAX_REQUEST_LINE => Class::Other,
+        None if line.len() >= MAX_REQUEST_LINE => Class::HttpOverLimit,
         None => Class::Need(1),
     }
 }

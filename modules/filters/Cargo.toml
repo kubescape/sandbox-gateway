@@ -1,0 +1,29 @@
+[package]
+name = "filters"
+version = "0.1.0"
+description = "The gateway's Envoy dynamic module: the sniff listener filter."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Envoy loads it as libsandbox_gateway.so (dynamic_module_config name "sandbox_gateway").
+name = "sandbox_gateway"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Test images only: a connection that starts with PANIC_TRIGGER panics in on_data.
+panic-trigger = []
+
+[dependencies]
+envoy-proxy-dynamic-modules-rust-sdk.workspace = true
+wire = { path = "../wire" }
+
+[dev-dependencies]
+envoy-proxy-dynamic-modules-rust-sdk = { workspace = true, features = ["mock"] }
+mockall = "0.15"
+
+[lints.clippy]
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"

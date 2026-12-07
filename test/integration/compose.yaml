@@ -34,6 +34,8 @@ services:
               "--name-cap", "24", "--leaf-ttl", "40s", "--renew-every", "5s",
               # NC_TLS_CONNECT_TIMEOUT changes the TLS chain, for run.sh's drain check.
               "--tls-connect-timeout", "${NC_TLS_CONNECT_TIMEOUT:-3s}",
+              # LISTENER_FILTER=stock runs Envoy's own inspectors instead of the module.
+              "--listener-filter=${LISTENER_FILTER:-module}",
               "--debug-addr", "0.0.0.0:9101"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
@@ -100,8 +102,14 @@ services:
     - /sys/fs/cgroup:/sys/fs/cgroup
     - /sys/fs/bpf:/sys/fs/bpf
 
+  # The gateway's Envoy image (build/envoy/Dockerfile): Envoy at the pinned version plus the
+  # module. Built with the panic trigger, which run.sh fires; the shipped image has none.
   envoy:
-    image: envoyproxy/envoy:${ENVOY_VERSION:-v1.40.2}
+    build:
+      context: ../..
+      dockerfile: build/envoy/Dockerfile
+      args: { MODULE_FEATURES: filters/panic-trigger }
+    image: sandbox-gateway/envoy:${IT_TAG:-it}
     depends_on:
       node-controller: { condition: service_started }
       processor: { condition: service_started }
