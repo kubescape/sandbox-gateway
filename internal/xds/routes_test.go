@@ -353,7 +353,7 @@ func TestPoliciesThatReadTheBodyStreamTheirHosts(t *testing.T) {
 func TestPolicyHostsCoverWhatTheEvaluatorMatches(t *testing.T) {
 	entries := []string{"api.openai.com", "API.OpenAI.com.", "*.openai.com", "bedrock-runtime.*.amazonaws.com", "*-aiplatform.googleapis.com",
 		"*.a.b", "x*y.example.com", "*", "*.com", "example.com:443"}
-	hosts := []string{"api.openai.com", "API.OPENAI.COM", "api.openai.com.", "x.api.openai.com", "openai.com", ".openai.com",
+	hosts := []string{"api.openai.com", "API.OPENAI.COM", "api.openai.com.", "api.openai.com..", "x.api.openai.com", "openai.com", ".openai.com",
 		"bedrock-runtime.us-east-1.amazonaws.com", "bedrock-runtime..amazonaws.com", "us-aiplatform.googleapis.com", "-aiplatform.googleapis.com",
 		"q.a.b", "xy.example.com", "xay.example.com", "example.com", "a.b"}
 	ev := evaluator.New(nil)
@@ -383,6 +383,31 @@ func TestPolicyHostsCoverWhatTheEvaluatorMatches(t *testing.T) {
 	// Negative control: the routes do not simply stream everything.
 	if matched == 0 || covered >= len(entries)*len(hosts)*len(ports) {
 		t.Fatalf("matched %d, streamed %d", matched, covered)
+	}
+}
+
+// A policy host the routes cannot express streams everything rather than nothing.
+func TestAnUntranslatablePolicyHostStreamsEverything(t *testing.T) {
+	other := request{"https", "example.org", "/"}
+	for _, h := range []string{strings.Repeat("*", 240) + "api.openai.com", "*", "[::1]"} {
+		if got, _ := pickRoute(t, tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{modelRule(h)}}), other); !got {
+			t.Errorf("entry %q: example.org does not stream", h)
+		}
+	}
+	// Negative control: a translatable entry streams its host only.
+	if got, _ := pickRoute(t, tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{modelRule("api.openai.com")}}), other); got {
+		t.Error("api.openai.com streams example.org")
+	}
+}
+
+func TestStreamAllStreamsEveryRoute(t *testing.T) {
+	routes := tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelNone), StreamAll: true})
+	if len(routes) != 1 || !streamed(t, routes[0]) {
+		t.Fatalf("routes = %v", routes)
+	}
+	// Negative control: without it, capture level none streams no ordinary host.
+	if got, _ := pickRoute(t, tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelNone)}), request{"https", "example.org", "/"}); got {
+		t.Fatal("example.org streams at level none")
 	}
 }
 

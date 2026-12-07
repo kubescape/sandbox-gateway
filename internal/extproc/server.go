@@ -80,8 +80,9 @@ const (
 
 // Faults are test-only behaviours for the hostile tests.
 type Faults struct {
-	StallAfterChunks    int // stop answering after this many response body chunks; 0 = off
-	EarlyEOSAfterEvents int // end the response after this many SSE events with synthetic terminal events; 0 = off
+	StallAfterChunks    int           // stop answering after this many response body chunks; 0 = off
+	EarlyEOSAfterEvents int           // end the response after this many SSE events with synthetic terminal events; 0 = off
+	DelayRequestHeaders time.Duration // wait this long before answering request headers; 0 = off
 }
 
 // Config configures the processor.
@@ -330,6 +331,7 @@ type txn struct {
 	sections           []plugin.PolicySection
 	in                 input // the decision table's input, set by the policy stage
 	headers            http.Header
+	bodyUnsent         bool              // the request has a body Envoy does not send on this route
 	eval               *evaluation       // nil when the request is not being evaluated
 	capture            *capture.Recorder // nil when nothing is recorded
 	held               []byte            // the newest request chunk, not forwarded until the verdict
@@ -613,6 +615,9 @@ func identityFields(id *Identity) map[string]any {
 func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn, req *extprocv3.ProcessingRequest) (*extprocv3.ProcessingResponse, error) {
 	switch v := req.Request.(type) {
 	case *extprocv3.ProcessingRequest_RequestHeaders:
+		if d := s.cfg.Faults.DelayRequestHeaders; d > 0 {
+			time.Sleep(d)
+		}
 		h := headerMap(v.RequestHeaders.GetHeaders())
 		t.rec.TransactionID = h["x-request-id"]
 		t.rec.Authority = h[":authority"]
@@ -687,6 +692,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		// The client sets the upgrade header, so it must not be a way around the evaluator:
 		// Classify gets an empty body and frames are never fed.
 		noBody := v.RequestHeaders.GetEndOfStream() || t.rec.WebSocket != nil || t.rec.HeadersOnly
+		t.bodyUnsent = t.rec.HeadersOnly && !v.RequestHeaders.GetEndOfStream() && t.rec.WebSocket == nil
 		if blocked := s.startEvaluation(t, noBody); blocked != nil {
 			return blocked, nil
 		}

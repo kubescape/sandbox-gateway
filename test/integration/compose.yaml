@@ -55,10 +55,11 @@ services:
     # The SDK run sets IT_POLICIES to its own policy file, and
     # PROCESSOR_EDIT=--remove-first-tool to remove the first tool call of each response.
     # PROCESSOR_LIMIT=--max-pod-requests=1 makes run.sh's second request in flight shed.
+    # PROCESSOR_DELAY slows the answer to request headers, for the headers-only timeout check.
     command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock",
               "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
               "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}",
-              "${PROCESSOR_LIMIT:---max-pod-requests=64}"]
+              "${PROCESSOR_LIMIT:---max-pod-requests=64}", "${PROCESSOR_DELAY:---fault-delay-request-headers=0s}"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - ${IT_POLICIES:-./policies.yaml}:/etc/it/policies.yaml:ro

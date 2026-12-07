@@ -20,6 +20,9 @@ import (
 // errEncodedBody is what Classify reads from a body with a content encoding.
 var errEncodedBody = errors.New("extproc: request body has a content encoding")
 
+// errBodyUnsent is what Classify reads on a headers-only route, so a model rule fails closed.
+var errBodyUnsent = errors.New("extproc: the route sends no request body")
+
 type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
@@ -70,6 +73,9 @@ func (s *Server) startEvaluation(t *txn, noBody bool) *extprocv3.ProcessingRespo
 	var body io.Reader = pr
 	if encodedBody(t.headers) {
 		body = errReader{errEncodedBody} // bytes Classify cannot read as sent
+	}
+	if t.bodyUnsent {
+		body = errReader{errBodyUnsent}
 	}
 	cl, err := begin(s.calls, t.ctx, func(context.Context) classified {
 		// Classify may stop reading before the end; closing the read end then

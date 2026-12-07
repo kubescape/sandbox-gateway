@@ -458,6 +458,15 @@ grep -Eq '"sse_events":[1-9]' generated/streamed-record.json
 "${COMPOSE[@]}" logs --no-color --no-log-prefix mock-anthropic | grep '"model":"streamed-route"' | tail -1 | tee generated/streamed-upstream.json
 grep -q '"accept_encoding":"identity"' generated/streamed-upstream.json
 
+echo "--- a headers-only route waits for a slow header answer (ext_proc message_timeout)"
+PROCESSOR_DELAY=--fault-delay-request-headers=1s "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
+"${COMPOSE[@]}" run --rm -T --no-deps client-other httpget -timeout 15s \
+  -post '{"model":"slow-headers","stream":true,"max_tokens":8,"messages":[]}' http://envoy:18443/v1/messages 2>&1 | result | tee generated/slow-headers.txt
+"${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
+grep -q '^200 ' generated/slow-headers.txt
+
 echo "--- negative control: a changed chain cuts a live stream"
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --model slow --wait 0 > generated/chain-live.json 2>&1 &
 live=$!

@@ -204,6 +204,28 @@ func TestAHeadersOnlyRouteIsDecidedAtTheHeaders(t *testing.T) {
 		t.Fatalf("classify %d, evaluate %d, fed %q", c, e, h.eval.body())
 	}
 
+	// Classify reads an error, not an empty body, so a model rule fails closed.
+	readErr := func(eos bool) error {
+		t.Helper()
+		ev := allowAll()
+		got := make(chan error, 1)
+		ev.classifyHook = func(body io.Reader) { _, err := body.Read(make([]byte, 1)); got <- err }
+		st, _ := start(t, Config{Evaluator: ev})
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+			ProtocolConfig: &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE},
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: eos,
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com")}}}))
+		recv(t, st)
+		return <-got
+	}
+	if err := readErr(false); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("Classify read %v, want the unsent-body error", err)
+	}
+	// Negative control: a request with no body reads a plain end of body.
+	if err := readErr(true); !errors.Is(err, io.EOF) {
+		t.Fatalf("a request with no body read %v", err)
+	}
+
 	// Negative control: a streamed route waits for the body before deciding.
 	st, h = start(t, Config{Evaluator: enforceDeny()})
 	headers(st, &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_FULL_DUPLEX_STREAMED})

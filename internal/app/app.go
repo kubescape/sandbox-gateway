@@ -84,6 +84,7 @@ func Flags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&c.Listen, "listen", "unix:///run/kubescape-sandbox/extproc.sock", "gRPC listen address: unix:///path or host:port")
 	fs.IntVar(&c.Faults.StallAfterChunks, "fault-stall-after-chunks", 0, "TEST ONLY: stop answering after N response chunks")
 	fs.IntVar(&c.Faults.EarlyEOSAfterEvents, "fault-early-eos-after-events", 0, "TEST ONLY: end the response after N SSE events with synthetic terminal events")
+	fs.DurationVar(&c.Faults.DelayRequestHeaders, "fault-delay-request-headers", 0, "TEST ONLY: wait this long before answering request headers")
 	fs.DurationVar(&c.ChunkBudget, "chunk-budget", extproc.DefaultChunkBudget, "watchdog and evaluator budget: end the response fail-closed if one chunk takes longer than this, and fail a request whose evaluator call does; 0 disables the watchdog")
 	fs.IntVar(&c.MaxEvaluatorCalls, "max-evaluator-calls", extproc.DefaultMaxEvaluatorCalls, "evaluator calls in flight, stuck ones included; past it a request is decided by the pod's fail posture")
 	fs.IntVar(&c.MaxPodRequests, "max-pod-requests", extproc.DefaultMaxPodRequests, "inference requests in flight per pod; past it the pod's new ones are shed with the provider's overload error; 0 is no limit")
@@ -186,8 +187,8 @@ func Run(ctx context.Context, c Config) error {
 		go func() { _ = hs.Serve(hl) }()
 		go func() { <-ctx.Done(); _ = hs.Close() }()
 	}
-	if c.Faults.StallAfterChunks > 0 || c.Faults.EarlyEOSAfterEvents > 0 {
-		log.Warn("fault injection enabled", "stall_after_chunks", c.Faults.StallAfterChunks, "early_eos_after_events", c.Faults.EarlyEOSAfterEvents)
+	if c.Faults != (extproc.Faults{}) {
+		log.Warn("fault injection enabled", "stall_after_chunks", c.Faults.StallAfterChunks, "early_eos_after_events", c.Faults.EarlyEOSAfterEvents, "delay_request_headers", c.Faults.DelayRequestHeaders)
 	}
 
 	lis, err := runutil.Listen(c.Listen)

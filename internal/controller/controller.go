@@ -32,6 +32,8 @@ type Controller struct {
 	// Capture returns the capture config, nil while it is not known. Nil
 	// streams every request. Call Kick after it changes.
 	Capture func() *capture.Config
+	// StreamAll streams every request, for a processor whose evaluator may read any body.
+	StreamAll bool
 	// NodeAddrs returns the node's own addresses, for the health listener's
 	// on-node check. Nil means none beyond the pods' and loopback.
 	NodeAddrs func() []netip.Addr
@@ -117,7 +119,7 @@ func (c *Controller) Reconcile(_ context.Context) error {
 	for _, p := range snap.Pods {
 		pods = append(pods, p.Addrs...)
 	}
-	in := xds.RouteInput{Sections: snap.HTTP}
+	in := xds.RouteInput{Sections: snap.HTTP, StreamAll: c.StreamAll}
 	if c.Capture != nil {
 		in.Capture = c.Capture()
 	}

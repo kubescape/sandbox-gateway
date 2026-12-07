@@ -63,7 +63,7 @@ The TLS chain:
 
 Both HTTP chains share one connection manager (`hcm.yaml`):
 
-- `ext_proc` in `FULL_DUPLEX_STREAMED` mode with `failure_mode_allow: false`, passing `source.address`, `destination.address`, `connection.requested_server_name` and `request.protocol`;
+- `ext_proc` in `FULL_DUPLEX_STREAMED` mode with `failure_mode_allow: false` and `message_timeout: 15s`, passing `source.address`, `destination.address`, `connection.requested_server_name` and `request.protocol`;
 - routes over RDS (`rds`, route configuration `egress_tls` or `egress_http`, on the same ADS stream, `initial_fetch_timeout: 0s`), so a route change replaces no chain; see "Body mode per route";
 - one virtual host for every `Host`; policy runs on the `Host` in the processor;
 - `accept-encoding: identity` on the upstream request of a streamed route only, after `ext_proc`, and `alt-svc` removed from responses;
@@ -263,6 +263,7 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-cloud-config` | `/etc/config/clusterData.json` | cluster name and account for the download |
 | `-credentials-dir` | `/etc/credentials` | the cloud secret (`account`, `accessKey`), read on every download |
 | `-capture-config-file` | `/run/sandbox-gateway-capture/config.json` | where the downloaded capture config is written for the processor, and read back for the routes |
+| `-stream-all-bodies` | off | stream every request body, for an evaluator that reads bodies the policies do not show |
 | `-capture-config-interval` | 5m | how often the capture config is downloaded |
 | `-view-file` | | pods and policy objects from a YAML file, for test stacks; no status object is written |
 | `-debug-addr` | off | `/stats` and `/debug/vars`, no authentication |
@@ -276,14 +277,17 @@ Sockets are created with mode 0660. `SANDBOX_GATEWAY_SOCKET_GID` sets their grou
 Which routes stream:
 
 - With no capture config read yet, one route streams everything, as every request did before.
-- A policy rule that reads the body streams the hosts it names: a rule with an `llm` `model` or `account`, in its target or in one of its exceptions, in a policy object that selects a pod on the node. Rules decided from the host alone (`host`, `destClass`, `llm` `provider` or `region`) read no body. Such a rule with no `host` streams every route, and nothing else is built. Each host entry gets its own route, matched as the evaluator matches it (a name exactly, or a pattern).
+- A policy rule that reads the body streams the hosts it names: a rule with an `llm` `model` or `account`, in its target or in one of its exceptions, in a policy object that selects a pod on the node. Rules decided from the host alone (`host`, `destClass`, `llm` `provider` or `region`) read no body. Such a rule with no `host`, or with a host entry the routes cannot express (an invalid or over-long pattern, an IPv6 literal), streams every route, and nothing else is built. Each other host entry gets its own route, matched as the evaluator matches it (a name exactly, or a pattern, which the evaluator matches with up to two trailing dots).
+- `-stream-all-bodies` streams every route whatever the config says, for a processor build whose evaluator reads bodies the policies do not show.
 - A capture rule at level `full` streams; `headers` and `none` do not. The default level decides the last route.
 
 Order. The capture config's rules are first match, and Envoy's virtual host domains would reorder them (an exact name beats `*.example.com`, which beats a prefix). So there is one virtual host `*`, and the routes are in the capture config's order, each matching on header matchers: `:scheme` exact (case-insensitive) for `protocol`, an RE2 regex on `:authority` for `host`, `hostPrefix` and `hostSuffix`, and `:path` contains for `pathContains`. The regexes match the host as the capture config normalizes it: case-insensitive, with an optional `:port` and one trailing dot dropped. Streaming more than a rule asks for only costs work, so the routes that just stream come first: an `:authority` with a bracket or two colons (an IPv6 literal, or a value whose host is not cut at one colon), then the policy hosts, then the capture rules in order, then the default. Routes just before the last that have its mode are dropped. A rule host longer than 253 characters, the DNS limit, or one with a colon or a bracket, matches no host these routes see and is left out.
 
 `internal/xds/routes_test.go` checks the order against `capture.Policy.Level` itself: 400 random configs over hosts with ports, trailing dots, case, IPv6 literals and paths with queries, each request routed by an RE2 simulation of Envoy's first match (Go's `regexp` is RE2). A config where Envoy's domain precedence would differ (`hostPrefix: api.` full before `host: api.example.com` headers) streams `api.example.com`; the same rules in Envoy's precedence would not, and the check sees it.
 
-The processor gets `protocol_config` with `request_body_mode: NONE` on a headers-only route and decides the request at its headers (see the processor doc). The record says `headers_only`. The processor and the node controller read the capture config on their own 5-second checks, so for a few seconds after a change the processor can want the body of a request whose route does not stream it yet; that request is recorded at headers only.
+The processor gets `protocol_config` with `request_body_mode: NONE` on a headers-only route and decides the request at its headers (see the processor doc). The record says `headers_only`. On a headers-only route `Classify` reads an error, not an empty body, so a request to a model provider has a model that cannot be read: a deny on a model or account matches it, an allow does not. That covers the seconds after a policy or capture config change before the routes follow (each side reads on its own check): such a request fails closed, and a newly `full` capture host is recorded at headers only.
+
+With bodies `NONE`, Envoy's `message_timeout` (default 200 ms) applies to the processor's answer to the headers, which can take a node-agent lookup (2 s), a DNS lookup (2 s) and two evaluator calls (3 s each). The connection manager sets 15 s. Measured on 1.40.2 before it was set: with the processor answering the headers after 1 s, a headers-only request got `504`.
 
 ### A route change drains nothing
 
@@ -390,8 +394,10 @@ Pods the view leaves out:
 | Policy rules that read the body | a model rule on a host or pattern streams that host only; with no host, everything; an account rule and a model in an exception stream too. Negative controls: a provider rule and a host rule stream nothing |
 | Policy hosts | every host the evaluator matches an entry against streams (the evaluator itself decides). Negative control: the routes do not stream everything |
 | Long hosts | a 253-character host is built, a 254-character one is not |
+| Untranslatable policy hosts | a 240-`*` pattern, `*` and an IPv6 literal stream every route. Negative control: a plain name streams its host only. Two trailing dots on a pattern host stream (with the second dot form removed, the evaluator check fails) |
+| `-stream-all-bodies` | one streamed route. Negative control: without it, level `none` streams no ordinary host |
 | The loop | routes follow the capture config and the node's policies; a burst of changes in one settle window is built once. Negative control: changes further apart are built apart |
-| The processor | a request whose `protocol_config` says `NONE` is decided at its headers. Negative control: one that says `FULL_DUPLEX_STREAMED` waits for its body (and with the fix removed the first case is not decided at the headers) |
+| The processor | a request whose `protocol_config` says `NONE` is decided at its headers, and `Classify` reads the unsent-body error (negative control: with no body it reads a plain end). Negative control: one that says `FULL_DUPLEX_STREAMED` waits for its body (and with the fix removed the first case is not decided at the headers) |
 | The node view | the http sections of the policies on the node, in name order. Negative controls: a policy for a pod on another node and one in mode `off` are left out |
 
 `internal/extproc` checks that a policy swapped between a transaction's headers and its body leaves that transaction recorded in full, and that the next transaction uses the new policy.
@@ -416,6 +422,7 @@ Pods the view leaves out:
 | Envoy overloaded | Envoy restarted with `ENVOY_MAX_HEAP_BYTES=1048576`: `stop_accepting_requests` is active, all three health paths answer 200, a request gets `503 envoy overloaded`, and the node status says overloaded. Back on the shipped bootstrap it says not overloaded. Negative control: without `bypass_overload_manager` on the health listener, `/healthz/envoy` fails and the run stops there |
 | A route change drains nothing | a 10 s SSE stream is open while the capture config changes: RDS `update_success` rises, `listener_modified` and `listener_in_place_updated` do not, and the stream completes. Negative control: the same stream while the TLS chain changes (node controller restarted with `-tls-connect-timeout 4s`) is cut, and `listener_in_place_updated` rises |
 | Headers-only routes | a plain request to a host no rule names reaches the processor with no body (`headers_only`, `request_bytes` 0, `response_chunks` 0), and the upstream gets the client's `accept-encoding: gzip`. Negative control: `api.anthropic.com`, streamed by the first rule, reaches it with its body and SSE events, and the upstream gets `identity` |
+| Slow header answers | with the processor answering request headers after 1 s (`-fault-delay-request-headers`), a headers-only request gets `200`. Negative control: without `message_timeout` it got `504` (measured before the setting was added) |
 | First match in Envoy | `hostPrefix: api.` full before `host: api.anthropic.com` headers: Envoy streams `api.anthropic.com` (the negative control above) |
 | A 253-character rule host | Envoy accepts the routes (no route NACK) |
 | Processor limits | with `-max-pod-requests=1`, then `-max-node-requests=1`: a second inference request while a slow one holds the slot gets Anthropic's 529 `overloaded_error` and the slow one completes; the health path stays 200; the node is overloaded for the node limit only; the next request goes through |

@@ -22,8 +22,9 @@ func RouteName(chain string) string { return StatPrefix(chain) }
 
 // RouteInput decides which requests stream their bodies to the processor.
 type RouteInput struct {
-	Capture  *capture.Config        // nil: not known yet, so every request streams
-	Sections []v1alpha1.HTTPSection // http sections of the policies covering a pod on this node
+	Capture   *capture.Config        // nil: not known yet, so every request streams
+	Sections  []v1alpha1.HTTPSection // http sections of the policies covering a pod on this node
+	StreamAll bool                   // every request streams, for an evaluator that reads any body
 }
 
 // route is one planned route: matchers that must all hold, and whether it streams bodies.
@@ -52,7 +53,7 @@ func (c Config) Routes(in RouteInput) ([]*routev3.RouteConfiguration, error) {
 
 // plan keeps the capture config's first match; stream-only routes go first, since extra streaming is safe.
 func plan(in RouteInput) []route {
-	if in.Capture == nil {
+	if in.Capture == nil || in.StreamAll {
 		return []route{{streamed: true}}
 	}
 	hosts, all := bodyHosts(in.Sections)
@@ -87,7 +88,7 @@ func plan(in RouteInput) []route {
 // unusualAuthority has a bracket or two colons: an IPv6 literal, or a host not cut at one colon.
 const unusualAuthority = `.*[\[\]].*|[^:]*:[^:]*:.*`
 
-// bodyHosts returns the hosts of rules reading an llm model or account; all when one names no host.
+// bodyHosts returns the hosts of rules reading an llm model or account; all when one names no host or one not translated.
 func bodyHosts(sections []v1alpha1.HTTPSection) (hosts []hostPattern, all bool) {
 	readsBody := func(t *v1alpha1.HTTPTarget) bool {
 		return t != nil && t.LLM != nil && (len(t.LLM.Model) > 0 || len(t.LLM.Account) > 0)
@@ -106,7 +107,11 @@ func bodyHosts(sections []v1alpha1.HTTPSection) (hosts []hostPattern, all bool) 
 				return nil, true
 			}
 			for _, h := range r.Target.Host {
-				if p, ok := policyHost(h); ok && !seen[p] {
+				p, ok := policyHost(h)
+				if !ok {
+					return nil, true
+				}
+				if !seen[p] {
 					seen[p] = true
 					hosts = append(hosts, p)
 				}
@@ -225,7 +230,9 @@ func policyHost(entry string) (hostPattern, bool) {
 		}
 		labels[i] = strings.Join(parts, notDotChars+"*")
 	}
-	return hostPattern{nodot: prefix + strings.Join(labels, `\.`)}, true
+	// The evaluator drops a trailing dot twice for a pattern, so up to two are allowed.
+	x := prefix + strings.Join(labels, `\.`)
+	return hostPattern{nodot: x, dot: x + `\.`}, true
 }
 
 // normalizeHost drops a port and a trailing dot and lowers the case, as capture does.

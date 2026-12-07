@@ -73,6 +73,7 @@ func main() {
 	clusterData := flag.String("cloud-config", "/etc/config/clusterData.json", "the cloud config (clusterName, accountID) for the capture config download")
 	credentials := flag.String("credentials-dir", "/etc/credentials", "the cloud secret (files account and accessKey) for the capture config download; read on every download")
 	captureFile := flag.String("capture-config-file", "/run/sandbox-gateway-capture/config.json", "where the downloaded capture config is written for the processor; read back for the routes, so point it at the processor's file when nothing is downloaded")
+	streamAll := flag.Bool("stream-all-bodies", false, "stream every request body to the processor; set it when the processor's evaluator reads bodies the policies do not show")
 	captureEvery := flag.Duration("capture-config-interval", captureconfig.DefaultInterval, "how often the capture config is downloaded")
 	debug := flag.String("debug-addr", "", "debug HTTP address (/stats, /debug/vars); it has no authentication, so keep it on loopback; empty disables")
 	flag.Parse()
@@ -141,7 +142,7 @@ func main() {
 	// The capture config the processor reads decides which routes stream bodies.
 	var captureCfg atomic.Pointer[capture.Config]
 	ctrl := &controller.Controller{
-		View: view, XDS: server, Log: log, NodeAddrs: localAddrs, Capture: captureCfg.Load,
+		View: view, XDS: server, Log: log, NodeAddrs: localAddrs, Capture: captureCfg.Load, StreamAll: *streamAll,
 		Config: xds.Config{
 			Port: uint32(*port), HealthPort: uint32(*healthPort),
 			ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,

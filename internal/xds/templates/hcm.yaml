@@ -53,6 +53,8 @@
         # false: a dead processor fails the request. A stalled processor has no Envoy
         # timeout in FULL_DUPLEX_STREAMED; the processor's own watchdog ends the stream.
         failure_mode_allow: false
+        # Bounds header answers on headers-only routes (default 200ms); covers lookup, DNS and two evaluator calls.
+        message_timeout: 15s
         processing_mode:
           request_header_mode: SEND
           response_header_mode: SEND

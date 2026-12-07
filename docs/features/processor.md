@@ -245,7 +245,7 @@ Before any body is read, a decision table (`internal/extproc/decide.go`) settles
 | No covering policy cached, otherwise | passes, degraded, nothing evaluated |
 | No evaluator | passes |
 
-On a headers-only route Envoy's first message carries `protocol_config` with `request_body_mode: NONE`. The request is then decided at its headers, as a request with no body is: `Classify` reads no body, so the model comes from the path or not at all. Waiting for a body that never comes would let the request reach the upstream undecided. The record has `headers_only: true`.
+On a headers-only route Envoy's first message carries `protocol_config` with `request_body_mode: NONE`. The request is then decided at its headers. When it has a body, `Classify` reads an error instead, as for an encoded body: a provider request's model is unreadable, so a deny on a model or account matches it and an allow does not. Waiting for a body that never comes would let the request reach the upstream undecided. The record has `headers_only: true`.
 
 Otherwise `Evaluate` runs, and an enforce-mode deny blocks unless the decision is degraded on an `allow` pod, which passes and is recorded as `would_deny`. Every TLS connection is decrypted, so there is no decrypt list to check the host against.
 

@@ -246,6 +246,7 @@ func TestTheTLSChainMintsOnDemandAndBoundsTheHandshake(t *testing.T) {
 		`"skipXffAppend": true`,
 		`"upgradeType": "websocket"`,
 		`"routeConfigName": "egress_tls"`,
+		`"messageTimeout": "15s"`,
 		`"statPrefix": "egress_tls"`,
 		`"connection.requested_server_name"`,
 		`"destination.address"`,

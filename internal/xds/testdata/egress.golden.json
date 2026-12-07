@@ -46,6 +46,7 @@
                     "connection.requested_server_name",
                     "request.protocol"
                   ],
+                  "messageTimeout": "15s",
                   "metadataOptions": {
                     "forwardingNamespaces": {
                       "untyped": [
@@ -191,6 +192,7 @@
                     "connection.requested_server_name",
                     "request.protocol"
                   ],
+                  "messageTimeout": "15s",
                   "metadataOptions": {
                     "forwardingNamespaces": {
                       "untyped": [
