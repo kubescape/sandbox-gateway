@@ -216,6 +216,7 @@ func TestParseDownloaded(t *testing.T) {
 		{"malformed version", `{"protocolVersion":"v1","enabled":true,"defaultLevel":"full"}`, "protocolVersion", Config{}},
 		{"wrong type", `{"protocolVersion":"1.0","enabled":"yes"}`, "capture config", Config{}},
 		{"not json", `<html>`, "capture config", Config{}},
+		{"null", `null`, "null", Config{}},
 	}
 	for _, tt := range tests {
 		got, err := ParseDownloaded(strings.NewReader(tt.doc))

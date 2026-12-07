@@ -41,6 +41,9 @@ func CheckURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("report receiver URL: %w", err)
 	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("report receiver URL %q: no host", raw)
+	}
 	if u.Scheme == "https" || (u.Scheme == "http" && isLoopback(u.Hostname())) {
 		return nil
 	}
@@ -161,6 +164,7 @@ type Poller struct {
 	fetches, failures, applied atomic.Int64
 	lastSuccess                atomic.Int64 // unix seconds; 0 before the first
 	lastErr                    lastError
+	sleep                      func(context.Context, time.Duration) bool // tests only; nil waits on a timer
 }
 
 // Run fetches at once, retries with backoff until the first success, then fetches every Interval.
@@ -168,21 +172,41 @@ func (p *Poller) Run(ctx context.Context) {
 	every := cmp.Or(max(p.Interval, 0), DefaultInterval)
 	retry := cmp.Or(max(p.Retry, 0), DefaultRetry)
 	for {
-		if err := p.Tick(ctx); err != nil {
+		if err := p.Tick(ctx); err != nil && ctx.Err() == nil { // not on shutdown
 			logger(p.Log).Warn("capture config download failed; keeping the last good config", "error", err)
 		}
 		wait := every
 		if p.lastSuccess.Load() == 0 {
-			wait, retry = min(retry, every), retry*2
+			wait, retry = backoff(retry, every)
 		}
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
+		wake := p.sleep
+		if wake == nil {
+			wake = sleep
+		}
+		if !wake(ctx, wait) {
 			return
-		case <-t.C:
 		}
 	}
+}
+
+// sleep waits d and reports false if ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// backoff is the wait after a failure before any success, and the next retry; both stay within [retry, every].
+func backoff(retry, every time.Duration) (wait, next time.Duration) {
+	if retry < every/2 {
+		return retry, retry * 2
+	}
+	return min(retry, every), every
 }
 
 // Tick runs one fetch, parse and write. It is not safe for concurrent use.

@@ -6,6 +6,7 @@ package capture
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -177,13 +178,16 @@ const ProtocolMajor = "1"
 
 // ParseDownloaded reads the backend's capture config: lenient on unknown fields, gated on the protocolVersion major.
 func ParseDownloaded(r io.Reader) (Config, error) {
-	var d struct {
+	var d *struct {
 		ProtocolVersion string `json:"protocolVersion"`
 		Enabled         bool   `json:"enabled"`
 		Config
 	}
 	if err := json.NewDecoder(r).Decode(&d); err != nil {
 		return Config{}, fmt.Errorf("capture config: %w", err)
+	}
+	if d == nil {
+		return Config{}, errors.New("capture config: null")
 	}
 	if v := strings.TrimSpace(d.ProtocolVersion); v != "" {
 		if major, _, _ := strings.Cut(v, "."); major != ProtocolMajor {

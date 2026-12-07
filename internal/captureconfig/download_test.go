@@ -2,6 +2,8 @@ package captureconfig
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -189,6 +191,7 @@ func TestPollerKeepsTheLastGoodConfig(t *testing.T) {
 		{"bad level", "unknown defaultLevel", 200, `{"protocolVersion":"1.0","enabled":true,"defaultLevel":"everything"}`, 0},
 		{"wrong protocolVersion major", "protocolVersion", 200, `{"protocolVersion":"2.0","enabled":false}`, 0},
 		{"not json", "capture config", 200, `<html>maintenance</html>`, 0},
+		{"null", "capture config: null", 200, `null`, 0},
 	}
 	for i, f := range failures {
 		e.answer(f.status, f.body, f.delay)
@@ -295,6 +298,7 @@ func TestCheckURL(t *testing.T) {
 	for raw, ok := range map[string]bool{
 		"https://report.example.com": true, "http://127.0.0.1:8080": true, "http://localhost:1": true, "http://[::1]:1": true,
 		"http://report.example.com": false, "http://10.0.0.1": false, "ftp://report.example.com": false, "report.example.com": false,
+		"https://": false, "https:///path": false, "http://": false, "": false,
 	} {
 		if err := CheckURL(raw); (err == nil) != ok {
 			t.Errorf("%s: error %v, want ok %v", raw, err, ok)
@@ -385,5 +389,88 @@ func TestWriteFileRefusesOverTheReadCap(t *testing.T) {
 	}
 	if got := readFile(t, path); got != "{}\n" {
 		t.Fatalf("file changed to %d bytes", len(got))
+	}
+}
+
+// The retry wait stays within [Retry, Interval] however many failures come before the first success.
+func TestBackoffStaysBounded(t *testing.T) {
+	for _, tc := range []struct{ retry, every time.Duration }{
+		{5 * time.Second, 5 * time.Minute}, {time.Millisecond, time.Hour}, {time.Nanosecond, 1<<62 + 1}, {time.Minute, time.Second},
+	} {
+		retry := tc.retry
+		var wait time.Duration
+		for i := range 200 {
+			wait, retry = backoff(retry, tc.every)
+			if wait < min(tc.retry, tc.every) || wait > tc.every {
+				t.Fatalf("retry %v, every %v: failure %d waits %v", tc.retry, tc.every, i+1, wait)
+			}
+		}
+		if wait != tc.every {
+			t.Errorf("retry %v, every %v: settles at %v, want the interval", tc.retry, tc.every, wait)
+		}
+	}
+}
+
+type warnCounter struct{ n *atomic.Int64 }
+
+func (warnCounter) Enabled(context.Context, slog.Level) bool { return true }
+func (h warnCounter) Handle(_ context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelWarn {
+		h.n.Add(1)
+	}
+	return nil
+}
+func (h warnCounter) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h warnCounter) WithGroup(string) slog.Handler      { return h }
+
+// A download cut short by shutdown is not logged as a failure.
+func TestPollerQuietOnShutdown(t *testing.T) {
+	var warns atomic.Int64
+	started := make(chan struct{})
+	p := &Poller{
+		Path: filepath.Join(t.TempDir(), "capture-config.json"),
+		Log:  slog.New(warnCounter{&warns}),
+		Fetch: func(ctx context.Context) ([]byte, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	<-started
+	cancel()
+	<-done
+	if n := warns.Load(); n != 0 {
+		t.Fatalf("%d warnings on shutdown", n)
+	}
+	if p.Stats()["failures"].(int64) != 1 {
+		t.Fatalf("stats %v", p.Stats())
+	}
+}
+
+// Run's own waits stay within [Retry, Interval] over 100 failures before any success.
+func TestRunBackoffStaysBounded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var waits []time.Duration
+	p := &Poller{
+		Path: filepath.Join(t.TempDir(), "capture-config.json"), Log: slog.New(slog.DiscardHandler),
+		Interval: time.Second, Retry: time.Millisecond,
+		Fetch: func(context.Context) ([]byte, error) { return nil, errors.New("down") },
+		sleep: func(_ context.Context, d time.Duration) bool {
+			waits = append(waits, d)
+			return len(waits) < 100
+		},
+	}
+	p.Run(ctx)
+	for i, d := range waits {
+		if d < time.Millisecond || d > time.Second {
+			t.Fatalf("wait %d is %v", i+1, d)
+		}
+	}
+	if len(waits) != 100 || waits[0] != time.Millisecond || waits[99] != time.Second {
+		t.Fatalf("%d waits, first %v, last %v", len(waits), waits[0], waits[len(waits)-1])
 	}
 }
