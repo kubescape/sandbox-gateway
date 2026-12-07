@@ -1,11 +1,9 @@
-// Package captureconfig moves the capture config from the backend to the
-// processor. The node controller downloads it (Poller) and writes it to a file
-// shared with the processor (WriteFile); the processor watches that file and
-// swaps the policy it records by (Watcher).
+// Package captureconfig downloads the capture config (Poller) and reloads it in the processor (Watcher).
 package captureconfig
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,12 +31,31 @@ const Endpoint = "/cloud/v1/aiSandbox/config"
 const (
 	DefaultInterval = 5 * time.Minute
 	DefaultTimeout  = 20 * time.Second
+	DefaultRetry    = 5 * time.Second // first retry before any success; doubles up to the interval
 	MaxBodyBytes    = 1 << 20
 )
 
-// Source fetches the capture config from the report receiver. The cluster
-// name, the account and the access key are read on every fetch, so a rotated
-// secret is picked up.
+// CheckURL refuses a report receiver URL that would send the access key in cleartext.
+func CheckURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("report receiver URL: %w", err)
+	}
+	if u.Scheme == "https" || (u.Scheme == "http" && isLoopback(u.Hostname())) {
+		return nil
+	}
+	return fmt.Errorf("report receiver URL %s: must be https (plain http only to loopback)", u.Redacted())
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+// Source fetches the capture config; the cloud config and secret are read on every fetch.
 type Source struct {
 	BaseURL         string // the report receiver's base URL
 	ClusterDataPath string // the cloud config's clusterData.json
@@ -57,9 +75,12 @@ func (s Source) Fetch(ctx context.Context) ([]byte, error) {
 	if account == "" {
 		return nil, errors.New("no account in the cloud config or the credentials")
 	}
+	if err := CheckURL(s.BaseURL); err != nil {
+		return nil, err
+	}
 	u, err := url.Parse(s.BaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("report receiver URL: %w", err)
+		return nil, err
 	}
 	u = u.JoinPath(Endpoint)
 	endpoint := u.Redacted() // for errors, without the query
@@ -83,6 +104,10 @@ func (s Source) Fetch(ctx context.Context) ([]byte, error) {
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.Do(req)
 	if err != nil {
+		var ue *url.Error // its message holds the full URL, query included
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return nil, fmt.Errorf("GET %s: %w", endpoint, err)
 	}
 	defer resp.Body.Close()
@@ -129,6 +154,7 @@ type Poller struct {
 	Path     string
 	Interval time.Duration // 0 is DefaultInterval
 	Timeout  time.Duration // per fetch; 0 is DefaultTimeout
+	Retry    time.Duration // first retry before any success; 0 is DefaultRetry
 	Log      *slog.Logger
 
 	last                       *capture.Config
@@ -137,20 +163,22 @@ type Poller struct {
 	lastErr                    lastError
 }
 
-// Run fetches at once and then every Interval until ctx ends.
+// Run fetches at once, retries with backoff until the first success, then fetches every Interval.
 func (p *Poller) Run(ctx context.Context) {
-	every := p.Interval
-	if every <= 0 {
-		every = DefaultInterval
-	}
-	t := time.NewTicker(every)
-	defer t.Stop()
+	every := cmp.Or(max(p.Interval, 0), DefaultInterval)
+	retry := cmp.Or(max(p.Retry, 0), DefaultRetry)
 	for {
 		if err := p.Tick(ctx); err != nil {
 			logger(p.Log).Warn("capture config download failed; keeping the last good config", "error", err)
 		}
+		wait := every
+		if p.lastSuccess.Load() == 0 {
+			wait, retry = min(retry, every), retry*2
+		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
 		}
@@ -186,7 +214,9 @@ func (p *Poller) tick(ctx context.Context) error {
 		return err
 	}
 	if p.last != nil && reflect.DeepEqual(*p.last, c) {
-		return nil
+		if _, err := os.Stat(p.Path); err == nil {
+			return nil
+		} // else the file went away: write it again
 	}
 	if err := WriteFile(p.Path, c); err != nil {
 		return err

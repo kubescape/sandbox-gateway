@@ -161,6 +161,9 @@ func main() {
 	// The capture config, downloaded for the processor.
 	var poller *captureconfig.Poller
 	if *reportReceiver != "" {
+		if err := captureconfig.CheckURL(*reportReceiver); err != nil {
+			fatal(log, "capture config download", err)
+		}
 		poller = &captureconfig.Poller{
 			Fetch: captureconfig.Source{BaseURL: *reportReceiver, ClusterDataPath: *clusterData, CredentialsDir: *credentials}.Fetch,
 			Path:  *captureFile, Interval: *captureEvery, Log: log,

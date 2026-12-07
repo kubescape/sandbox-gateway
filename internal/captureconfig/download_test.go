@@ -215,7 +215,7 @@ func TestPollerKeepsTheLastGoodConfig(t *testing.T) {
 	if err := p.Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := readFile(t, p.Path); got != `{}` {
+	if got := readFile(t, p.Path); got != "{}\n" {
 		t.Fatalf("disabled config written as %q", got)
 	}
 	if p.Stats()["last_error"] != "" || p.Stats()["last_success_unix"].(int64) == 0 {
@@ -288,5 +288,102 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestCheckURL(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://report.example.com": true, "http://127.0.0.1:8080": true, "http://localhost:1": true, "http://[::1]:1": true,
+		"http://report.example.com": false, "http://10.0.0.1": false, "ftp://report.example.com": false, "report.example.com": false,
+	} {
+		if err := CheckURL(raw); (err == nil) != ok {
+			t.Errorf("%s: error %v, want ok %v", raw, err, ok)
+		}
+	}
+	clusterData, credDir := cloudFiles(t, "acct-1", "key-1")
+	s := Source{BaseURL: "http://report.example.com", ClusterDataPath: clusterData, CredentialsDir: credDir}
+	if _, err := s.Fetch(context.Background()); err == nil || !strings.Contains(err.Error(), "must be https") {
+		t.Fatalf("plain http fetch: %v", err)
+	}
+}
+
+// Errors name the endpoint but not the account or the cluster.
+func TestErrorsHideTheQuery(t *testing.T) {
+	e := newEndpoint(t)
+	p := newPoller(t, e)
+	e.srv.Close() // connection refused
+	err := p.Tick(context.Background())
+	if err == nil {
+		t.Fatal("no error")
+	}
+	for _, msg := range []string{err.Error(), p.Stats()["last_error"].(string)} {
+		if !strings.Contains(msg, Endpoint) || strings.Contains(msg, "customerGUID") || strings.Contains(msg, "acct-1") || strings.Contains(msg, "c-1") {
+			t.Errorf("error %q", msg)
+		}
+	}
+}
+
+func TestPollerRetriesBeforeTheFirstSuccess(t *testing.T) {
+	e := newEndpoint(t)
+	p := newPoller(t, e)
+	p.Interval, p.Retry = time.Hour, 5*time.Millisecond
+	e.answer(500, ``, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.Run(ctx)
+	waitFor(t, func() bool { return p.Stats()["failures"].(int64) >= 3 })
+	e.answer(200, goodDoc, 0)
+	waitFor(t, func() bool { return p.Stats()["applied"].(int64) == 1 })
+	// After a success it waits the interval: no more fetches.
+	n := p.Stats()["fetches"].(int64)
+	time.Sleep(100 * time.Millisecond)
+	if got := p.Stats()["fetches"].(int64); got != n {
+		t.Fatalf("%d fetches after the first success, want none within the interval", got-n)
+	}
+}
+
+func TestPollerRewritesAMissingFile(t *testing.T) {
+	e := newEndpoint(t)
+	p := newPoller(t, e)
+	e.answer(200, goodDoc, 0)
+	must(t, p.Tick(context.Background()))
+	must(t, os.Remove(p.Path))
+	must(t, p.Tick(context.Background()))
+	if _, err := os.Stat(p.Path); err != nil {
+		t.Fatalf("the unchanged config was not written again: %v", err)
+	}
+}
+
+// A body near the cap full of <, > and & is written unescaped and read back by the Watcher.
+func TestNearCapConfigRoundTrips(t *testing.T) {
+	e := newEndpoint(t)
+	p := newPoller(t, e)
+	host := strings.Repeat("&<>", 1000)
+	var rules []string
+	for len(strings.Join(rules, ",")) < MaxBodyBytes-5000 {
+		rules = append(rules, `{"pathContains":"`+host+`","level":"full"}`)
+	}
+	body := `{"protocolVersion":"1.0","enabled":true,"rules":[` + strings.Join(rules, ",") + `]}`
+	if len(body) > MaxBodyBytes {
+		t.Fatalf("test body %d bytes", len(body))
+	}
+	e.answer(200, body, 0)
+	must(t, p.Tick(context.Background()))
+	w := &Watcher{Path: p.Path, Target: new(atomic.Pointer[capture.Policy])}
+	must(t, w.Load())
+	if got := w.Target.Load().Level("https", "h", "/x"+host); got != capture.LevelFull {
+		t.Fatalf("level %q", got)
+	}
+}
+
+func TestWriteFileRefusesOverTheReadCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capture-config.json")
+	must(t, WriteFile(path, capture.Config{}))
+	big := capture.Config{Rules: []capture.Rule{{PathContains: strings.Repeat("x", MaxBodyBytes), Level: capture.LevelFull}}}
+	if err := WriteFile(path, big); err == nil {
+		t.Fatal("no error")
+	}
+	if got := readFile(t, path); got != "{}\n" {
+		t.Fatalf("file changed to %d bytes", len(got))
 	}
 }

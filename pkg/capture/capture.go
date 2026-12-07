@@ -175,9 +175,7 @@ func ParseConfig(r io.Reader) (Config, error) {
 // ProtocolMajor is the capture config protocol major version the gateway reads.
 const ProtocolMajor = "1"
 
-// ParseDownloaded reads the capture config the backend serves. It ignores
-// fields the gateway does not read, refuses another protocolVersion major and
-// any bad value present, and records nothing unless enabled is true.
+// ParseDownloaded reads the backend's capture config: lenient on unknown fields, gated on the protocolVersion major.
 func ParseDownloaded(r io.Reader) (Config, error) {
 	var d struct {
 		ProtocolVersion string `json:"protocolVersion"`
@@ -192,11 +190,11 @@ func ParseDownloaded(r io.Reader) (Config, error) {
 			return Config{}, fmt.Errorf("capture config: protocolVersion %q, want major %s", v, ProtocolMajor)
 		}
 	}
+	if !d.Enabled {
+		return Config{}, nil // records nothing, whatever else it says
+	}
 	if err := d.validate(); err != nil {
 		return Config{}, err
-	}
-	if !d.Enabled {
-		return Config{}, nil
 	}
 	return d.Config, nil
 }

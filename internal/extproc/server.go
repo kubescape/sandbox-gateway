@@ -119,8 +119,7 @@ type Config struct {
 	// (internal/renumber). Removal has no rule yet (plan decision 8): only
 	// test programs set it.
 	Remove func() renumber.Filter
-	// Capture holds what each transaction records; nil or empty records nothing.
-	// A transaction keeps the policy it began with.
+	// Capture is the policy new transactions record by; nil or empty records nothing.
 	Capture *atomic.Pointer[capture.Policy]
 	// Exporter receives each captured transaction; nil drops them.
 	Exporter capture.Exporter

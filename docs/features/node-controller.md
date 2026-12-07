@@ -180,17 +180,17 @@ The processor records by the capture config. The node controller downloads it fr
 
 The download:
 
-- `GET <-report-receiver-url>/cloud/v1/aiSandbox/config?customerGUID=<account>&clusterName=<cluster>` with the access key in `X-API-KEY`. The cluster name comes from the cloud config (`-cloud-config`, `clusterName`); the account from the cloud secret's `account` file under `-credentials-dir`, else the cloud config's `accountID`; the key from the secret's `accessKey` file. All three are read on every download, so a rotated secret is used at the next one. No account is an error.
-- Once at start, then every 5 minutes (`-capture-config-interval`). Each download is bounded at 20 seconds. Only a 200 is accepted, and a body over 1 MiB is refused. Redirects are not followed, so the key goes to that endpoint or nowhere.
-- The body is parsed by `capture.ParseDownloaded`. It ignores fields the gateway does not read (`tlsOffsets`, the volume caps, the agent toggles and any added later), so a newer backend does not break an older gateway. It refuses a `protocolVersion` whose major is not `1`, and any value the gateway reads that is bad: an unknown level or a negative cap. A missing `protocolVersion` is accepted. `enabled` must be `true` for anything to be recorded; `false` or missing gives an empty config, which records nothing.
-- The parsed config is written only when it differs from the last one written, compared field by field, so a reordered or re-spaced body, or a change in a field the gateway ignores, writes nothing. It is written to `-capture-config-file` as a temp file in the same directory renamed over the old one, in the form the processor's strict parser reads.
+- `GET <-report-receiver-url>/cloud/v1/aiSandbox/config?customerGUID=<account>&clusterName=<cluster>` with the access key in `X-API-KEY`. The cluster name comes from the cloud config (`-cloud-config`, `clusterName`); the account from the cloud secret's `account` file under `-credentials-dir`, else the cloud config's `accountID`; the key from the secret's `accessKey` file. All three are read on every download, so a rotated secret is used at the next one. No account is an error. The URL must be `https`: the key would otherwise cross the network in cleartext. Plain `http` is accepted only to a loopback host (test stacks); any other URL stops the node controller at start.
+- Once at start. Until the first good download it retries after 5 seconds, doubling up to the interval, so a fresh pod whose first download fails does not wait a full interval. After that, every 5 minutes (`-capture-config-interval`). Each download is bounded at 20 seconds. Only a 200 is accepted, and a body over 1 MiB is refused. Redirects are not followed, so the key goes to that endpoint or nowhere. Errors name the endpoint without the query, so the account and cluster name stay out of logs and `last_error`.
+- The body is parsed by `capture.ParseDownloaded`. It ignores fields the gateway does not read (`tlsOffsets`, the volume caps, the agent toggles and any added later), so a newer backend does not break an older gateway. It refuses a `protocolVersion` whose major is not `1`. `enabled` must be `true` for anything to be recorded; `false` or missing gives an empty config, which records nothing, and the rest of the payload is not checked, so a disabled config with a level a newer backend added still switches capture off. With `enabled: true`, any value the gateway reads that is bad (an unknown level, a negative cap) refuses the payload. A missing `protocolVersion` is accepted.
+- The parsed config is written only when it differs from the last one written, compared field by field, or when the file has gone away; a reordered or re-spaced body, or a change in a field the gateway ignores, writes nothing. It is written to `-capture-config-file` as a temp file in the same directory renamed over the old one, in the form the processor's strict parser reads, without HTML escaping. A result over 1 MiB, which the processor would not read, is refused and counted as a failure.
 - Any failure (a network error, a timeout, a status other than 200, an oversized body, a payload that does not parse, a failed write) leaves the file as it is: the processor keeps recording by the last good config. Nothing switches capture off on failures. Before the first good download there is no file, and the processor records nothing. The file is in an `emptyDir`, so it outlives a node controller restart.
 
 The processor reloads the file when it changes; see the processor doc. Failures are logged and counted on the debug server (`/stats`, `capture_config`: `fetches`, `failures`, `applied`, `last_success_unix`, `last_error`). The node status has no capture config field yet.
 
 What the chart needs for the download:
 
-- `-report-receiver-url`: the report receiver's base URL.
+- `-report-receiver-url`: the report receiver's base URL, `https`.
 - The cloud config ConfigMap's `clusterData.json` at `/etc/config/clusterData.json` and the cloud secret (`account`, `accessKey`) at `/etc/credentials`, both read-only, on the node-controller container only. Mount the secret as a directory, not a `subPath`, so a rotated key reaches the file.
 - An `emptyDir` mounted at `/run/sandbox-gateway-capture`, writable in the node-controller container and read-only in the processor, and the processor started with `-capture-config=/run/sandbox-gateway-capture/config.json`. It is not `/run/kubescape-sandbox`, which node-agent mounts too, nor `/run/sandbox-gateway`, which holds Envoy's admin socket.
 - Egress from the gateway pods to the report receiver.
@@ -241,7 +241,7 @@ With `-view-file` there is no API server and no status object is written.
 | `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS chain |
 | `-tls-cluster` | `orig_dst_tls` | the bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock |
 | `-processor-health-socket` | `/run/kubescape-sandbox/processor-health.sock` | read for the node status |
-| `-report-receiver-url` | | base URL the capture config is downloaded from; empty turns the download off |
+| `-report-receiver-url` | | base URL (https) the capture config is downloaded from; empty turns the download off |
 | `-cloud-config` | `/etc/config/clusterData.json` | cluster name and account for the download |
 | `-credentials-dir` | `/etc/credentials` | the cloud secret (`account`, `accessKey`), read on every download |
 | `-capture-config-file` | `/run/sandbox-gateway-capture/config.json` | where the downloaded capture config is written for the processor |
@@ -312,11 +312,15 @@ Pods the view leaves out:
 | Rule | Check |
 |---|---|
 | The request | path, `customerGUID`, `clusterName` and `X-API-KEY`; the secret's account wins over the cloud config's, which is the fallback; a rotated key is sent on the next download; no account is an error |
+| HTTPS only | `https` and loopback `http` are accepted; `http` to any other host and other schemes are refused, before any request |
+| Errors hide the query | a refused connection's error and `last_error` name the endpoint and hold no `customerGUID`, account or cluster name |
+| Retry before the first success | with a one-hour interval, failed downloads are retried within milliseconds (`Retry`), and after the first success nothing is fetched until the interval |
 | No redirects | a 302 to another server is an error and that server never gets the key |
 | Keep the last good config | after a good download, a 503, a 404, a timeout (bounded by the per-download timeout), a body over 1 MiB, a bad level, `protocolVersion` 2.0 and a non-JSON body each leave the file unchanged and are counted with a last error |
-| Lenient parse | unknown fields at the top and inside rules are ignored; `enabled:false` or missing records nothing; a bad value is refused even with `enabled:false` (`pkg/capture`) |
-| Applied once | the same config three times, reordered and with extra fields, is written once; a change is written as a new file and no temp file is left |
-| The processor's reload | a missing file records nothing and is not an error at start, a bad one is; a file that appears is loaded; a bad file keeps the policy and is counted; a change swaps it; the same config again does not; a removed file keeps the policy |
+| Lenient parse | unknown fields at the top and inside rules are ignored; `enabled:false` or missing records nothing, even with a level the gateway does not know; with `enabled:true` a bad value is refused (`pkg/capture`) |
+| Applied once | the same config three times, reordered and with extra fields, is written once; a change is written as a new file and no temp file is left; an unchanged config is written again when the file was removed |
+| The read cap | a body near 1 MiB full of `<`, `>` and `&` is written unescaped and the processor loads it; a config that encodes over 1 MiB is not written |
+| The processor's reload | a missing file records nothing and is not an error at start, a bad one is; a file that appears is loaded; a bad file keeps the policy and is counted; a change swaps it; the same config again does not; a removed file keeps the policy; a missing file is warned about again once per `MissingWarn`, not on every check |
 | Atomic writes | a reader that keeps parsing the file while it is rewritten never sees part of one |
 | Reload race | eight goroutines begin and record transactions while the policy is swapped every millisecond; each transaction records as its own level says |
 

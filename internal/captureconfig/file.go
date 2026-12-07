@@ -1,6 +1,8 @@
 package captureconfig
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,14 +19,23 @@ import (
 	"github.com/kubescape/sandbox-gateway/pkg/capture"
 )
 
-// DefaultCheckEvery is how often the processor looks at the file.
-const DefaultCheckEvery = 5 * time.Second
+// Defaults for the Watcher.
+const (
+	DefaultCheckEvery  = 5 * time.Second
+	DefaultMissingWarn = 5 * time.Minute
+)
 
-// WriteFile writes c to path atomically: a reader sees the old file or the new one, never part of one.
+// WriteFile writes c to path atomically, refusing one the Watcher could not read.
 func WriteFile(path string, c capture.Config) error {
-	b, err := json.Marshal(c)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(c); err != nil {
 		return err
+	}
+	b := buf.Bytes()
+	if len(b) > MaxBodyBytes {
+		return fmt.Errorf("capture config encodes to %d bytes, over %d", len(b), MaxBodyBytes)
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".capture-config-*")
 	if err != nil {
@@ -46,31 +57,25 @@ func WriteFile(path string, c capture.Config) error {
 	return os.Rename(tmp, path)
 }
 
-// Watcher keeps Target at the policy built from the capture config file at
-// Path. A missing file records nothing until it appears; a file that does not
-// parse keeps the last good policy. A transaction keeps the policy it began with.
+// Watcher keeps Target at the policy from the file at Path, keeping the last good one on errors.
 type Watcher struct {
-	Path   string
-	Every  time.Duration                        // 0 is DefaultCheckEvery
-	Build  func(capture.Config) *capture.Policy // nil is capture.NewPolicy with the default mask
-	Target *atomic.Pointer[capture.Policy]
-	Log    *slog.Logger
+	Path        string
+	Every       time.Duration                        // 0 is DefaultCheckEvery
+	MissingWarn time.Duration                        // re-warn while the file is missing; 0 is DefaultMissingWarn
+	Build       func(capture.Config) *capture.Policy // nil is capture.NewPolicy with the default mask
+	Target      *atomic.Pointer[capture.Policy]
+	Log         *slog.Logger
 
 	last              *capture.Config
 	reloads, failures atomic.Int64
 	lastErr           lastError
+	warnedMissing     time.Time
 }
 
 // Load reads the file once. Only a file that exists and does not parse is an error.
 func (w *Watcher) Load() error {
-	changed, err := w.check()
-	if err != nil {
-		return err
-	}
-	if !changed {
-		logger(w.Log).Warn("no capture config yet; recording nothing until it appears", "path", w.Path)
-	}
-	return nil
+	_, err := w.check()
+	return err
 }
 
 // Run checks the file every Every until ctx ends.
@@ -105,13 +110,22 @@ func (w *Watcher) Run(ctx context.Context) {
 func (w *Watcher) check() (bool, error) {
 	f, err := os.Open(w.Path)
 	if errors.Is(err, fs.ErrNotExist) {
+		w.warnMissing()
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = f.Close() }()
-	c, err := capture.ParseConfig(io.LimitReader(f, MaxBodyBytes))
+	w.warnedMissing = time.Time{}
+	b, err := io.ReadAll(io.LimitReader(f, MaxBodyBytes+1))
+	if err != nil {
+		return false, err
+	}
+	if len(b) > MaxBodyBytes {
+		return false, fmt.Errorf("%s: over %d bytes", w.Path, MaxBodyBytes)
+	}
+	c, err := capture.ParseConfig(bytes.NewReader(b))
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", w.Path, err)
 	}
@@ -125,6 +139,20 @@ func (w *Watcher) check() (bool, error) {
 	}
 	w.last = &c
 	return true, nil
+}
+
+// warnMissing logs a missing file at most once per MissingWarn.
+func (w *Watcher) warnMissing() {
+	every := cmp.Or(max(w.MissingWarn, 0), DefaultMissingWarn)
+	if !w.warnedMissing.IsZero() && time.Since(w.warnedMissing) < every {
+		return
+	}
+	w.warnedMissing = time.Now()
+	if w.last == nil {
+		logger(w.Log).Warn("no capture config file; recording nothing until it appears", "path", w.Path)
+	} else {
+		logger(w.Log).Warn("capture config file missing; keeping the last good policy", "path", w.Path)
+	}
 }
 
 // Stats is the watcher's state for the debug server.

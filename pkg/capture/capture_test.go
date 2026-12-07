@@ -210,7 +210,7 @@ func TestParseDownloaded(t *testing.T) {
 		{"enabled missing", `{"protocolVersion":"1.0","defaultLevel":"full"}`, "", Config{}},
 		{"bad default level", `{"protocolVersion":"1.0","enabled":true,"defaultLevel":"header"}`, "unknown defaultLevel", Config{}},
 		{"bad rule level", `{"protocolVersion":"1.0","enabled":true,"rules":[{"host":"a","level":"all"}]}`, "unknown level", Config{}},
-		{"bad level while disabled", `{"protocolVersion":"1.0","enabled":false,"defaultLevel":"header"}`, "unknown defaultLevel", Config{}},
+		{"unknown level while disabled", `{"protocolVersion":"1.1","enabled":false,"defaultLevel":"body","rules":[{"host":"a","level":"body"}]}`, "", Config{}},
 		{"negative cap", `{"protocolVersion":"1.0","enabled":true,"maxFragmentBytes":-1}`, "negative cap", Config{}},
 		{"wrong major", `{"protocolVersion":"2.0","enabled":true,"defaultLevel":"full"}`, "protocolVersion", Config{}},
 		{"malformed version", `{"protocolVersion":"v1","enabled":true,"defaultLevel":"full"}`, "protocolVersion", Config{}},

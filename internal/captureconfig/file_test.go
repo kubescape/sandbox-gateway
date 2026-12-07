@@ -2,6 +2,7 @@ package captureconfig
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,5 +210,36 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+type countHandler struct {
+	slog.Handler
+	n *atomic.Int64
+}
+
+func (countHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h countHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == slog.LevelWarn && strings.Contains(r.Message, "no capture config file") {
+		h.n.Add(1)
+	}
+	return nil
+}
+
+// A missing file is warned about again while it stays missing, but not on every check.
+func TestWatcherRewarnsWhileMissing(t *testing.T) {
+	var n atomic.Int64
+	w := newWatcher(t)
+	w.Every, w.MissingWarn = time.Millisecond, 40*time.Millisecond
+	w.Log = slog.New(countHandler{slog.DiscardHandler, &n})
+	must(t, w.Load())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+	time.Sleep(400 * time.Millisecond)
+	cancel()
+	if got := n.Load(); got < 3 || got > 15 { // about 10; every 1ms check would be hundreds
+		t.Fatalf("%d warnings in 400ms with one per 40ms", got)
 	}
 }
