@@ -111,13 +111,19 @@ fn parse_hello(msg: &[u8]) -> Option<Class> {
         if !r.is_empty() {
             return None;
         }
+        let mut seen = [0u64; 1024]; // one bit per extension type
         while !exts.is_empty() {
             let typ = exts.u16()?;
             let data = exts.vec16()?;
+            let word = seen.get_mut(usize::from(typ >> 6))?;
+            let bit = 1u64 << (typ & 63);
+            if *word & bit != 0 {
+                return None; // duplicate extension
+            }
+            *word |= bit;
             match typ {
-                EXT_SERVER_NAME if sni.is_none() => sni = Some(server_name(data)?),
-                EXT_ALPN if alpn.is_none() => alpn = Some(protocols(data)?),
-                EXT_SERVER_NAME | EXT_ALPN => return None, // duplicate
+                EXT_SERVER_NAME => sni = Some(server_name(data)?),
+                EXT_ALPN => alpn = Some(protocols(data)?),
                 _ => {}
             }
         }

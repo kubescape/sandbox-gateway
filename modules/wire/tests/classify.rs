@@ -285,6 +285,14 @@ fn malformed_hellos() {
             "duplicate ALPN",
             [alpn_ext(&[b"h2"]), alpn_ext(&[b"h2"])].concat(),
         ),
+        (
+            "duplicate extended_master_secret",
+            [sni_ext(b"a.com"), ext(23, &[]), ext(23, &[])].concat(),
+        ),
+        (
+            "duplicate GREASE",
+            [ext(0x0a0a, &[]), ext(0x0a0a, &[0])].concat(),
+        ),
         ("empty ALPN list", ext(16, &vec16(&[]))),
         ("empty protocol", alpn_ext(&[b""])),
         ("extension past the block", vec![0, 5, 0, 9, 1]),

@@ -47,7 +47,7 @@ It is a pure function: no state between calls and no I/O, and its work is linear
 - The vectors in the message (session id, cipher suites, compression, extensions) nest exactly, with no bytes left over.
 - `server_name` holds exactly one `host_name` of 1 to 255 bytes. The classifier also requires printable ASCII, because Envoy's API takes the name as a string; BoringSSL rejects only an empty name or a NUL.
 - ALPN holds at least one name and no empty names. Names that are not UTF-8 are skipped.
-- A second `server_name` or ALPN extension makes the hello malformed.
+- Any extension type that appears twice makes the hello malformed.
 - Bytes after the handshake message (early data, the rest of the record) are not looked at.
 
 **HTTP/1.** The request line is `method SP target SP HTTP/1.x`, ended by CRLF or a bare LF, and it must end within `MAX_REQUEST_LINE` (8,192) bytes. The method is any RFC 9110 token of up to 32 characters, the same alphabet as Envoy's `http_inspector`, so WebDAV and other extension methods count as HTTP. The target is any run of bytes other than a space, a control character or DEL. Other versions, including `HTTP/2.0` on a request line, are `Other`.
