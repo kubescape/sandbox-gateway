@@ -50,7 +50,9 @@ jobs:
           cargo fmt --check
           (cd fuzz && cargo fmt --check)
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       # --all-features includes the panic trigger, which the panic test needs.
       - name: Tests
         run: cargo test --locked --workspace --all-features
@@ -109,7 +111,7 @@ jobs:
       - name: Envoy loads the sniff filter
         run: |
           docker run --rm -i --entrypoint sh sandbox-gateway-envoy:ci -c \
-            'cat > /tmp/sniff.yaml && envoy --mode validate -c /tmp/sniff.yaml && ! grep -aq "sniff: panic trigger" "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH/libsandbox_gateway.so"' <<'EOF'
+            'cat > /tmp/sniff.yaml && envoy --mode validate -c /tmp/sniff.yaml && ! grep -aq SANDBOX-GATEWAY-PANIC "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH/libsandbox_gateway.so"' <<'EOF'
           static_resources:
             listeners:
             - address: { socket_address: { address: 0.0.0.0, port_value: 18443 } }

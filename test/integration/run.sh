@@ -174,7 +174,8 @@ out=$(raw client --hello --sni "hung-$RANDOM.example.org")
 "${COMPOSE[@]}" unpause node-controller >/dev/null
 echo "$out"
 echo "$out" | grep -Eq '^(alert:[0-9]+|closed) '
-[ "$(ms "$out")" -ge 2500 ] && [ "$(ms "$out")" -lt 8000 ]
+[ "$(ms "$out")" -ge 2500 ]
+[ "$(ms "$out")" -lt 8000 ]
 
 echo "--- plain HTTP goes through the HTTP chain to the original destination"
 # other-pod's connections were going to the mock's plain HTTP port.
@@ -242,8 +243,16 @@ before=$(l4count 172.30.0.21)
 out=$(raw client --hex 1603010200)
 echo "$out"
 echo "$out" | grep -Eq '^(alert:[0-9]+|closed) '
+# Closed by the TLS chain's handshake timeout (3s here) after the listener filter timeout (1s).
+# Two tests, not an && list: set -e ignores a failure on the left of &&.
+[ "$(ms "$out")" -ge 3500 ]
+[ "$(ms "$out")" -lt 8000 ]
 sleep 2
 [ "$(l4count 172.30.0.21)" = "$before" ]
+# The module counts it on the next accepted connection.
+raw client --send 'SSH-2.0-flush\r\n' >/dev/null
+envoystat sniff_tls_timeout | tee generated/tls-timeout-stat.txt
+grep -Eq 'sniff_tls_timeout: [1-9]' generated/tls-timeout-stat.txt
 
 echo "--- a panic in the module closes its own connection; Envoy and the others keep working"
 "${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt --host api.anthropic.com --hold 8s > generated/hold-panic.txt 2>/dev/null &
@@ -340,7 +349,8 @@ health client /healthz/certs | tee generated/health-certs-later.txt
 first=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs.txt)
 later=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs-later.txt)
 echo "$first -> $later"
-[ -n "$later" ] && [ "$first" != "$later" ]
+[ -n "$later" ]
+[ "$first" != "$later" ]
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 30s | tail -1 | grep -q '"stop_reason":"end_turn"'
 ncstats | grep -Eo '"renewed":[0-9]+' | tee generated/renewed.txt
 grep -Eq '"renewed":[1-9]' generated/renewed.txt
@@ -400,7 +410,8 @@ fp_before=$(health client /healthz/certs | grep -Eo '"rootFingerprint":"[0-9a-f]
 for _ in $(seq 1 30); do health client /healthz/certs | grep -q '^200 ' && break; sleep 1; done
 fp_after=$(health client /healthz/certs | grep -Eo '"rootFingerprint":"[0-9a-f]{64}"')
 echo "$fp_before -> $fp_after"
-[ -n "$fp_after" ] && [ "$fp_before" != "$fp_after" ]
+[ -n "$fp_after" ]
+[ "$fp_before" != "$fp_after" ]
 # Envoy now serves leaves under the new root: a client that trusts only the new one verifies.
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 30s | tail -1 | grep -q '"stop_reason":"end_turn"'
 

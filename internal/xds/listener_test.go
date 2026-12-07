@@ -87,12 +87,24 @@ func filterNames(l *listenerv3.Listener) []string {
 }
 
 func TestTheModuleReplacesBothInspectors(t *testing.T) {
-	module, err := Config{}.Egress(pods())
+	// The default is stock: today's listener, which any Envoy image accepts.
+	def, err := Config{}.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stockGolden, err := Config{ListenerFilter: ListenerFilterStock}.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(def, stockGolden) {
+		t.Fatal("the default listener must be the stock one")
+	}
+	module, err := Config{ListenerFilter: ListenerFilterModule}.Egress(pods())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, want := filterNames(module), []string{"envoy.filters.listener.original_dst", "sandbox_gateway.sniff"}; !slices.Equal(got, want) {
-		t.Fatalf("default listener filters = %v, want %v", got, want)
+		t.Fatalf("module listener filters = %v, want %v", got, want)
 	}
 	cfg := &dynamicmodulelistenerv3.DynamicModuleListenerFilter{}
 	if err := module.GetListenerFilters()[1].GetTypedConfig().UnmarshalTo(cfg); err != nil {

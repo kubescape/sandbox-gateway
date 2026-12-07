@@ -193,8 +193,18 @@ fn random_bytes_never_panic_and_tls_is_never_l4() {
     }
 }
 
-fn counted(f: &mut MockEnvoyListenerFilter) {
-    f.expect_increment_counter().returning(|_, _| Ok(()));
+const TLS: EnvoyCounterId = EnvoyCounterId(0);
+const HTTP: EnvoyCounterId = EnvoyCounterId(1);
+const L4: EnvoyCounterId = EnvoyCounterId(2);
+const DENIED: EnvoyCounterId = EnvoyCounterId(3);
+const TLS_TIMEOUT: EnvoyCounterId = EnvoyCounterId(4);
+
+/// Expects exactly one increment of `id` by `n`; any other counter fails the test.
+fn counted(f: &mut MockEnvoyListenerFilter, id: EnvoyCounterId, n: u64) {
+    f.expect_increment_counter()
+        .with(eq(id), eq(n))
+        .times(1)
+        .returning(|_, _| Ok(()));
 }
 
 fn with_bytes(f: &mut MockEnvoyListenerFilter, bytes: Vec<u8>) {
@@ -202,22 +212,25 @@ fn with_bytes(f: &mut MockEnvoyListenerFilter, bytes: Vec<u8>) {
         .returning(move || Some(EnvoyBuffer::new(&bytes)));
 }
 
+fn sniff_with(timeouts: Arc<AtomicU64>) -> Sniff {
+    let counters = Counters {
+        tls: TLS,
+        http: HTTP,
+        l4: L4,
+        denied: DENIED,
+        tls_timeout: TLS_TIMEOUT,
+    };
+    Sniff::new(counters, timeouts)
+}
+
 fn sniff() -> Sniff {
-    Sniff {
-        counters: Counters {
-            tls: EnvoyCounterId(0),
-            http: EnvoyCounterId(1),
-            l4: EnvoyCounterId(2),
-            denied: EnvoyCounterId(3),
-        },
-        tls_marked: false,
-    }
+    sniff_with(Arc::default())
 }
 
 #[test]
 fn filter_sets_tls_lowercase_sni_and_alpn() {
     let mut f = MockEnvoyListenerFilter::new();
-    counted(&mut f);
+    counted(&mut f, TLS, 1);
     let msg = hello_msg("API.Example.com", &ext(16, &vec16(b"\x02h2\x08http/1.1")));
     with_bytes(&mut f, records(&msg, 16384));
     f.expect_set_detected_transport_protocol()
@@ -238,7 +251,7 @@ fn filter_sets_tls_lowercase_sni_and_alpn() {
 #[test]
 fn filter_drains_crlf_and_sets_http() {
     let mut f = MockEnvoyListenerFilter::new();
-    counted(&mut f);
+    counted(&mut f, HTTP, 1);
     with_bytes(&mut f, b"\r\n\r\nGET / HTTP/1.1\r\n".to_vec());
     f.expect_drain_buffer()
         .with(eq(4))
@@ -267,10 +280,8 @@ fn filter_marks_a_partial_hello_tls_once() {
 #[test]
 fn filter_closes_a_malformed_hello() {
     let mut f = MockEnvoyListenerFilter::new();
-    counted(&mut f);
+    counted(&mut f, DENIED, 1);
     with_bytes(&mut f, vec![0x16, 3, 1, 0, 4, 2, 0, 0, 0]);
-    f.expect_get_remote_address()
-        .returning(|| Some(("10.0.0.1".into(), 4242)));
     f.expect_close_socket()
         .withf(|d| *d == Some("sniff_tls_denied"))
         .times(1)
@@ -281,7 +292,7 @@ fn filter_closes_a_malformed_hello() {
 #[test]
 fn filter_sends_other_bytes_on_untouched() {
     let mut f = MockEnvoyListenerFilter::new();
-    counted(&mut f);
+    counted(&mut f, L4, 1);
     with_bytes(&mut f, b"SSH-2.0-x\r\n".to_vec());
     // No setter is expected: a call to one fails the test.
     assert_eq!(sniff().on_data(&mut f, 0), Status::Continue);
@@ -296,6 +307,47 @@ fn filter_waits_for_bytes_and_peeks_max_read() {
         ListenerFilter::<MockEnvoyListenerFilter>::max_read_bytes(&mut s, &mut f),
         MAX_READ
     );
+}
+
+#[test]
+fn a_partial_hello_cut_by_the_timeout_is_counted_on_the_next_accept() {
+    let timeouts = Arc::new(AtomicU64::new(0));
+    // Marked tls, then dropped with no verdict: Envoy's timeout.
+    let mut f = MockEnvoyListenerFilter::new();
+    with_bytes(&mut f, GO_PQ_H2[..100].to_vec());
+    f.expect_set_detected_transport_protocol().return_const(());
+    let mut s = sniff_with(timeouts.clone());
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+    drop(s);
+    // Not counted: a client that closed, a hello decided after a partial read, and bytes that never looked like TLS.
+    let mut closed = sniff_with(timeouts.clone());
+    assert_eq!(closed.on_data(&mut f, 0), Status::StopIteration);
+    closed.on_close(&mut f);
+    drop(closed);
+    let mut decided = sniff_with(timeouts.clone());
+    assert_eq!(decided.on_data(&mut f, 0), Status::StopIteration);
+    let mut g = MockEnvoyListenerFilter::new();
+    counted(&mut g, TLS, 1);
+    with_bytes(&mut g, GO_PQ_H2.to_vec());
+    g.expect_set_detected_transport_protocol().return_const(());
+    g.expect_set_requested_server_name().return_const(());
+    g.expect_set_requested_application_protocols()
+        .return_const(());
+    assert_eq!(decided.on_data(&mut g, 0), Status::Continue);
+    drop(decided);
+    let mut h = MockEnvoyListenerFilter::new();
+    with_bytes(&mut h, b"GE".to_vec());
+    let mut http = sniff_with(timeouts.clone());
+    assert_eq!(http.on_data(&mut h, 0), Status::StopIteration);
+    drop(http);
+    // The next accept flushes exactly one.
+    let mut next = MockEnvoyListenerFilter::new();
+    counted(&mut next, TLS_TIMEOUT, 1);
+    assert_eq!(
+        sniff_with(timeouts.clone()).on_accept(&mut next),
+        Status::StopIteration
+    );
+    assert_eq!(timeouts.load(Ordering::Relaxed), 0);
 }
 
 #[test]

@@ -2,6 +2,8 @@
 
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_on_listener_filter_status as Status;
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wire::{Class, Version};
 
 /// The filter_name the listener config gives.
@@ -79,11 +81,14 @@ struct Counters {
     http: EnvoyCounterId,
     l4: EnvoyCounterId,
     denied: EnvoyCounterId,
+    tls_timeout: EnvoyCounterId,
 }
 
 /// The filter config: one per listener.
 pub struct Config {
     counters: Counters,
+    // Timeouts on a partial ClientHello, counted when the filter drops and flushed on the next accept.
+    tls_timeouts: Arc<AtomicU64>,
 }
 
 impl Config {
@@ -100,7 +105,9 @@ impl Config {
                 http: counter("sniff_http")?,
                 l4: counter("sniff_l4")?,
                 denied: counter("sniff_tls_denied")?,
+                tls_timeout: counter("sniff_tls_timeout")?,
             },
+            tls_timeouts: Arc::default(),
         })
     }
 }
@@ -108,17 +115,40 @@ impl Config {
 impl<ELF: EnvoyListenerFilter> ListenerFilterConfig<ELF> for Config {
     fn new_listener_filter(&self, _envoy: &mut ELF) -> Box<dyn ListenerFilter<ELF>> {
         // A panic closes this socket only; the SDK's own guard would leave it to the timeout.
-        Box::new(CatchUnwind::new(Sniff {
-            counters: self.counters,
-            tls_marked: false,
-        }))
+        Box::new(CatchUnwind::new(Sniff::new(
+            self.counters,
+            self.tls_timeouts.clone(),
+        )))
     }
 }
 
 /// One accepted connection.
 struct Sniff {
     counters: Counters,
+    tls_timeouts: Arc<AtomicU64>,
     tls_marked: bool,
+    // A verdict was reached or the client closed; Envoy has no callback for its own timeout.
+    done: bool,
+}
+
+impl Sniff {
+    fn new(counters: Counters, tls_timeouts: Arc<AtomicU64>) -> Self {
+        Self {
+            counters,
+            tls_timeouts,
+            tls_marked: false,
+            done: false,
+        }
+    }
+}
+
+impl Drop for Sniff {
+    fn drop(&mut self) {
+        // Marked tls with no verdict: the timeout sent it to the TLS chain without a server name.
+        if self.tls_marked && !self.done {
+            self.tls_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The server-first cache answers here; until it exists every connection waits for bytes.
@@ -128,7 +158,12 @@ fn known_server_first<ELF: EnvoyListenerFilter>(_envoy: &ELF) -> bool {
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for Sniff {
     fn on_accept(&mut self, envoy: &mut ELF) -> Status {
+        let timeouts = self.tls_timeouts.swap(0, Ordering::Relaxed);
+        if timeouts > 0 {
+            let _ = envoy.increment_counter(self.counters.tls_timeout, timeouts);
+        }
         if known_server_first(envoy) {
+            self.done = true;
             let _ = envoy.increment_counter(self.counters.l4, 1);
             return Status::Continue;
         }
@@ -139,17 +174,25 @@ impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for Sniff {
         MAX_READ
     }
 
+    fn on_close(&mut self, _envoy: &mut ELF) {
+        self.done = true;
+    }
+
     fn on_data(&mut self, envoy: &mut ELF, _data_length: usize) -> Status {
         let verdict = match envoy.get_buffer_chunk() {
             Some(chunk) => {
                 #[cfg(feature = "panic-trigger")]
-                if chunk.as_slice().starts_with(PANIC_TRIGGER) {
+                if chunk
+                    .as_slice()
+                    .starts_with(std::hint::black_box(PANIC_TRIGGER))
+                {
                     panic!("sniff: panic trigger");
                 }
                 decide(chunk.as_slice())
             }
             None => return Status::StopIteration,
         };
+        self.done = !matches!(verdict, Verdict::Wait { .. });
         match verdict {
             Verdict::Tls { sni, alpn } => {
                 envoy.set_detected_transport_protocol("tls");
@@ -181,9 +224,9 @@ impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for Sniff {
             }
             Verdict::Deny => {
                 let _ = envoy.increment_counter(self.counters.denied, 1);
-                let peer = envoy.get_remote_address();
-                envoy_log_info!(
-                    "sniff: closed a connection from {peer:?}: TLS record that is not an acceptable ClientHello"
+                // Debug only: a pod could flood the log; sniff_tls_denied counts them.
+                envoy_log_debug!(
+                    "sniff: closed a TLS record that is not an acceptable ClientHello"
                 );
                 envoy.close_socket(Some("sniff_tls_denied"));
                 Status::StopIteration

@@ -67,10 +67,10 @@ const (
 
 // Values of Config.ListenerFilter.
 const (
-	// ListenerFilterModule is the gateway's sniff filter (modules/filters).
-	ListenerFilterModule = "module"
-	// ListenerFilterStock is Envoy's tls_inspector and http_inspector, for rollback.
+	// ListenerFilterStock is Envoy's tls_inspector and http_inspector; it runs on any Envoy image.
 	ListenerFilterStock = "stock"
+	// ListenerFilterModule is the gateway's sniff filter (modules/filters); it needs the gateway's Envoy image.
+	ListenerFilterModule = "module"
 )
 
 // The dynamic module Envoy loads from its module search path, and its listener filter.
@@ -96,8 +96,8 @@ type Config struct {
 	// TLSConnectTimeout bounds a TLS handshake, the wait for its leaf
 	// included. Default 5s.
 	TLSConnectTimeout time.Duration
-	// ListenerFilter detects the protocol: ListenerFilterModule (default) or
-	// ListenerFilterStock.
+	// ListenerFilter detects the protocol: ListenerFilterStock (default) or
+	// ListenerFilterModule.
 	ListenerFilter string
 	// Clusters defined in Envoy's bootstrap.
 	ExtProcCluster, TLSCluster, PlainCluster      string
@@ -118,7 +118,7 @@ func (c Config) withDefaults() Config {
 		c.TLSConnectTimeout = 5 * time.Second
 	}
 	if c.ListenerFilter == "" {
-		c.ListenerFilter = ListenerFilterModule
+		c.ListenerFilter = ListenerFilterStock
 	}
 	def := func(v *string, d string) {
 		if *v == "" {
@@ -169,7 +169,7 @@ func (c Config) Egress(sources []netip.Addr) (*listenerv3.Listener, error) {
 	detect := []filter{{"envoy.filters.listener.original_dst", &originaldstv3.OriginalDst{}}}
 	switch c.ListenerFilter {
 	case ListenerFilterModule:
-		// Closes TLS-looking bytes that are not a ClientHello it accepts, so they never reach L4.
+		// Closes TLS-looking first bytes that are not a ClientHello it accepts, instead of sending them to L4.
 		detect = append(detect, filter{moduleName + "." + sniffFilter, &dynamicmodulelistenerv3.DynamicModuleListenerFilter{
 			DynamicModuleConfig: &dynamicmodulesv3.DynamicModuleConfig{Name: moduleName, DoNotClose: true},
 			FilterName:          sniffFilter,
