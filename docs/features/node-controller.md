@@ -41,7 +41,9 @@ Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0
 
 ## The redirect listener
 
-`internal/xds` builds the listener `egress` on port 18443 (`-listener-port`). Its listener filters are `original_dst`, `tls_inspector` and `http_inspector`. They wait up to 1 s (`-listener-filter-timeout`) for the client's first bytes; with `continue_on_listener_filters_timeout` a client that sends nothing in time goes on to the L4 chain with no bytes lost. Server-first protocols pay that wait on every connection until the Rust listener filter replaces the two inspectors.
+`internal/xds` builds the listener `egress` on port 18443 (`-listener-port`). Its listener filters are `original_dst`, then Envoy's `tls_inspector` and `http_inspector` (`-listener-filter=stock`, the default). `-listener-filter=module` puts the module's `sniff` filter there instead, with everything else the same (see `docs/features/envoy-modules.md`). It needs the gateway's Envoy image: stock Envoy refuses that listener. The chart switches to that image and `-listener-filter=module` once the image is published. The node controller logs the mode at start. They wait up to 1 s (`-listener-filter-timeout`) for the client's first bytes; with `continue_on_listener_filters_timeout` a client that sends nothing in time goes on to the L4 chain with no bytes lost. Server-first protocols pay that wait on every connection for now.
+
+Where the two differ: `sniff` drains CR/LF before an HTTP/1 request line and sends it to the HTTP chain (the stock inspectors send it to L4), and closes a connection whose bytes look like TLS but are not a ClientHello it accepts (the stock inspectors send it to L4, uninspected). A ClientHello that stalls past the timeout goes to the TLS chain with `sniff` (with no requested server name), and to L4 with the stock inspectors. With either, a client that sends nothing for more than the timeout and then a ClientHello goes to L4.
 
 It has three chains, rendered from `internal/xds/templates/`:
 
@@ -253,6 +255,7 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-intermediate-ttl`, `-ca-cert`, `-ca-key`, `-gen-ca` | 24h | the stand-in intermediate; only with `-dev-self-signed` |
 | `-listener-port`, `-health-port` | 18443, 18444 | the redirect and health listeners |
 | `-listener-filter-timeout` | 1s | wait for a client's first bytes before L4 |
+| `-listener-filter` | `stock` | protocol detection: `stock` (Envoy's inspectors) or `module` (the `sniff` filter; needs the gateway's Envoy image) |
 | `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS chain |
 | `-tls-cluster` | `orig_dst_tls` | the bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock |
 | `-processor-health-socket` | `/run/kubescape-sandbox/processor-health.sock` | read for the node status |

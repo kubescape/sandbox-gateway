@@ -13,6 +13,7 @@ import (
 
 	matcherv3 "github.com/cncf/xds/go/xds/type/matcher/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	dynamicmodulelistenerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/dynamic_modules/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -47,29 +48,92 @@ func stable(t *testing.T, l *listenerv3.Listener) []byte {
 func pods() []netip.Addr { return addrs("10.0.0.2", "10.0.0.1", "fd00::1") }
 
 func TestEgressGolden(t *testing.T) {
-	l, err := Config{}.Egress(pods())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := l.ValidateAll(); err != nil {
-		t.Fatalf("the listener does not validate: %v", err)
-	}
-	if l.GetBypassOverloadManager() {
-		t.Error("the redirect listener must shed under overload")
-	}
-	got := stable(t, l)
-	const path = "testdata/egress.golden.json"
-	if *update {
-		if err := os.WriteFile(path, got, 0o644); err != nil {
+	for _, c := range []struct{ filter, path string }{
+		{ListenerFilterStock, "testdata/egress.golden.json"},
+		{ListenerFilterModule, "testdata/egress-module.golden.json"},
+	} {
+		l, err := Config{ListenerFilter: c.filter}.Egress(pods())
+		if err != nil {
 			t.Fatal(err)
 		}
+		if err := l.ValidateAll(); err != nil {
+			t.Fatalf("%s: the listener does not validate: %v", c.filter, err)
+		}
+		if l.GetBypassOverloadManager() {
+			t.Error("the redirect listener must shed under overload")
+		}
+		got := stable(t, l)
+		if *update {
+			if err := os.WriteFile(c.path, got, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want, err := os.ReadFile(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("listener differs from %s; run go test ./internal/xds -update and review the diff", c.path)
+		}
 	}
-	want, err := os.ReadFile(path)
+}
+
+func filterNames(l *listenerv3.Listener) []string {
+	var out []string
+	for _, f := range l.GetListenerFilters() {
+		out = append(out, f.GetName())
+	}
+	return out
+}
+
+func TestTheModuleReplacesBothInspectors(t *testing.T) {
+	// The default is stock: today's listener, which any Envoy image accepts.
+	def, err := Config{}.Egress(pods())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("listener differs from %s; run go test ./internal/xds -update and review the diff", path)
+	stockGolden, err := Config{ListenerFilter: ListenerFilterStock}.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(def, stockGolden) {
+		t.Fatal("the default listener must be the stock one")
+	}
+	module, err := Config{ListenerFilter: ListenerFilterModule}.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := filterNames(module), []string{"envoy.filters.listener.original_dst", "sandbox_gateway.sniff"}; !slices.Equal(got, want) {
+		t.Fatalf("module listener filters = %v, want %v", got, want)
+	}
+	cfg := &dynamicmodulelistenerv3.DynamicModuleListenerFilter{}
+	if err := module.GetListenerFilters()[1].GetTypedConfig().UnmarshalTo(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GetDynamicModuleConfig().GetName() != "sandbox_gateway" || cfg.GetFilterName() != "sniff" || !cfg.GetDynamicModuleConfig().GetDoNotClose() {
+		t.Fatalf("module filter config = %v", cfg)
+	}
+	if cfg.GetFilterConfig() != nil {
+		t.Fatal("sniff takes no config: the module refuses any")
+	}
+	stock, err := Config{ListenerFilter: ListenerFilterStock}.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := filterNames(stock), []string{"envoy.filters.listener.original_dst", "envoy.filters.listener.tls_inspector", "envoy.filters.listener.http_inspector"}; !slices.Equal(got, want) {
+		t.Fatalf("stock listener filters = %v, want %v", got, want)
+	}
+	// The chains, the matcher and the timeout are the same either way.
+	strip := func(l *listenerv3.Listener) *listenerv3.Listener {
+		c := proto.Clone(l).(*listenerv3.Listener)
+		c.ListenerFilters = nil
+		return c
+	}
+	if !proto.Equal(strip(module), strip(stock)) {
+		t.Fatal("the two modes differ outside the listener filters")
+	}
+	if _, err := (Config{ListenerFilter: "inspector"}).Egress(pods()); err == nil {
+		t.Fatal("an unknown listener filter must be refused")
 	}
 }
 
@@ -286,11 +350,7 @@ func TestEveryConnectionGoesToItsOriginalDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	// original_dst runs first, so the address is restored for every connection.
-	var filters []string
-	for _, f := range l.GetListenerFilters() {
-		filters = append(filters, f.GetName())
-	}
-	if want := []string{"envoy.filters.listener.original_dst", "envoy.filters.listener.tls_inspector", "envoy.filters.listener.http_inspector"}; !slices.Equal(filters, want) {
+	if filters := filterNames(l); len(filters) == 0 || filters[0] != "envoy.filters.listener.original_dst" {
 		t.Fatalf("listener filters = %v", filters)
 	}
 	if got := l.GetListenerFiltersTimeout().AsDuration(); got != time.Second || !l.GetContinueOnListenerFiltersTimeout() {

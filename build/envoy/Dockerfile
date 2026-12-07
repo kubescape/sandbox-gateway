@@ -5,17 +5,20 @@ FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019b
 FROM ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401 AS builder
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc libc6-dev clang libclang-dev \
+    && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev clang libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=rust /usr/local/cargo /usr/local/cargo
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup RUSTUP_TOOLCHAIN=1.97.1 \
     PATH=/usr/local/cargo/bin:$PATH CARGO_TARGET_DIR=/target
 
+# Test images pass filters/panic-trigger; the shipped image builds with none.
+ARG MODULE_FEATURES=""
 RUN --mount=type=bind,source=modules,target=/work \
     --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cd /work \
-    && cargo build --release --locked --workspace \
+    && cargo build --release --locked --workspace --features "$MODULE_FEATURES" \
     && mkdir /out \
     && find /target/release -maxdepth 1 -name 'lib*.so' -exec cp {} /out/ \;
 

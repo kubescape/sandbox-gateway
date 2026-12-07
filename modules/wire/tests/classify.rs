@@ -429,9 +429,15 @@ fn request_line_limit() {
         b" HTTP/1.1\r\n",
     ]
     .concat();
-    check_prefixes(&over, &Class::Other);
+    check_prefixes(&over, &Class::HttpOverLimit);
     assert_eq!(classify(&over[..MAX_REQUEST_LINE - 1]), Class::Need(1));
-    assert_eq!(classify(&over[..MAX_REQUEST_LINE]), Class::Other);
+    assert_eq!(classify(&over[..MAX_REQUEST_LINE]), Class::HttpOverLimit);
+    // Past the cap after leading CR/LF too, and a line that is not HTTP still fails early.
+    let crlf_over = [b"\r\n".as_slice(), &over].concat();
+    check_prefixes(&crlf_over, &Class::HttpOverLimit);
+    let not_http = [b"GET /".as_slice(), &vec![b'a'; MAX_REQUEST_LINE], b"\x00"].concat();
+    assert_eq!(classify(&not_http), Class::HttpOverLimit);
+    assert_eq!(classify(b"GET /a\x00"), Class::Other);
 }
 
 #[test]
@@ -479,9 +485,9 @@ fn leading_crlf_is_capped() {
         b"GET / HTTP/1.1\r\n",
     ]
     .concat();
-    check_prefixes(&over, &Class::Other);
+    check_prefixes(&over, &Class::HttpOverLimit);
     let flood = vec![b'\n'; 1 << 20];
-    assert_eq!(classify(&flood), Class::Other);
+    assert_eq!(classify(&flood), Class::HttpOverLimit);
     assert_eq!(crlf_prefix(&flood), MAX_LEADING_CRLF + 1);
 }
 
