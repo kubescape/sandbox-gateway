@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/netip"
 	"sync"
@@ -23,6 +24,7 @@ import (
 type XDS interface {
 	SetListeners(listeners ...*listenerv3.Listener) (changed bool, err error)
 	SetRoutes(routes ...*routev3.RouteConfiguration) (changed bool, err error)
+	RoutesRejected(routes ...*routev3.RouteConfiguration) bool
 }
 
 // Controller owns the loop. Set every exported field before Run.
@@ -32,8 +34,8 @@ type Controller struct {
 	// Capture returns the capture config, nil while it is not known. Nil
 	// streams every request. Call Kick after it changes.
 	Capture func() *capture.Config
-	// StreamAll streams every request, for a processor whose evaluator may read any body.
-	StreamAll bool
+	// StreamAll reports whether every request must stream; nil streams per route.
+	StreamAll func() bool
 	// NodeAddrs returns the node's own addresses, for the health listener's
 	// on-node check. Nil means none beyond the pods' and loopback.
 	NodeAddrs func() []netip.Addr
@@ -48,8 +50,8 @@ type Controller struct {
 	kickOnce sync.Once
 	kick     chan struct{}
 
-	// Reconciles counts completed runs; Errors the ones that failed.
-	Reconciles, Errors atomic.Int64
+	// Reconciles counts completed runs; Errors the ones that failed; RouteFallbacks the stream-all routes set instead.
+	Reconciles, Errors, RouteFallbacks atomic.Int64
 }
 
 func (c *Controller) kickChan() chan struct{} {
@@ -119,19 +121,12 @@ func (c *Controller) Reconcile(_ context.Context) error {
 	for _, p := range snap.Pods {
 		pods = append(pods, p.Addrs...)
 	}
-	in := xds.RouteInput{Sections: snap.HTTP, StreamAll: c.StreamAll}
+	in := xds.RouteInput{Sections: snap.HTTP, StreamAll: c.StreamAll != nil && c.StreamAll()}
 	if c.Capture != nil {
 		in.Capture = c.Capture()
 	}
-	routes, err := c.Config.Routes(in)
-	if err != nil {
-		return err
-	}
-	// Routes first: the listeners name them.
-	routesChanged, err := c.XDS.SetRoutes(routes...)
-	if err != nil {
-		return err
-	}
+	// Routes first: the listeners name them. A route failure never holds back the listeners.
+	routes, routesChanged, routeErr := c.setRoutes(in)
 	egress, err := c.Config.Egress(pods)
 	if err != nil {
 		return err
@@ -150,12 +145,35 @@ func (c *Controller) Reconcile(_ context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.Reconciles.Add(1)
 	if changed {
 		c.Log.Info("listeners updated", "pods", len(snap.Pods), "on_node", len(snap.OnNode))
 	}
 	if routesChanged {
 		c.Log.Info("routes updated", "routes", len(routes[0].GetVirtualHosts()[0].GetRoutes()), "capture_config_known", in.Capture != nil, "policies", len(snap.HTTP))
 	}
+	if routeErr != nil {
+		return routeErr
+	}
+	c.Reconciles.Add(1)
 	return nil
+}
+
+// errRejected is a route set an Envoy refused.
+var errRejected = errors.New("envoy rejected these routes")
+
+// setRoutes sets the routes for in; if they cannot be built or were refused, one route that streams everything.
+func (c *Controller) setRoutes(in xds.RouteInput) ([]*routev3.RouteConfiguration, bool, error) {
+	routes, err := c.Config.Routes(in)
+	if err == nil && c.XDS.RoutesRejected(routes...) {
+		err = errRejected
+	}
+	if err != nil {
+		c.RouteFallbacks.Add(1)
+		c.Log.Error("routes not used; every request streams", "error", err)
+		if routes, err = c.Config.Routes(xds.RouteInput{}); err != nil {
+			return nil, false, err
+		}
+	}
+	changed, err := c.XDS.SetRoutes(routes...)
+	return routes, changed, err
 }

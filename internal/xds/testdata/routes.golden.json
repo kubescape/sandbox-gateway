@@ -130,7 +130,7 @@
                     "requestHeaderMode": "SEND",
                     "responseHeaderMode": "SEND",
                     "requestTrailerMode": "SKIP",
-                    "responseTrailerMode": "SKIP"
+                    "responseTrailerMode": "SEND"
                   }
                 }
               }
@@ -259,7 +259,7 @@
                     "requestHeaderMode": "SEND",
                     "responseHeaderMode": "SEND",
                     "requestTrailerMode": "SKIP",
-                    "responseTrailerMode": "SKIP"
+                    "responseTrailerMode": "SEND"
                   }
                 }
               }
@@ -397,7 +397,7 @@
                     "requestHeaderMode": "SEND",
                     "responseHeaderMode": "SEND",
                     "requestTrailerMode": "SKIP",
-                    "responseTrailerMode": "SKIP"
+                    "responseTrailerMode": "SEND"
                   }
                 }
               }
@@ -507,7 +507,7 @@
                     "requestHeaderMode": "SEND",
                     "responseHeaderMode": "SEND",
                     "requestTrailerMode": "SKIP",
-                    "responseTrailerMode": "SKIP"
+                    "responseTrailerMode": "SEND"
                   }
                 }
               }
@@ -572,7 +572,7 @@
                     "requestHeaderMode": "SEND",
                     "responseHeaderMode": "SEND",
                     "requestTrailerMode": "SKIP",
-                    "responseTrailerMode": "SKIP"
+                    "responseTrailerMode": "SEND"
                   }
                 }
               }

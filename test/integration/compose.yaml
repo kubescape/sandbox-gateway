@@ -56,7 +56,8 @@ services:
     # PROCESSOR_EDIT=--remove-first-tool to remove the first tool call of each response.
     # PROCESSOR_LIMIT=--max-pod-requests=1 makes run.sh's second request in flight shed.
     # PROCESSOR_DELAY slows the answer to request headers, for the headers-only timeout check.
-    command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock",
+    # --per-route-bodies: the test evaluator reads only the model, so routes may be headers-only.
+    command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock", "--per-route-bodies",
               "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
               "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}",
               "${PROCESSOR_LIMIT:---max-pod-requests=64}", "${PROCESSOR_DELAY:---fault-delay-request-headers=0s}"]

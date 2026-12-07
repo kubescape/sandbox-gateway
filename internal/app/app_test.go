@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -319,4 +320,31 @@ func sendHeaders(st extprocv3.ExternalProcessor_ProcessClient) (*extprocv3.Proce
 		return nil, err
 	}
 	return st.Recv()
+}
+
+// The health body says which bodies the evaluator needs; the node controller streams per route only on "per-route".
+func TestHealthDeclaresTheBodiesTheEvaluatorNeeds(t *testing.T) {
+	for _, c := range []struct {
+		perRoute bool
+		want     string
+	}{{true, "per-route"}, {false, "all"}} { // false is the negative control: the safe default
+		p := &fakePolicies{}
+		p.synced.Store(true)
+		_, hs := runWithHealth(t, p, emptyTable{}, func(cfg *Config) { cfg.PerRouteBodies = c.perRoute })
+		if _, body := healthGet(t, hs); body["bodies"] != c.want {
+			t.Errorf("PerRouteBodies %v: bodies %v, want %s", c.perRoute, body["bodies"], c.want)
+		}
+	}
+}
+
+// A chunk budget that lets a header answer outlast Envoy's message_timeout stops the start.
+func TestRunRefusesABudgetOverTheMessageTimeout(t *testing.T) {
+	err := Run(context.Background(), Config{Listen: "127.0.0.1:0", Conns: emptyTable{}, ChunkBudget: 6 * time.Second})
+	if err == nil || !strings.Contains(err.Error(), "message_timeout") {
+		t.Fatalf("err = %v", err)
+	}
+	// Negative control: the default budget fits.
+	if b := extproc.HeaderAnswerBudget(0); b > extproc.MessageTimeout {
+		t.Fatalf("the default budget %v is over %v", b, extproc.MessageTimeout)
+	}
 }

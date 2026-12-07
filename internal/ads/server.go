@@ -63,6 +63,8 @@ type Server struct {
 	minter *Minter
 	log    *slog.Logger
 	Stats  Stats
+	// OnReject, when set, is called after an Envoy refuses listeners or routes, with the type URL.
+	OnReject func(typeURL string)
 	// RenewEvery is how often cached leaves are checked for renewal and idle
 	// names swept. Default 1m.
 	RenewEvery time.Duration
@@ -124,13 +126,39 @@ func (s *Server) SetRoutes(routes ...*routev3.RouteConfiguration) (bool, error) 
 }
 
 func set[T namedMsg](s *Server, typeURL string, msgs []T) (bool, error) {
+	byName, version, err := encode(typeURL, msgs)
+	if err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := s.kinds[typeURL]
+	if version == k.version {
+		return false, nil
+	}
+	k.res, k.version = byName, version
+	close(s.changed)
+	s.changed = make(chan struct{})
+	return true, nil
+}
+
+// RoutesRejected reports whether an Envoy refused exactly these route configurations last.
+func (s *Server) RoutesRejected(routes ...*routev3.RouteConfiguration) bool {
+	_, version, err := encode(RouteTypeURL, routes)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return err == nil && version == s.kinds[RouteTypeURL].rejected
+}
+
+// encode gives each resource its version, and the version of the whole set.
+func encode[T namedMsg](typeURL string, msgs []T) (map[string]*discoveryv3.Resource, string, error) {
 	byName := make(map[string]*discoveryv3.Resource, len(msgs))
 	names := make([]string, 0, len(msgs))
 	all := fnv.New64a()
 	for _, m := range msgs {
 		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(m)
 		if err != nil {
-			return false, err
+			return nil, "", err
 		}
 		h := fnv.New64a()
 		_, _ = h.Write(raw)
@@ -144,17 +172,7 @@ func set[T namedMsg](s *Server, typeURL string, msgs []T) (bool, error) {
 	for _, n := range names {
 		_, _ = all.Write([]byte(n + "@" + byName[n].GetVersion() + "\x00"))
 	}
-	version := strconv.FormatUint(all.Sum64(), 16)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	k := s.kinds[typeURL]
-	if version == k.version {
-		return false, nil
-	}
-	k.res, k.version = byName, version
-	close(s.changed)
-	s.changed = make(chan struct{})
-	return true, nil
+	return byName, strconv.FormatUint(all.Sum64(), 16), nil
 }
 
 // Connected reports whether at least one Envoy has an ADS stream open.
@@ -311,8 +329,8 @@ func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryServ
 		s.mu.Lock()
 		changed := s.changed
 		s.mu.Unlock()
-		// Listeners first: a new listener names the routes it needs.
-		for _, typeURL := range []string{ListenerTypeURL, RouteTypeURL} {
+		// Routes first: only names already subscribed go, so a listener never waits on stale routes.
+		for _, typeURL := range []string{RouteTypeURL, ListenerTypeURL} {
 			if err := st.push(typeURL); err != nil {
 				return err
 			}
@@ -380,6 +398,9 @@ func (st *stream) onRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 		s.Stats.Nacks.Add(1)
 		k.rejected, k.rejectMsg = version, d.GetMessage()
 		s.log.Error("envoy rejected the "+k.what, "version", version, "error", d.GetMessage())
+		if s.OnReject != nil {
+			go s.OnReject(req.GetTypeUrl())
+		}
 		return
 	}
 	s.Stats.Acks.Add(1)

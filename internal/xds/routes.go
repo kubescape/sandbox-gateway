@@ -1,8 +1,10 @@
 package xds
 
 import (
+	"errors"
 	"net"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"time"
 
@@ -68,9 +70,12 @@ func plan(in RouteInput) []route {
 	}
 	last := route{streamed: in.Capture.DefaultLevel == capture.LevelFull}
 	for _, r := range in.Capture.Rules {
-		headers, ok := ruleMatchers(r)
-		if !ok {
-			continue
+		headers, ok, err := ruleMatchers(r)
+		if err != nil && r.Level == capture.LevelFull {
+			return []route{{streamed: true}} // its hosts cannot be expressed, so stream them all
+		}
+		if !ok || err != nil {
+			continue // matches nothing here, or a non-full rule: falling through only streams more
 		}
 		if len(headers) == 0 {
 			last = route{streamed: r.Level == capture.LevelFull} // later rules and the default are unreachable
@@ -148,11 +153,27 @@ func authority(re string) *routev3.HeaderMatcher {
 			SafeRegex: &matcherv3.RegexMatcher{Regex: re}}}}}
 }
 
-// maxHost is the DNS limit; longer rule hosts are dropped, keeping regexes under the RE2 limit.
+// maxHost is the DNS limit.
 const maxHost = 253
 
+// maxProgram bounds a regex's RE2 program size: half the bootstrap's re2.max_program_size.error_level.
+const maxProgram = 1024
+
+// errTooBig is a host the routes cannot express within maxProgram.
+var errTooBig = errors.New("xds: host too long for a route regex")
+
+// fits estimates the RE2 program size from Go's (measured on Envoy 1.40.2: at most about 1.3 times it).
+func fits(re string) bool {
+	parsed, err := syntax.Parse(re, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	prog, err := syntax.Compile(parsed.Simplify())
+	return err == nil && len(prog.Inst)*3/2+16 <= maxProgram
+}
+
 // plainHost reports whether s can be part of a host that unusualAuthority leaves.
-func plainHost(s string) bool { return len(s) <= maxHost && !strings.ContainsAny(s, ":[]") }
+func plainHost(s string) bool { return !strings.ContainsAny(s, ":[]") }
 
 // literal quotes s for a regex, lowered.
 func literal(s string) string { return regexp.QuoteMeta(strings.ToLower(s)) }
@@ -165,10 +186,13 @@ func split(x string, endsDot bool) hostPattern {
 	return hostPattern{nodot: x}
 }
 
-// ruleMatchers gives matchers that hold exactly when the rule matches; ok false if it can match nothing here.
-func ruleMatchers(r capture.Rule) (headers []*routev3.HeaderMatcher, ok bool) {
+// ruleMatchers gives matchers that hold exactly when the rule matches; ok false if it can match nothing here, errTooBig if it cannot be expressed.
+func ruleMatchers(r capture.Rule) (headers []*routev3.HeaderMatcher, ok bool, err error) {
 	if !plainHost(r.Host) || !plainHost(r.HostPrefix) || !plainHost(r.HostSuffix) {
-		return nil, false
+		return nil, false, nil
+	}
+	if max(len(r.Host), len(r.HostPrefix), len(r.HostSuffix)) > maxHost {
+		return nil, false, errTooBig
 	}
 	if r.Protocol != "" {
 		headers = append(headers, &routev3.HeaderMatcher{Name: ":scheme", HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
@@ -190,17 +214,26 @@ func ruleMatchers(r capture.Rule) (headers []*routev3.HeaderMatcher, ok bool) {
 		hosts = append(hosts, split(anyChars+literal(s), strings.HasSuffix(s, ".")))
 	}
 	for _, h := range hosts {
-		headers = append(headers, authority(authorityRegex(h)))
+		re := authorityRegex(h)
+		if !fits(re) {
+			return nil, false, errTooBig
+		}
+		headers = append(headers, authority(re))
 	}
 	if r.PathContains != "" {
 		headers = append(headers, &routev3.HeaderMatcher{Name: ":path", HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
 			StringMatch: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_Contains{Contains: r.PathContains}}}})
 	}
-	return headers, true
+	return headers, true, nil
 }
 
 // policyHost turns a policy host entry into a pattern, as the evaluator matches it.
 func policyHost(entry string) (hostPattern, bool) {
+	p, ok := policyPattern(entry)
+	return p, ok && len(entry) <= maxHost && fits(authorityRegex(p))
+}
+
+func policyPattern(entry string) (hostPattern, bool) {
 	if !strings.Contains(entry, "*") {
 		h := normalizeHost(entry)
 		if h == "" || !plainHost(h) {
@@ -252,7 +285,7 @@ var headersOnly = &extprocv3.ExtProcPerRoute{Override: &extprocv3.ExtProcPerRout
 		RequestBodyMode:     extprocv3.ProcessingMode_NONE,
 		ResponseBodyMode:    extprocv3.ProcessingMode_NONE,
 		RequestTrailerMode:  extprocv3.ProcessingMode_SKIP,
-		ResponseTrailerMode: extprocv3.ProcessingMode_SKIP,
+		ResponseTrailerMode: extprocv3.ProcessingMode_SEND, // keeps the stream (and an in-flight slot) open until the response ends
 	},
 }}}
 

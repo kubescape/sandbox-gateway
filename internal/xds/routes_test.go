@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -133,7 +134,8 @@ func streamed(t *testing.T, r *routev3.Route) bool {
 		}
 		m := per.GetOverrides().GetProcessingMode()
 		headersOnly = m.GetRequestBodyMode() == extprocv3.ProcessingMode_NONE && m.GetResponseBodyMode() == extprocv3.ProcessingMode_NONE &&
-			m.GetRequestHeaderMode() == extprocv3.ProcessingMode_SEND && m.GetResponseHeaderMode() == extprocv3.ProcessingMode_SEND
+			m.GetRequestHeaderMode() == extprocv3.ProcessingMode_SEND && m.GetResponseHeaderMode() == extprocv3.ProcessingMode_SEND &&
+			m.GetResponseTrailerMode() == extprocv3.ProcessingMode_SEND // else Envoy ends the stream, and its slot, at the response headers
 	}
 	if identity == headersOnly {
 		t.Fatalf("route %v: identity %v, headers-only %v; want exactly one", r.GetMatch(), identity, headersOnly)
@@ -411,16 +413,42 @@ func TestStreamAllStreamsEveryRoute(t *testing.T) {
 	}
 }
 
-func TestALongerThanDNSHostIsDropped(t *testing.T) {
+func TestHostsThatDoNotFitAreNeverRendered(t *testing.T) {
 	long := strings.Repeat("a", maxHost-len(".com")) + ".com"
-	if _, ok := ruleMatchers(capture.Rule{Host: long}); !ok {
-		t.Fatal("a 253-character host is a valid name")
+	if _, ok, err := ruleMatchers(capture.Rule{Host: long}); !ok || err != nil {
+		t.Fatalf("a 253-character host is a valid name: %v %v", ok, err)
 	}
-	// Its regex would pass Envoy's raised program size limit; one past it is not built.
-	if _, ok := ruleMatchers(capture.Rule{Host: "a" + long}); ok {
-		t.Fatal("a 254-character host was built")
+	stars := strings.Repeat("x*", 120) + ".example.com" // 252 characters
+	for _, r := range []capture.Rule{{Host: "a" + long}, {HostSuffix: "a" + long}} {
+		if _, _, err := ruleMatchers(r); !errors.Is(err, errTooBig) {
+			t.Fatalf("%+v: err %v, want errTooBig", r, err)
+		}
 	}
-	if _, ok := policyHost("a" + long); ok {
-		t.Fatal("a 254-character policy host was built")
+	if _, ok := policyHost(stars); ok {
+		t.Fatal("a 120-star pattern was rendered")
+	}
+	other := request{"https", "example.org", "/"}
+	// A full rule that cannot be expressed streams everything; a headers rule is left out.
+	if got, _ := pickRoute(t, tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelNone, capture.Rule{Host: "a" + long, Level: capture.LevelFull})}), other); !got {
+		t.Fatal("an unexpressible full rule does not stream everything")
+	}
+	if got, _ := pickRoute(t, tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelFull, capture.Rule{Host: "a" + long, Level: capture.LevelHeaders})}), other); !got {
+		t.Fatal("an unexpressible headers rule changed the default")
+	}
+	if got, _ := pickRoute(t, tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{modelRule(stars)}}), other); !got {
+		t.Fatal("an unexpressible policy pattern does not stream everything")
+	}
+	// Negative control: every regex in the golden matrix fits.
+	for _, c := range routeCases {
+		for _, r := range tlsRoutes(t, c.in) {
+			for _, h := range r.GetMatch().GetHeaders() {
+				if re := h.GetStringMatch().GetSafeRegex().GetRegex(); re != "" && !fits(re) {
+					t.Fatalf("%s: %s does not fit", c.name, re)
+				}
+			}
+		}
+	}
+	if fits(authorityRegex(hostPattern{nodot: strings.Repeat(`[^:.]*a`, 400)})) {
+		t.Fatal("fits accepts a 400-wildcard regex")
 	}
 }

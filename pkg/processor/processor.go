@@ -74,6 +74,8 @@ func Run(o Options) {
 	cfg.Conns = conns
 	cfg.Lookup = lookup.New(*lookupSocket, *lookupRefresh, time.Now).Workload
 	cfg.Evaluator = chooseEvaluator(plugin.Registered(), o.Registry)
+	// The rule evaluator reads only the bodies its rules show; a registered one may read any.
+	cfg.PerRouteBodies = plugin.Registered() == nil
 	cfg.Providers = o.Registry
 	if cfg.Evaluator == nil {
 		log.Warn("no provider registry: no evaluator, every request passes")

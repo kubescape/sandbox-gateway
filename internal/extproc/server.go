@@ -67,6 +67,19 @@ const (
 	DefaultMaxEvaluatorCalls = 64
 	// callbackBudget bounds DenyResponse and StreamError (decision 12).
 	callbackBudget = 200 * time.Millisecond
+	// MessageTimeout is Envoy's bound on an answer to headers on a headers-only route (ext_proc message_timeout).
+	MessageTimeout = 15 * time.Second
+)
+
+// HeaderAnswerBudget is the longest an answer to request headers can take: a lookup, a DNS lookup, two evaluator calls and a deny.
+func HeaderAnswerBudget(chunkBudget time.Duration) time.Duration {
+	if chunkBudget <= 0 {
+		chunkBudget = DefaultChunkBudget
+	}
+	return lookup.Timeout + resolveTimeout + 2*chunkBudget + callbackBudget
+}
+
+const (
 
 	// RuleEvaluatorTimeout is the rule on a request the evaluator could not
 	// decide: a call stalled, panicked or found no free slot after evaluation
@@ -233,7 +246,7 @@ type Record struct {
 	ObservabilityMode bool     `json:"observability_mode,omitempty"`
 	// HeadersOnly: the route sends no body, so the request is decided at its headers.
 	HeadersOnly bool   `json:"headers_only,omitempty"`
-	Ended       string `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
+	Ended       string `json:"ended"` // eos | trailers | headers_only | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
 }
 
 // Verdict is the evaluator's verdict as the record carries it.
@@ -480,7 +493,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	for {
 		req, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			emit("stream_closed")
+			emit(t.closedHow())
 			return nil
 		}
 		if err != nil {
@@ -511,6 +524,14 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			emit(t.rec.Ended)
 		}
 	}
+}
+
+// closedHow names a stream Envoy closed: on a headers-only route the processor cannot tell a finished response from an abort.
+func (t *txn) closedHow() string {
+	if t.rec.HeadersOnly && t.rec.Status != "" {
+		return "headers_only"
+	}
+	return "stream_closed"
 }
 
 // identify finds who sent the request, from the kernel table and node-agent's

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -33,9 +34,18 @@ type fakeListeners struct {
 	egress, health *listenerv3.Listener
 	routes         []*routev3.RouteConfiguration
 	sets, routeSet int
+	rejected       func([]*routev3.RouteConfiguration) bool
+	routeErr       error
+}
+
+func (f *fakeListeners) RoutesRejected(rs ...*routev3.RouteConfiguration) bool {
+	return f.rejected != nil && f.rejected(rs)
 }
 
 func (f *fakeListeners) SetRoutes(rs ...*routev3.RouteConfiguration) (bool, error) {
+	if f.routeErr != nil {
+		return false, f.routeErr
+	}
 	f.routes = rs
 	f.routeSet++
 	return true, nil
@@ -222,5 +232,78 @@ func TestRunCoalescesABurstOfChanges(t *testing.T) {
 	waitReconciles(4)
 	if out.routeSet != 4 {
 		t.Fatalf("routes set %d times, want 4", out.routeSet)
+	}
+}
+
+func TestARefusedRouteSetIsReplacedByOneThatStreamsEverything(t *testing.T) {
+	c, _, out := newController()
+	c.Capture = func() *capture.Config { return &capture.Config{DefaultLevel: capture.LevelHeaders} }
+	refused := func(rs []*routev3.RouteConfiguration) bool { return len(rs[0].GetVirtualHosts()[0].GetRoutes()) > 1 }
+	out.rejected = refused
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if s, n := streamedRoutes(out); s != 1 || n != 1 || c.RouteFallbacks.Load() != 1 {
+		t.Fatalf("%d of %d routes stream, %d fallbacks; want the one stream-all route", s, n, c.RouteFallbacks.Load())
+	}
+	// Negative control: routes Envoy accepted are used as built.
+	out.rejected = func([]*routev3.RouteConfiguration) bool { return false }
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, n := streamedRoutes(out); n != 2 {
+		t.Fatalf("%d routes, want the two built", n)
+	}
+}
+
+func TestARouteFailureDoesNotHoldBackTheListeners(t *testing.T) {
+	c, v, out := newController()
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1")}
+	out.routeErr = errors.New("push failed")
+	if err := c.Reconcile(context.Background()); err == nil {
+		t.Fatal("a route failure was not reported")
+	}
+	if out.sets != 1 || !sources(out.egress.GetFilterChainMatcher())["10.0.0.1"] {
+		t.Fatalf("listeners set %d times; a route failure must not hold them back", out.sets)
+	}
+	// Negative control: with routes failing nothing counts as a completed reconcile.
+	if c.Reconciles.Load() != 0 {
+		t.Fatalf("reconciles = %d", c.Reconciles.Load())
+	}
+}
+
+func TestBodiesFollowTheProcessor(t *testing.T) {
+	answers := make(chan string, 4)
+	changed := make(chan struct{}, 4)
+	b := &Bodies{Every: time.Millisecond, Changed: func() { changed <- struct{}{} },
+		Probe: func(context.Context) string {
+			select {
+			case a := <-answers:
+				return a
+			default:
+				return ""
+			}
+		}}
+	if b.PerRoute() {
+		t.Fatal("per route before the processor said so")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.Run(ctx)
+	answers <- BodiesPerRoute
+	<-changed
+	if !b.PerRoute() {
+		t.Fatal("the processor said per-route")
+	}
+	// No answer (a processor restart) keeps the last one.
+	time.Sleep(20 * time.Millisecond)
+	if !b.PerRoute() {
+		t.Fatal("no answer dropped per-route")
+	}
+	// Negative control: a processor that needs every body streams everything again.
+	answers <- "all"
+	<-changed
+	if b.PerRoute() {
+		t.Fatal("still per route after the processor said all")
 	}
 }

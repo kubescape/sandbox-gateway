@@ -54,6 +54,7 @@ const OverloadedFor = 30 * time.Second
 type Processor struct {
 	Up                bool
 	Evaluator         string // "available" or "unavailable"
+	Bodies            string // "per-route" or "all": the bodies its evaluator needs
 	DegradedDecisions int64
 	Overloaded        bool // the processor shed a request lately
 }
@@ -84,11 +85,12 @@ func ProbeProcessor(socket string) func(ctx context.Context) Processor {
 			Evaluator         string `json:"evaluator"`
 			DegradedDecisions int64  `json:"degradedDecisions"`
 			Overloaded        bool   `json:"overloaded"`
+			Bodies            string `json:"bodies"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body) != nil {
 			return Processor{Up: true}
 		}
-		return Processor{Up: true, Evaluator: body.Evaluator, DegradedDecisions: body.DegradedDecisions, Overloaded: body.Overloaded}
+		return Processor{Up: true, Evaluator: body.Evaluator, DegradedDecisions: body.DegradedDecisions, Overloaded: body.Overloaded, Bodies: body.Bodies}
 	}
 }
 

@@ -73,7 +73,7 @@ func main() {
 	clusterData := flag.String("cloud-config", "/etc/config/clusterData.json", "the cloud config (clusterName, accountID) for the capture config download")
 	credentials := flag.String("credentials-dir", "/etc/credentials", "the cloud secret (files account and accessKey) for the capture config download; read on every download")
 	captureFile := flag.String("capture-config-file", "/run/sandbox-gateway-capture/config.json", "where the downloaded capture config is written for the processor; read back for the routes, so point it at the processor's file when nothing is downloaded")
-	streamAll := flag.Bool("stream-all-bodies", false, "stream every request body to the processor; set it when the processor's evaluator reads bodies the policies do not show")
+	streamAll := flag.Bool("stream-all-bodies", false, "stream every request body to the processor, whatever the processor declares")
 	captureEvery := flag.Duration("capture-config-interval", captureconfig.DefaultInterval, "how often the capture config is downloaded")
 	debug := flag.String("debug-addr", "", "debug HTTP address (/stats, /debug/vars); it has no authentication, so keep it on loopback; empty disables")
 	flag.Parse()
@@ -142,7 +142,7 @@ func main() {
 	// The capture config the processor reads decides which routes stream bodies.
 	var captureCfg atomic.Pointer[capture.Config]
 	ctrl := &controller.Controller{
-		View: view, XDS: server, Log: log, NodeAddrs: localAddrs, Capture: captureCfg.Load, StreamAll: *streamAll,
+		View: view, XDS: server, Log: log, NodeAddrs: localAddrs, Capture: captureCfg.Load,
 		Config: xds.Config{
 			Port: uint32(*port), HealthPort: uint32(*healthPort),
 			ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
@@ -157,6 +157,17 @@ func main() {
 		log.Warn("capture config not read; every route streams until it is", "error", err)
 	}
 	go captureWatch.Run(ctx)
+	// The processor declares which bodies its evaluator needs; until it says per-route, every route streams.
+	probe := nodestatus.ProbeProcessor(*processorHealth)
+	bodies := &controller.Bodies{Changed: ctrl.Kick, Probe: func(ctx context.Context) string { return probe(ctx).Bodies }}
+	ctrl.StreamAll = func() bool { return *streamAll || !bodies.PerRoute() }
+	go bodies.Run(ctx)
+	// A refused route set is replaced by one that streams everything.
+	server.OnReject = func(typeURL string) {
+		if typeURL == ads.RouteTypeURL {
+			ctrl.Kick()
+		}
+	}
 	go ctrl.Run(ctx)
 
 	// The node's status object, for the backend. The debug server shows it too.
@@ -213,8 +224,10 @@ func main() {
 			"view_synced":      view.Synced(),
 			"reconciles":       ctrl.Reconciles.Load(),
 			"reconcile_errors": ctrl.Errors.Load(),
+			"route_fallbacks":  ctrl.RouteFallbacks.Load(),
 			"listeners":        map[string]any{"version": current, "acked": acked, "rejected": rejected, "reject_reason": reason, "pushes": server.Stats.ListenerPush.Load()},
 			"routes":           routeVars(server),
+			"processor_bodies": bodies.Get(),
 			"capture_watch":    captureWatch.Stats(),
 			"ads": map[string]any{
 				"streams": server.Stats.Streams.Load(), "answered": server.Stats.Answered.Load(), "refused": server.Stats.Refused.Load(),

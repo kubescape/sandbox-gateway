@@ -701,3 +701,63 @@ func TestAReconnectingEnvoyKeepsTheRoutesItHolds(t *testing.T) {
 		t.Fatalf("reconnect push = %v", resp)
 	}
 }
+
+func TestARefusedRouteSetIsReportedAndKicked(t *testing.T) {
+	r := newRig(t, MinterConfig{})
+	kicked := make(chan string, 1)
+	r.srv.OnReject = func(typeURL string) { kicked <- typeURL }
+	bad := routes("egress_tls", "bad")
+	if _, err := r.srv.SetRoutes(bad); err != nil {
+		t.Fatal(err)
+	}
+	e := r.connect(t)
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_tls"}})
+	resp := e.next(RouteTypeURL, time.Second)
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResponseNonce: resp.GetNonce(), ErrorDetail: &statuspb.Status{Message: "regex too big"}})
+	if got := <-kicked; got != RouteTypeURL {
+		t.Fatalf("kicked for %s", got)
+	}
+	if !r.srv.RoutesRejected(bad) {
+		t.Fatal("the refused set is not reported")
+	}
+	// Negative control: another set is not the refused one.
+	if r.srv.RoutesRejected(routes("egress_tls", "good")) {
+		t.Fatal("a different set counts as refused")
+	}
+}
+
+func TestRoutesArePushedBeforeListeners(t *testing.T) {
+	r := newRig(t, MinterConfig{})
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.SetListeners(listener("egress", 18443)); err != nil {
+		t.Fatal(err)
+	}
+	e := r.connect(t)
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: ListenerTypeURL})
+	e.send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: RouteTypeURL, ResourceNamesSubscribe: []string{"egress_tls"}})
+	if e.next(ListenerTypeURL, time.Second) == nil || e.next(RouteTypeURL, time.Second) == nil {
+		t.Fatal("no first push")
+	}
+	// Both change while the stream waits: the routes go out first.
+	r.srv.mu.Lock() // set both before the stream wakes
+	changed := r.srv.changed
+	r.srv.changed = make(chan struct{})
+	r.srv.mu.Unlock()
+	if _, err := r.srv.SetRoutes(routes("egress_tls", "b")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.srv.SetListeners(listener("egress", 18450)); err != nil {
+		t.Fatal(err)
+	}
+	close(changed)
+	first := <-e.resp
+	if first.GetTypeUrl() != RouteTypeURL {
+		t.Fatalf("first push after both changed is %s", first.GetTypeUrl())
+	}
+	// Negative control: the listener change does follow.
+	if e.next(ListenerTypeURL, time.Second) == nil {
+		t.Fatal("the listener change was not pushed")
+	}
+}

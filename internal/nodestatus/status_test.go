@@ -372,7 +372,7 @@ func TestProbeProcessor(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz/processor", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"evaluator":"available","degradedDecisions":5,"stuckEvaluatorCalls":0,"overloaded":true,"nodeLimitSheds":2,"podLimitSheds":0}`))
+		_, _ = w.Write([]byte(`{"evaluator":"available","degradedDecisions":5,"stuckEvaluatorCalls":0,"overloaded":true,"nodeLimitSheds":2,"podLimitSheds":0,"bodies":"per-route"}`))
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(lis) }()
@@ -381,7 +381,7 @@ func TestProbeProcessor(t *testing.T) {
 		t.Fatal("503 before the first sync: down")
 	}
 	status = http.StatusOK
-	if p := probe(context.Background()); !p.Up || p.Evaluator != "available" || p.DegradedDecisions != 5 || !p.Overloaded {
+	if p := probe(context.Background()); !p.Up || p.Evaluator != "available" || p.DegradedDecisions != 5 || !p.Overloaded || p.Bodies != "per-route" {
 		t.Fatalf("probe = %+v", p)
 	}
 }

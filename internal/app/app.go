@@ -52,8 +52,10 @@ type Config struct {
 	StaleAfter time.Duration
 	// HealthSocket serves GET /healthz/processor (decision 3); empty turns it off.
 	HealthSocket string
-	ChunkBudget  time.Duration
-	Faults       extproc.Faults
+	// PerRouteBodies declares the evaluator needs only the bodies the policies show; the node controller then streams per route.
+	PerRouteBodies bool
+	ChunkBudget    time.Duration
+	Faults         extproc.Faults
 	// Remove is extproc.Config.Remove; only test programs set it.
 	Remove func() renumber.Filter
 	// Capture and Exporter are extproc.Config's; nil Capture records nothing.
@@ -143,6 +145,9 @@ func Run(ctx context.Context, c Config) error {
 		policies = c.Policies
 		go c.Policies.Run(ctx)
 	}
+	if b := extproc.HeaderAnswerBudget(c.ChunkBudget); b > extproc.MessageTimeout {
+		return fmt.Errorf("app: -chunk-budget %v lets an answer to headers take %v, over Envoy's %v message_timeout", c.ChunkBudget, b, extproc.MessageTimeout)
+	}
 	srv := extproc.New(extproc.Config{
 		Policies:          policies,
 		Stale:             tracker,
@@ -183,7 +188,7 @@ func Run(ctx context.Context, c Config) error {
 		if err != nil {
 			return fmt.Errorf("app: health socket: %w", err)
 		}
-		hs := &http.Server{Handler: health(srv, c.Evaluator, c.Policies), ReadHeaderTimeout: 5 * time.Second}
+		hs := &http.Server{Handler: health(srv, c.Evaluator, c.Policies, c.PerRouteBodies), ReadHeaderTimeout: 5 * time.Second}
 		go func() { _ = hs.Serve(hl) }()
 		go func() { <-ctx.Done(); _ = hs.Close() }()
 	}
@@ -217,7 +222,11 @@ func EvaluatorState(e plugin.Evaluator) string {
 // health serves GET /healthz/processor (decision 3): 503 until the policy
 // informers have synced once, then 200 with the evaluator state and the
 // counters the node controller reads. Shedding never fails it.
-func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource) http.Handler {
+func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource, perRoute bool) http.Handler {
+	bodies := "all"
+	if perRoute {
+		bodies = "per-route"
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz/processor", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "application/json")
@@ -233,6 +242,7 @@ func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource) http.Handle
 			"overloaded":          srv.Overloaded(),
 			"nodeLimitSheds":      srv.NodeLimitSheds(),
 			"podLimitSheds":       srv.PodLimitSheds(),
+			"bodies":              bodies,
 		})
 	})
 	return mux

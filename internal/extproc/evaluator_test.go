@@ -14,7 +14,9 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
 
 const testBudget = 200 * time.Millisecond
@@ -680,5 +682,40 @@ func TestDenyVerdictKeptWhenDenyResponseSaturated(t *testing.T) {
 	must(t, st.CloseSend())
 	if rec := h.waitRecords(t, 1)[0]; rec.Ended != "denied" || rec.Degraded || rec.Verdict.Rule != fakeRuleID {
 		t.Fatalf("record: %+v", rec)
+	}
+}
+
+// A headers-only record says so: the model is not unreadable, and a closed stream is not an abort.
+func TestAHeadersOnlyRecordSaysHeadersOnly(t *testing.T) {
+	run := func(pc *extprocv3.ProtocolConfiguration, kv ...string) Record {
+		t.Helper()
+		st, h := start(t, Config{Evaluator: evaluator.New(providers.Registry{})})
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource), ProtocolConfig: pc,
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(append([]string{":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com"}, kv...)...)}}}))
+		recv(t, st)
+		if pc != nil {
+			must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HttpHeaders{Headers: hdrs(":status", "200", "content-type", "text/event-stream")}}}))
+			recv(t, st)
+		}
+		must(t, st.CloseSend())
+		return h.waitRecords(t, 1)[0]
+	}
+	rec := run(&extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE, ResponseBodyMode: extprocfilterv3.ProcessingMode_NONE})
+	if !rec.HeadersOnly || rec.ModelUnreadable || rec.Ended != "headers_only" || rec.Provider != "anthropic" {
+		t.Fatalf("record: headers_only %v, model_unreadable %v, ended %q, provider %q", rec.HeadersOnly, rec.ModelUnreadable, rec.Ended, rec.Provider)
+	}
+	// Negative controls: an encoded body is unreadable, and a stream closed before any response is a plain close.
+	st, h := start(t, Config{Evaluator: evaluator.New(providers.Registry{})})
+	sendHeaders(t, st, "content-encoding", "gzip")
+	sendBody(t, st, "x", true)
+	recv(t, st)
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; !rec.ModelUnreadable || rec.HeadersOnly {
+		t.Fatalf("encoded body record: model_unreadable %v, headers_only %v", rec.ModelUnreadable, rec.HeadersOnly)
+	}
+	if rec := run(nil); rec.Ended != "stream_closed" {
+		t.Fatalf("a stream closed before any response ended %q", rec.Ended)
 	}
 }

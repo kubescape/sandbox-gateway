@@ -156,7 +156,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 		return s.evaluationFailed(t, "classify", err), nil
 	}
 	t.rec.Provider, t.rec.Model = cls.provider, cls.model
-	t.rec.ModelUnreadable = cls.provider != "" && cls.hasModel && cls.model == ""
+	t.rec.ModelUnreadable = cls.provider != "" && cls.hasModel && cls.model == "" && !t.bodyUnsent
 	t.provider.Store(cls.provider)
 	req := plugin.Request{
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,

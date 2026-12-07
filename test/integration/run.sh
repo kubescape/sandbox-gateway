@@ -408,6 +408,8 @@ echo "--- body mode per route: a capture config change is an RDS update, and a l
 # Prints the value of one Envoy counter.
 counter() { envoystat "$1" | sed -E 's/^[0-9]{3} //' | grep -E "^$1: " | awk '{print $2}' | tail -1 || true; }
 until_stats '"routes":\{"acked":"[0-9a-f]+"'
+# The processor declares it needs only the bodies the policies show; until then every route streams.
+until_stats '"processor_bodies":"per-route"'
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --model slow --wait 0 > generated/rds-live.json 2>&1 &
 live=$!
 sleep 2
@@ -421,6 +423,11 @@ long="$(printf 'a%.0s' $(seq 1 249)).com"
 printf '{"defaultLevel":"headers","rules":[{"hostPrefix":"api.","level":"full"},{"host":"api.anthropic.com","level":"headers"},{"host":"%s","level":"full"}]}\n' "$long" > generated/capture/.config.json
 mv generated/capture/.config.json generated/capture/config.json
 for _ in $(seq 1 30); do [ "$(counter http.egress_tls.rds.egress_tls.update_success)" -gt "$rds" ] && break; sleep 1; done
+# The update must land while the stream is still open.
+mid_rds=$(counter http.egress_tls.rds.egress_tls.update_success)
+kill -0 "$live" 2>/dev/null || { echo "FAIL: the stream ended before the route update landed"; exit 1; }
+echo "mid-stream: rds_update_success=$mid_rds, stream still open"
+[ "$mid_rds" -gt "$rds" ]
 wait "$live"
 cat generated/rds-live.json
 grep -q '"stop_reason":"end_turn"' generated/rds-live.json
@@ -466,6 +473,21 @@ for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && b
 "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
 for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
 grep -q '^200 ' generated/slow-headers.txt
+
+echo "--- a capped request holds its slot on a headers-only route until its response ends"
+# With every route headers-only, the slow request and the probe both run without bodies.
+rds=$(counter http.egress_tls.rds.egress_tls.update_success)
+printf '{"defaultLevel":"headers"}\n' > generated/capture/.config.json
+mv generated/capture/.config.json generated/capture/config.json
+for _ in $(seq 1 30); do [ "$(counter http.egress_tls.rds.egress_tls.update_success)" -gt "$rds" ] && break; sleep 1; done
+[ "$(counter http.egress_tls.rds.egress_tls.update_success)" -gt "$rds" ]
+shed max-node-requests node_limit true
+# The slow request's record: no body seen, ended at the end of its response.
+"${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"downstream":"172.30.0.22' | grep '"status":"200"' | tail -1 | tee generated/headers-only-slow.json
+grep -q '"headers_only":true' generated/headers-only-slow.json
+grep -q '"ended":"headers_only"' generated/headers-only-slow.json
+"${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+for _ in $(seq 1 30); do health client /healthz/processor | grep -q '^200 ' && break; sleep 1; done
 
 echo "--- negative control: a changed chain cuts a live stream"
 "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --model slow --wait 0 > generated/chain-live.json 2>&1 &
