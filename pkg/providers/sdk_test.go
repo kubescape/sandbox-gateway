@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	anthropicopt "github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/armosec/armoapi-go/armotypes/aiproviders"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -187,4 +190,85 @@ func chunkEvent(t *testing.T, payload string) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+// overloadServer answers every request with the overload answer for host, and records when each came.
+func overloadServer(t *testing.T, host string) (*httptest.Server, *arrivals) {
+	t.Helper()
+	n := &arrivals{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n.add()
+		st, h, body := evaluator.OverloadResponse(providers.Registry{}, host)
+		for k, vs := range h {
+			w.Header()[k] = vs
+		}
+		w.WriteHeader(st)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, n
+}
+
+type arrivals struct {
+	mu    sync.Mutex
+	times []time.Time
+}
+
+func (a *arrivals) add() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.times = append(a.times, time.Now())
+}
+
+// retried checks that the SDK retried the overload twice (three requests), each after
+// at least minGap; minGap is the Retry-After for an SDK that reads it, else 0.
+func retried(t *testing.T, a *arrivals, minGap time.Duration) {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.times) != 3 {
+		t.Fatalf("%d requests, want 3: the SDK did not retry", len(a.times))
+	}
+	for i := 1; i < len(a.times); i++ {
+		if gap := a.times[i].Sub(a.times[i-1]); gap < minGap {
+			t.Errorf("retry %d came after %v, before the Retry-After of %v", i, gap, minGap)
+		}
+	}
+	t.Logf("gaps: %v, %v", a.times[1].Sub(a.times[0]), a.times[2].Sub(a.times[1]))
+}
+
+func TestOverloadAnthropicSDK(t *testing.T) {
+	t.Parallel()
+	srv, n := overloadServer(t, "api.anthropic.com")
+	c := anthropicClient(srv.URL)
+	_, err := c.Messages.New(context.Background(), anthropicParams)
+	var apiErr *anthropic.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 529 || apiErr.Type() != "overloaded_error" {
+		t.Fatalf("got %v", err)
+	}
+	retried(t, n, aiproviders.GatewayOverloadRetryAfter)
+}
+
+func TestOverloadOpenAISDK(t *testing.T) {
+	t.Parallel()
+	srv, n := overloadServer(t, "api.openai.com")
+	c := openaiClient(srv.URL)
+	_, err := c.Chat.Completions.New(context.Background(), openaiParams)
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable || apiErr.Code != "sandbox_gateway_overloaded" {
+		t.Fatalf("got %v", err)
+	}
+	retried(t, n, aiproviders.GatewayOverloadRetryAfter)
+}
+
+func TestOverloadBedrockSDK(t *testing.T) {
+	t.Parallel()
+	srv, n := overloadServer(t, "bedrock-runtime.us-east-1.amazonaws.com")
+	_, err := bedrockClient(srv.URL).InvokeModel(context.Background(),
+		&bedrockruntime.InvokeModelInput{ModelId: aws.String("anthropic.claude-v2"), Body: []byte("{}")})
+	var busy *brtypes.ServiceUnavailableException
+	if !errors.As(err, &busy) || busy.ErrorMessage() != evaluator.OverloadMessage {
+		t.Fatalf("got %v", err)
+	}
+	retried(t, n, 0)
 }

@@ -15,7 +15,7 @@
 #
 # The health listener (port 18444) answers node-agent's probes, from on-node sources only:
 #   /healthz/envoy by Envoy, /healthz/processor by the processor, /healthz/certs by the
-#   node controller.
+#   node controller. It bypasses the overload manager, so overload never fails a probe.
 #
 # The chains themselves are internal/xds/templates/*.yaml. static_resources stays last:
 # test stacks append clusters to this file.
@@ -63,6 +63,27 @@ stats_config:
 memory_allocator_manager:
   bytes_to_release: 104857600
   memory_release_interval: 1s
+
+# Near the heap limit, give memory back, then shed new requests on the redirect listener
+# with a 503. Connections are never refused: a refused connection fails the pod's call
+# with no answer. The processor sheds first, with the provider's own overload error, at
+# its per-pod and node request limits.
+#
+# Envoy must be started with run-envoy.sh, which replaces max_heap_size_bytes with a share
+# of the container's memory limit. The value here is a placeholder: left as is, a container
+# limit near or under it gets Envoy OOM-killed before overload fires.
+overload_manager:
+  refresh_interval: 0.25s
+  resource_monitors:
+  - name: envoy.resource_monitors.fixed_heap
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
+      max_heap_size_bytes: 1073741824 # placeholder; run-envoy.sh sets it
+  actions:
+  - name: envoy.overload_actions.shrink_heap
+    triggers: [{ name: envoy.resource_monitors.fixed_heap, threshold: { value: 0.90 } }]
+  - name: envoy.overload_actions.stop_accepting_requests
+    triggers: [{ name: envoy.resource_monitors.fixed_heap, threshold: { value: 0.98 } }]
 
 static_resources:
   clusters:

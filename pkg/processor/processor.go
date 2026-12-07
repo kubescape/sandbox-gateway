@@ -71,6 +71,7 @@ func Run(o Options) {
 	cfg.Conns = conns
 	cfg.Lookup = lookup.New(*lookupSocket, *lookupRefresh, time.Now).Workload
 	cfg.Evaluator = chooseEvaluator(plugin.Registered(), o.Registry)
+	cfg.Providers = o.Registry
 	if cfg.Evaluator == nil {
 		log.Warn("no provider registry: no evaluator, every request passes")
 	}
