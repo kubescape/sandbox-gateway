@@ -1,0 +1,102 @@
+name: modules
+permissions: read-all
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - 'modules/**'
+      - 'build/envoy/**'
+      - '.github/workflows/modules.yaml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'modules/**'
+      - 'build/envoy/**'
+      - '.github/workflows/modules.yaml'
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Envoy v1.40.2 builds its Rust with 1.97.1; modules/rust-toolchain.toml pins the same.
+  RUST_VERSION: "1.97.1"
+  FUZZ_TOOLCHAIN: nightly-2026-11-26
+  CARGO_FUZZ_VERSION: "0.13.2"
+
+jobs:
+  check:
+    name: Rust fmt, clippy and tests
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: modules
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - name: Toolchain
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+      - name: Format
+        run: |
+          cargo fmt --check
+          (cd fuzz && cargo fmt --check)
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace
+
+  # A few minutes per PR, half an hour nightly. A crash prints the input as Base64.
+  fuzz:
+    name: Fuzz classify
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: modules
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - name: Toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+          cargo "+$FUZZ_TOOLCHAIN" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      - name: Fuzz
+        env:
+          SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && '1800' || '180' }}
+        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run classify -- -max_total_time="$SECONDS_TO_RUN" -max_len=24576 -timeout=10
+
+  image:
+    name: Envoy image with modules (amd64, arm64)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      # Build only. Publishing to quay.io starts with the first release.
+      - name: Build image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: build/envoy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: quay.io/${{ github.repository_owner }}/sandbox-gateway-envoy:ci
+      - name: Load the amd64 image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: build/envoy/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: sandbox-gateway-envoy:ci
+      - name: Envoy starts and sees the module directory
+        run: |
+          docker run --rm --entrypoint sh sandbox-gateway-envoy:ci -c \
+            'envoy --version && test -d "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH" && ls -l "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH"'

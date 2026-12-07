@@ -1,3 +1,7 @@
 test/integration/generated/
 __pycache__/
 *.pyc
+modules/target/
+modules/fuzz/target/
+modules/fuzz/artifacts/
+modules/fuzz/coverage/
