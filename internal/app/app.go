@@ -15,11 +15,13 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"google.golang.org/grpc"
 
+	"github.com/kubescape/sandbox-gateway/internal/captureconfig"
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/extproc"
 	"github.com/kubescape/sandbox-gateway/internal/otlpemit"
@@ -55,8 +57,10 @@ type Config struct {
 	// Remove is extproc.Config.Remove; only test programs set it.
 	Remove func() renumber.Filter
 	// Capture and Exporter are extproc.Config's; nil Capture records nothing.
-	Capture      *capture.Policy
-	Exporter     capture.Exporter
+	Capture  *atomic.Pointer[capture.Policy]
+	Exporter capture.Exporter
+	// CaptureWatch, when set, keeps Capture current from a file; Run starts it.
+	CaptureWatch *captureconfig.Watcher
 	RecordsFile  string // also append records here as JSON lines
 	OTLPEndpoint string
 	DebugAddr    string
@@ -130,6 +134,9 @@ func Run(ctx context.Context, c Config) error {
 			return ok, err
 		})
 	}
+	if c.CaptureWatch != nil {
+		go c.CaptureWatch.Run(ctx)
+	}
 	var policies extproc.PolicySource
 	if c.Policies != nil {
 		policies = c.Policies
@@ -163,7 +170,13 @@ func Run(ctx context.Context, c Config) error {
 			}
 		},
 	})
-	runutil.ServeDebug(c.DebugAddr, func() any { return stats(srv, c.Evaluator) })
+	runutil.ServeDebug(c.DebugAddr, func() any {
+		s := stats(srv, c.Evaluator)
+		if c.CaptureWatch != nil {
+			s["captureConfig"] = c.CaptureWatch.Stats()
+		}
+		return s
+	})
 	if c.HealthSocket != "" {
 		hl, err := runutil.Listen(c.HealthSocket)
 		if err != nil {

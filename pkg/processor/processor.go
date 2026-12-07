@@ -18,10 +18,12 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/kubescape/sandbox-gateway/internal/app"
+	"github.com/kubescape/sandbox-gateway/internal/captureconfig"
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/lookup"
 	"github.com/kubescape/sandbox-gateway/internal/policysource"
@@ -51,7 +53,8 @@ func Main() { Run(Options{Registry: providers.Registry{}}) }
 // an interrupt. It exits the process when it cannot start.
 func Run(o Options) {
 	cfg := app.Flags(flag.CommandLine)
-	captureFile := flag.String("capture-config", "", "JSON capture config to record by; empty records nothing")
+	captureFile := flag.String("capture-config", "", "JSON capture config to record by, reloaded when it changes; empty records nothing")
+	captureEvery := flag.Duration("capture-config-check", captureconfig.DefaultCheckEvery, "how often -capture-config is checked for a change")
 	mapsDir := flag.String("maps-dir", conntable.DefaultDir, "directory where node-agent pins the conns and bindings maps")
 	lookupSocket := flag.String("lookup-socket", lookup.DefaultSocket, "node-agent's workload lookup socket")
 	lookupRefresh := flag.Duration("lookup-refresh", 5*time.Second, "ask node-agent again after a cached workload is this old")
@@ -76,12 +79,15 @@ func Run(o Options) {
 		log.Warn("no provider registry: no evaluator, every request passes")
 	}
 	if *captureFile != "" {
-		c, err := readCaptureConfig(*captureFile)
-		if err != nil {
+		cfg.Capture = new(atomic.Pointer[capture.Policy])
+		cfg.CaptureWatch = &captureconfig.Watcher{
+			Path: *captureFile, Every: *captureEvery, Target: cfg.Capture, Log: log,
+			Build: func(c capture.Config) *capture.Policy { return capturePolicy(c, o.Mask) },
+		}
+		if err := cfg.CaptureWatch.Load(); err != nil {
 			log.Error("read the capture config", "error", err)
 			os.Exit(1)
 		}
-		cfg.Capture = capturePolicy(c, o.Mask)
 	}
 	cfg.Exporter = o.Exporter
 	if cfg.Exporter == nil {
@@ -116,15 +122,6 @@ func capturePolicy(c capture.Config, mask func(capture.Config) capture.MaskFunc)
 		return capture.NewPolicy(c, nil)
 	}
 	return capture.NewPolicy(c, mask(c))
-}
-
-func readCaptureConfig(path string) (capture.Config, error) {
-	f, err := os.Open(path) //nolint:gosec // an operator-given path
-	if err != nil {
-		return capture.Config{}, err
-	}
-	defer func() { _ = f.Close() }()
-	return capture.ParseConfig(f)
 }
 
 // chooseEvaluator picks a registered evaluator, else the rule evaluator when

@@ -7,7 +7,7 @@ scope: repo
 
 # Node controller
 
-The node controller is the gateway's control process on one node. It serves Envoy its listeners and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the client of the operator's intermediate signing endpoint is `internal/intermediate`.
+The node controller is the gateway's control process on one node. It serves Envoy its listeners and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`.
 
 The plan the node controller was built from is `docs/superpowers/plans/2026-11-24-node-controller.md`.
 
@@ -189,6 +189,27 @@ For the node-controller container of the gateway DaemonSet, which runs in the op
 - The ConfigMap `sandbox-gateway-trust` mounted read-only at `/etc/sandbox-gateway/trust`, with keys `ca.crt` and `rotation.json` (`-trust-bundle`, `-rotation-file`). Mount the whole ConfigMap, not a `subPath`, because the kubelet does not update `subPath` mounts.
 - Network access from the gateway pods to the operator's pods on TCP 8446. The operator's NetworkPolicy has to admit them. The gateway is on the host network, so that usually means admitting the node addresses.
 
+## The capture config
+
+The processor records by the capture config. The node controller downloads it from the backend and hands it to the processor through a file (`internal/captureconfig`). With no `-report-receiver-url` nothing is downloaded, and the processor's own `-capture-config` file, if any, is the config.
+
+The download:
+
+- `GET <-report-receiver-url>/cloud/v1/aiSandbox/config?customerGUID=<account>&clusterName=<cluster>` with the access key in `X-API-KEY`. The cluster name comes from the cloud config (`-cloud-config`, `clusterName`); the account from the cloud secret's `account` file under `-credentials-dir`, else the cloud config's `accountID`; the key from the secret's `accessKey` file. All three are read on every download, so a rotated secret is used at the next one. No account is an error. The URL must be `https`: the key would otherwise cross the network in cleartext. Plain `http` is accepted only to a loopback host (test stacks); any other URL, or one with no host, stops the node controller at start.
+- Once at start. Until the first good download it retries after 5 seconds, doubling up to the interval and then staying there, so a fresh pod whose first download fails does not wait a full interval. A download cut short by shutdown is not logged as a failure. After that, every 5 minutes (`-capture-config-interval`). Each download is bounded at 20 seconds. Only a 200 is accepted, and a body over 1 MiB is refused. Redirects are not followed, so the key goes to that endpoint or nowhere. Errors name the endpoint without the query, so the account and cluster name stay out of logs and `last_error`.
+- The body is parsed by `capture.ParseDownloaded`. It ignores fields the gateway does not read (`tlsOffsets`, the volume caps, the agent toggles and any added later), so a newer backend does not break an older gateway. It refuses a `protocolVersion` whose major is not `1`. A `null` body is refused. `enabled` must be `true` for anything to be recorded; `false` or missing gives an empty config, which records nothing, and the rest of the payload is not checked, so a disabled config with a level a newer backend added still switches capture off. With `enabled: true`, any value the gateway reads that is bad (an unknown level, a negative cap) refuses the payload. A missing `protocolVersion` is accepted.
+- The parsed config is written only when it differs from the last one written, compared field by field, or when the file has gone away; a reordered or re-spaced body, or a change in a field the gateway ignores, writes nothing. It is written to `-capture-config-file` as a temp file in the same directory renamed over the old one, in the form the processor's strict parser reads, without HTML escaping. A result over 1 MiB, which the processor would not read, is refused and counted as a failure.
+- Any failure (a network error, a timeout, a status other than 200, an oversized body, a payload that does not parse, a failed write) leaves the file as it is: the processor keeps recording by the last good config. Nothing switches capture off on failures. Before the first good download there is no file, and the processor records nothing. The file is in an `emptyDir`, so it outlives a node controller restart.
+
+The processor reloads the file when it changes; see the processor doc. Failures are logged and counted on the debug server (`/stats`, `capture_config`: `fetches`, `failures`, `applied`, `last_success_unix`, `last_error`). The node status has no capture config field yet.
+
+What the chart needs for the download:
+
+- `-report-receiver-url`: the report receiver's base URL, `https`.
+- The cloud config ConfigMap's `clusterData.json` at `/etc/config/clusterData.json` and the cloud secret (`account`, `accessKey`) at `/etc/credentials`, both read-only, on the node-controller container only. Mount the secret as a directory, not a `subPath`, so a rotated key reaches the file.
+- An `emptyDir` mounted at `/run/sandbox-gateway-capture`, writable in the node-controller container and read-only in the processor, and the processor started with `-capture-config=/run/sandbox-gateway-capture/config.json`. It is not `/run/kubescape-sandbox`, which node-agent mounts too, nor `/run/sandbox-gateway`, which holds Envoy's admin socket.
+- Egress from the gateway pods to the report receiver.
+
 ## Node status
 
 `internal/nodestatus` writes one `SandboxGatewayNodeStatus` object per node (`kubescape.io/v1alpha1`, cluster-scoped, named after the node). It is a snapshot: every field is written each time, and `observedAt` says how old it is. A reader must check `observedAt` and not only that the object exists.
@@ -235,6 +256,11 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS chain |
 | `-tls-cluster` | `orig_dst_tls` | the bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock |
 | `-processor-health-socket` | `/run/kubescape-sandbox/processor-health.sock` | read for the node status |
+| `-report-receiver-url` | | base URL (https) the capture config is downloaded from; empty turns the download off |
+| `-cloud-config` | `/etc/config/clusterData.json` | cluster name and account for the download |
+| `-credentials-dir` | `/etc/credentials` | the cloud secret (`account`, `accessKey`), read on every download |
+| `-capture-config-file` | `/run/sandbox-gateway-capture/config.json` | where the downloaded capture config is written for the processor |
+| `-capture-config-interval` | 5m | how often the capture config is downloaded |
 | `-view-file` | | pods and policy objects from a YAML file, for test stacks; no status object is written |
 | `-debug-addr` | off | `/stats` and `/debug/vars`, no authentication |
 
@@ -295,6 +321,25 @@ Pods the view leaves out:
 | Token | re-read on every request; an empty file sends nothing |
 | Rotation | an open window does not renew; `currentRoot` moving on, `windowEnds` passing, an emergency and the root leaving the bundle each renew early, once; an issuer still on the old root is asked once, not in a loop |
 | Key on disk | after three renewals no file in the temp dirs holds the key in any encoding; each renewal uses a new key. Control: a written key is found |
+
+`internal/captureconfig` runs the download against an `httptest` report receiver and the processor's reload against files in a temp dir, with `-race` in CI. Each test was run once with the code it checks broken, and failed.
+
+| Rule | Check |
+|---|---|
+| The request | path, `customerGUID`, `clusterName` and `X-API-KEY`; the secret's account wins over the cloud config's, which is the fallback; a rotated key is sent on the next download; no account is an error |
+| HTTPS only | `https` and loopback `http` are accepted; `http` to any other host, other schemes and a URL with no host are refused, before any request |
+| Errors hide the query | a refused connection's error and `last_error` name the endpoint and hold no `customerGUID`, account or cluster name |
+| Retry before the first success | with a one-hour interval, failed downloads are retried within milliseconds (`Retry`), and after the first success nothing is fetched until the interval; over 100 failures in a row Run's waits stay between `Retry` and the interval, and `backoff` stays bounded over 200 for intervals up to 2^62 ns; a download cut short by shutdown logs no warning |
+| No redirects | a 302 to another server is an error and that server never gets the key |
+| Keep the last good config | after a good download, a 503, a 404, a timeout (bounded by the per-download timeout), a body over 1 MiB, a bad level, `protocolVersion` 2.0, a non-JSON body and a `null` body each leave the file unchanged and are counted with a last error |
+| Lenient parse | unknown fields at the top and inside rules are ignored; `enabled:false` or missing records nothing, even with a level the gateway does not know; with `enabled:true` a bad value is refused (`pkg/capture`) |
+| Applied once | the same config three times, reordered and with extra fields, is written once; a change is written as a new file and no temp file is left; an unchanged config is written again when the file was removed |
+| The read cap | a body near 1 MiB full of `<`, `>` and `&` is written unescaped and the processor loads it; a config that encodes over 1 MiB is not written |
+| The processor's reload | a missing file records nothing and is not an error at start, a bad one is; a file that appears is loaded; a bad file keeps the policy and is counted; a change swaps it; the same config again does not; a removed file keeps the policy; a missing file is warned about again once per `MissingWarn`, not on every check |
+| Atomic writes | a reader that keeps parsing the file while it is rewritten never sees part of one |
+| Reload race | eight goroutines begin and record transactions while the policy is swapped every millisecond; each transaction records as its own level says |
+
+`internal/extproc` checks that a policy swapped between a transaction's headers and its body leaves that transaction recorded in full, and that the next transaction uses the new policy.
 
 `test/integration/run.sh` (CI job "Integration (Envoy v1.40.2)") runs the node controller image, Envoy at the pinned version, a test build of the processor and a mock provider. There is no API server and no redirect: the node is `test/integration/node.yaml`, and `test/origdst` supplies each connection's original destination (the mock's TLS port for one client, its plain HTTP port for another). Decrypted TLS requests go to the mock's cluster (`-tls-cluster`). Leaves live 40 seconds, the handshake bound is 3 seconds and the cap is 24, so the rules show within one run. `test/rawconn` sends a hand-built ClientHello with any SNI, since Go's TLS client never sends an IP literal.
 

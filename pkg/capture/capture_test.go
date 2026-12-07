@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -181,6 +182,7 @@ func TestParseConfig(t *testing.T) {
 		{`{"defaultLevel":"header"}`, "unknown defaultLevel"},
 		{`{"rules":[{"host":"a","level":"everything"}]}`, "unknown level"},
 		{`{"rules":[{"host":"a"}]}`, "unknown level"},
+		{`{"maxTransactionBytes":-1}`, "negative cap"},
 		{`not json`, "capture config"},
 	}
 	for _, tt := range tests {
@@ -190,6 +192,41 @@ func TestParseConfig(t *testing.T) {
 			t.Errorf("%s: %v", tt.doc, err)
 		case tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)):
 			t.Errorf("%s: error %v, want %q", tt.doc, err, tt.err)
+		}
+	}
+}
+
+func TestParseDownloaded(t *testing.T) {
+	t.Parallel()
+	full := Config{DefaultLevel: LevelHeaders, Rules: []Rule{{Host: "anthropic.com", Level: LevelFull}}, MaxFragmentBytes: 10}
+	tests := []struct {
+		name, doc, err string
+		want           Config
+	}{
+		{"enabled", `{"protocolVersion":"1.0","enabled":true,"defaultLevel":"headers","rules":[{"host":"anthropic.com","level":"full"}],"maxFragmentBytes":10}`, "", full},
+		{"unknown fields ignored", `{"protocolVersion":"1.3","enabled":true,"defaultLevel":"headers","rules":[{"host":"anthropic.com","level":"full","weight":2}],"maxFragmentBytes":10,"tlsOffsets":{"x":1},"maxTransactionsPerHour":5,"otelEventsEnabled":true}`, "", full},
+		{"no version", `{"enabled":true,"defaultLevel":"headers","rules":[{"host":"anthropic.com","level":"full"}],"maxFragmentBytes":10}`, "", full},
+		{"disabled", `{"protocolVersion":"1.0","enabled":false,"defaultLevel":"full"}`, "", Config{}},
+		{"enabled missing", `{"protocolVersion":"1.0","defaultLevel":"full"}`, "", Config{}},
+		{"bad default level", `{"protocolVersion":"1.0","enabled":true,"defaultLevel":"header"}`, "unknown defaultLevel", Config{}},
+		{"bad rule level", `{"protocolVersion":"1.0","enabled":true,"rules":[{"host":"a","level":"all"}]}`, "unknown level", Config{}},
+		{"unknown level while disabled", `{"protocolVersion":"1.1","enabled":false,"defaultLevel":"body","rules":[{"host":"a","level":"body"}]}`, "", Config{}},
+		{"negative cap", `{"protocolVersion":"1.0","enabled":true,"maxFragmentBytes":-1}`, "negative cap", Config{}},
+		{"wrong major", `{"protocolVersion":"2.0","enabled":true,"defaultLevel":"full"}`, "protocolVersion", Config{}},
+		{"malformed version", `{"protocolVersion":"v1","enabled":true,"defaultLevel":"full"}`, "protocolVersion", Config{}},
+		{"wrong type", `{"protocolVersion":"1.0","enabled":"yes"}`, "capture config", Config{}},
+		{"not json", `<html>`, "capture config", Config{}},
+		{"null", `null`, "null", Config{}},
+	}
+	for _, tt := range tests {
+		got, err := ParseDownloaded(strings.NewReader(tt.doc))
+		switch {
+		case tt.err == "" && err != nil:
+			t.Errorf("%s: %v", tt.name, err)
+		case tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)):
+			t.Errorf("%s: error %v, want %q", tt.name, err, tt.err)
+		case !reflect.DeepEqual(got, tt.want):
+			t.Errorf("%s: got %+v, want %+v", tt.name, got, tt.want)
 		}
 	}
 }

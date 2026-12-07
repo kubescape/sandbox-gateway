@@ -1,7 +1,8 @@
 // Command node-controller is the gateway's control process on one node. It
 // serves Envoy its listeners and, on demand, a leaf certificate for every SNI
 // over one delta ADS stream, answers the certificate health path, holds the
-// node's intermediate CA and writes the node's SandboxGatewayNodeStatus.
+// node's intermediate CA, downloads the capture config for the processor and
+// writes the node's SandboxGatewayNodeStatus.
 package main
 
 import (
@@ -27,6 +28,7 @@ import (
 
 	"github.com/kubescape/sandbox-gateway/internal/ads"
 	"github.com/kubescape/sandbox-gateway/internal/ca"
+	"github.com/kubescape/sandbox-gateway/internal/captureconfig"
 	"github.com/kubescape/sandbox-gateway/internal/controller"
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
 	"github.com/kubescape/sandbox-gateway/internal/gatewaysock"
@@ -65,6 +67,11 @@ func main() {
 	rootCert := flag.String("ca-cert", "", "with -dev-self-signed: root certificate (PEM) the stand-in intermediate is signed by; empty creates one in memory")
 	rootKey := flag.String("ca-key", "", "with -dev-self-signed: key of -ca-cert (PEM)")
 	genRoot := flag.Bool("gen-ca", false, "with -dev-self-signed: create the -ca-cert and -ca-key files if they do not exist")
+	reportReceiver := flag.String("report-receiver-url", "", "base URL of the report receiver the capture config is downloaded from; empty turns the download off")
+	clusterData := flag.String("cloud-config", "/etc/config/clusterData.json", "the cloud config (clusterName, accountID) for the capture config download")
+	credentials := flag.String("credentials-dir", "/etc/credentials", "the cloud secret (files account and accessKey) for the capture config download; read on every download")
+	captureFile := flag.String("capture-config-file", "/run/sandbox-gateway-capture/config.json", "where the downloaded capture config is written for the processor")
+	captureEvery := flag.Duration("capture-config-interval", captureconfig.DefaultInterval, "how often the capture config is downloaded")
 	debug := flag.String("debug-addr", "", "debug HTTP address (/stats, /debug/vars); it has no authentication, so keep it on loopback; empty disables")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -151,6 +158,19 @@ func main() {
 		go status.Run(ctx)
 	}
 
+	// The capture config, downloaded for the processor.
+	var poller *captureconfig.Poller
+	if *reportReceiver != "" {
+		if err := captureconfig.CheckURL(*reportReceiver); err != nil {
+			fatal(log, "capture config download", err)
+		}
+		poller = &captureconfig.Poller{
+			Fetch: captureconfig.Source{BaseURL: *reportReceiver, ClusterDataPath: *clusterData, CredentialsDir: *credentials}.Fetch,
+			Path:  *captureFile, Interval: *captureEvery, Log: log,
+		}
+		go poller.Run(ctx)
+	}
+
 	// The certificate health path, reached through Envoy's health listener.
 	sock := &gatewaysock.Handler{Certs: func() gatewaysock.Certs {
 		state := authority.State()
@@ -190,6 +210,9 @@ func main() {
 		}
 		if issuer != nil {
 			vars["issuer"] = issuer.Status()
+		}
+		if poller != nil {
+			vars["capture_config"] = poller.Stats()
 		}
 		sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
