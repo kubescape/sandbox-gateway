@@ -68,7 +68,7 @@ jobs:
       - name: Fuzz
         env:
           SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && '1800' || '180' }}
-        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run classify -- -max_total_time="$SECONDS_TO_RUN" -max_len=20000 -timeout=10
+        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run classify -- -max_total_time="$SECONDS_TO_RUN" -max_len=24576 -timeout=10
 
   image:
     name: Envoy image with modules (amd64, arm64)

@@ -28,8 +28,28 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // Spot-check other prefixes: a verdict never changes, and Need stays within the data.
-    let step = (data.len() / 16).max(1);
+    // Short inputs, every prefix: Need never asks past the first decided prefix, then the verdict holds.
+    if data.len() <= 1024 {
+        let first = (0..=data.len()).find(|&k| !matches!(classify(&data[..k]), Class::Need(_)));
+        for k in 0..=data.len() {
+            match classify(&data[..k]) {
+                Class::Need(n) => {
+                    assert!(n >= 1, "Need(0) at {k}");
+                    if let Some(d) = first {
+                        assert!(
+                            k < d && k.saturating_add(n) <= d,
+                            "Need({n}) at {k}, decided at {d}"
+                        );
+                    }
+                }
+                got => assert_eq!(got, full, "verdict at {k}"),
+            }
+        }
+        return;
+    }
+
+    // Long inputs, 16 prefixes: a verdict never changes, and Need stays within decided data.
+    let step = data.len() / 16;
     for k in (0..data.len()).step_by(step) {
         match classify(&data[..k]) {
             Class::Need(n) => assert!(

@@ -1,6 +1,9 @@
 #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // panics are test failures here
 
-use wire::{Class, MAX_HELLO, MAX_REQUEST_LINE, Version, classify, crlf_prefix};
+use wire::{
+    Class, MAX_HELLO, MAX_LEADING_CRLF, MAX_RECORDS, MAX_REQUEST_LINE, Version, classify,
+    crlf_prefix,
+};
 
 const GO_PQ_H2: &[u8] = include_bytes!("../testdata/go-pq-h2.bin");
 const GO_TLS12: &[u8] = include_bytes!("../testdata/go-tls12-http11.bin");
@@ -59,6 +62,12 @@ fn hello_msg(exts: Option<&[u8]>) -> Vec<u8> {
     let mut msg = vec![1, (n >> 16) as u8, (n >> 8) as u8, n as u8];
     msg.extend(body);
     msg
+}
+
+/// A ClientHello whose body is exactly `body` bytes, filled with a padding extension.
+fn padded_msg(body: usize) -> Vec<u8> {
+    let base = hello_msg(Some(&[])).len() - 4;
+    hello_msg(Some(&ext(21, &vec![0; body - base - 4])))
 }
 
 /// Wraps a handshake message in handshake records of at most `size` payload bytes.
@@ -155,11 +164,11 @@ fn need_is_exact_inside_one_record() {
 #[test]
 fn split_records() {
     let want = tls(Some("api.example.com"), &["h2", "http/1.1"]);
-    for size in [1, 2, 3, 4, 5, 100, 512, 1000, 1500] {
+    for size in [24, 25, 100, 512, 1000, 1500] {
         check_prefixes(&records(msg_of(GO_PQ_H2), size), &want);
     }
     let pq = tls(Some("chat.example.ai"), &["h2", "http/1.1"]);
-    for size in [1, 7, 1024, 1200] {
+    for size in [31, 1024, 1200] {
         check_prefixes(&records(&pq_browser_msg(), size), &pq);
     }
 }
@@ -193,9 +202,13 @@ fn record_header_rules() {
     let mut bad_version = GO_TLS12.to_vec();
     bad_version[1] = 2;
     assert_eq!(classify(&bad_version), Class::Other);
+    // The legacy record minor version is ignored, as RFC 8446 asks.
     bad_version[1] = 3;
-    bad_version[2] = 5;
-    assert_eq!(classify(&bad_version), Class::Other);
+    bad_version[2] = 0x7f;
+    assert_eq!(
+        classify(&bad_version),
+        tls(Some("example.org"), &["http/1.1"])
+    );
     assert_eq!(
         classify(b"\x16\x03\x01\x00\x00"),
         Class::Other,
@@ -229,13 +242,13 @@ fn not_a_client_hello() {
         Class::Other,
         "ServerHello"
     );
-    let big = [0x16, 3, 1, 0x40, 0x00, 1, 0, 0x40, 0x00];
-    assert_eq!(classify(&big), Class::Other, "message over MAX_HELLO");
-    let fits = [0x16, 3, 1, 0x40, 0x00, 1, 0, 0x3f, 0xfc];
+    let big = [0x16, 3, 1, 0x40, 0x00, 1, 0, 0x40, 0x01];
+    assert_eq!(classify(&big), Class::Other, "body over MAX_HELLO");
+    let fits = [0x16, 3, 1, 0x40, 0x00, 1, 0, 0x40, 0x00];
     assert_eq!(
         classify(&fits),
-        Class::Need(MAX_HELLO - 4),
-        "message of exactly MAX_HELLO"
+        Class::Need(16384 - 4 + 1),
+        "body of exactly MAX_HELLO spans two records"
     );
     assert_eq!(
         classify(b"\x80\x2e\x01\x03\x01"),
@@ -434,21 +447,20 @@ fn h2_preface() {
 
 #[test]
 fn leading_crlf() {
-    for n in [1, 2, 7, 100] {
+    for n in [1, 2, MAX_LEADING_CRLF / 2] {
         let crlf = b"\r\n".repeat(n);
         let req = [&crlf[..], b"GET / HTTP/1.1\r\n"].concat();
         assert_eq!(crlf_prefix(&req), 2 * n);
         check_prefixes(&req, &http("GET", Version::Http11));
-        check_prefixes(
-            &[&crlf[..], GO_TLS12].concat(),
-            &tls(Some("example.org"), &["http/1.1"]),
-        );
+        // No TLS stack or h2 server skips empty lines.
+        check_prefixes(&[&crlf[..], GO_TLS12].concat(), &Class::Other);
         check_prefixes(
             &[&crlf[..], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"].concat(),
-            &Class::H2Preface,
+            &Class::Other,
         );
         assert_eq!(classify(&crlf), Class::Need(1));
     }
+    check_prefixes(b"\r\nPRI / HTTP/1.1\r\n", &http("PRI", Version::Http11));
     assert_eq!(crlf_prefix(b"\n\n\rGET"), 3);
     assert_eq!(
         classify(b"\n\r\nGET / HTTP/1.0\n"),
@@ -456,6 +468,63 @@ fn leading_crlf() {
     );
     assert_eq!(classify(b""), Class::Need(1));
     assert_eq!(crlf_prefix(b"GET"), 0);
+}
+
+#[test]
+fn leading_crlf_is_capped() {
+    let at_cap = [&vec![b'\n'; MAX_LEADING_CRLF][..], b"GET / HTTP/1.1\r\n"].concat();
+    check_prefixes(&at_cap, &http("GET", Version::Http11));
+    let over = [
+        &vec![b'\n'; MAX_LEADING_CRLF + 1][..],
+        b"GET / HTTP/1.1\r\n",
+    ]
+    .concat();
+    check_prefixes(&over, &Class::Other);
+    let flood = vec![b'\n'; 1 << 20];
+    assert_eq!(classify(&flood), Class::Other);
+    assert_eq!(crlf_prefix(&flood), MAX_LEADING_CRLF + 1);
+}
+
+#[test]
+fn record_count_is_capped() {
+    let msg = msg_of(GO_PQ_H2);
+    let want = tls(Some("api.example.com"), &["h2", "http/1.1"]);
+    let size = msg.len().div_ceil(MAX_RECORDS);
+    assert_eq!(msg.len().div_ceil(size), MAX_RECORDS);
+    check_prefixes(&records(msg, size), &want);
+    check_prefixes(&records(msg, size - 1), &Class::Other);
+}
+
+#[test]
+fn one_byte_records_end_early() {
+    // A legal maximum-size hello in 1-byte records is ~98 KiB on the wire.
+    let msg = padded_msg(MAX_HELLO);
+    let buf = records(&msg, 1);
+    assert!(buf.len() > 98_000);
+    // A caller waiting on each Need reads only MAX_RECORDS records before Other.
+    let (mut k, mut calls) = (0, 0);
+    let verdict = loop {
+        calls += 1;
+        match classify(&buf[..k]) {
+            Class::Need(n) => k += n,
+            other => break other,
+        }
+    };
+    assert_eq!(verdict, Class::Other);
+    assert_eq!(k, MAX_RECORDS * 6);
+    assert!(calls <= MAX_RECORDS * 6 + 1, "{calls} calls");
+    check_prefixes(&buf[..2 * MAX_RECORDS * 6], &Class::Other);
+}
+
+#[test]
+fn max_hello_body() {
+    let msg = padded_msg(MAX_HELLO);
+    assert_eq!(msg.len(), MAX_HELLO + 4);
+    check_prefixes(&records(&msg, 16384), &tls(None, &[]));
+    assert_eq!(
+        classify(&records(&padded_msg(MAX_HELLO + 1), 16384)),
+        Class::Other
+    );
 }
 
 #[test]

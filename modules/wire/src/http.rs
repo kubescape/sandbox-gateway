@@ -14,7 +14,7 @@ pub(crate) fn classify(buf: &[u8]) -> Class {
 }
 
 /// Parses `method SP target SP HTTP/1.x` ended by CRLF or LF, within MAX_REQUEST_LINE.
-fn request_line(buf: &[u8]) -> Class {
+pub(crate) fn request_line(buf: &[u8]) -> Class {
     let line = buf.get(..MAX_REQUEST_LINE).unwrap_or(buf);
     match parse(line) {
         Some(class) => class,

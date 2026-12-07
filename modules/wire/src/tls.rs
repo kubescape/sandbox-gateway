@@ -7,6 +7,8 @@ pub(crate) const HANDSHAKE: u8 = 0x16;
 const CLIENT_HELLO: u8 = 1;
 const RECORD_HEADER: usize = 5;
 const MAX_RECORD: usize = 16384;
+/// A ClientHello spread over more records than this is refused, which bounds the wire bytes.
+pub(crate) const MAX_RECORDS: usize = 64;
 const EXT_SERVER_NAME: u16 = 0;
 const EXT_ALPN: u16 = 16;
 
@@ -22,6 +24,7 @@ fn reassemble(buf: &[u8]) -> Result<Cow<'_, [u8]>, Class> {
     let mut rest = buf;
     let mut msg: Cow<'_, [u8]> = Cow::Borrowed(&[]);
     let mut record_missing: Option<usize> = None;
+    let mut records = 0usize;
     loop {
         let want = message_len(&msg)?;
         if let Some(w) = want.filter(|&w| msg.len() >= w) {
@@ -35,14 +38,23 @@ fn reassemble(buf: &[u8]) -> Result<Cow<'_, [u8]>, Class> {
         }
         if let Some(missing) = record_missing {
             let need = want.and_then(|w| w.checked_sub(msg.len())).unwrap_or(1);
-            // Past this record the next header's first byte can already decide.
-            return Err(Class::Need(need.min(missing.saturating_add(1))));
+            // Past this record the next header's first byte, or the record cap, decides.
+            let past = if records >= MAX_RECORDS {
+                missing
+            } else {
+                missing.saturating_add(1)
+            };
+            return Err(Class::Need(need.min(past)));
+        }
+        if records >= MAX_RECORDS {
+            return Err(Class::Other);
         }
         let Some((header, tail)) = rest.split_at_checked(RECORD_HEADER) else {
             check_header(rest)?;
             return Err(Class::Need(1));
         };
         let len = check_header(header)?;
+        records = records.saturating_add(1);
         let (body, after) = tail.split_at_checked(len).unwrap_or((tail, &[]));
         if msg.is_empty() {
             msg = Cow::Borrowed(body);
@@ -54,17 +66,16 @@ fn reassemble(buf: &[u8]) -> Result<Cow<'_, [u8]>, Class> {
     }
 }
 
-/// Total length of the handshake message, None until its 4-byte header is in.
+/// Total length of the handshake message, header included; None until the header is in.
 fn message_len(msg: &[u8]) -> Result<Option<usize>, Class> {
     match *msg {
         [t, ..] if t != CLIENT_HELLO => Err(Class::Other),
         [_, a, b, c, ..] => {
-            let total =
-                (usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c)).saturating_add(4);
-            if total > MAX_HELLO {
+            let body = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
+            if body > MAX_HELLO {
                 Err(Class::Other)
             } else {
-                Ok(Some(total))
+                Ok(Some(body.saturating_add(4)))
             }
         }
         _ => Ok(None),
@@ -75,7 +86,6 @@ fn message_len(msg: &[u8]) -> Result<Option<usize>, Class> {
 fn check_header(h: &[u8]) -> Result<usize, Class> {
     let ok = h.first().is_none_or(|&t| t == HANDSHAKE)
         && h.get(1).is_none_or(|&major| major == 3)
-        && h.get(2).is_none_or(|&minor| minor <= 4)
         && h.get(3)
             .is_none_or(|&hi| usize::from(hi) << 8 <= MAX_RECORD);
     if !ok {
