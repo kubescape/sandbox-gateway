@@ -63,8 +63,12 @@ func newHostCache(r ResolveFunc, now func() time.Time) *hostCache {
 		entries: map[string]*list.Element{}, lru: list.New(), inflight: map[string]*flight{}}
 }
 
+// lookupNetIP is the system lookup; tests replace it.
+var lookupNetIP = net.DefaultResolver.LookupNetIP
+
+// systemResolve looks host up as a fully qualified name, so the pod's search list never applies.
 func systemResolve(ctx context.Context, host string) ([]netip.Addr, error) {
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	ips, err := lookupNetIP(ctx, "ip", host+".")
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +159,7 @@ func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destinat
 	switch dots := strings.Count(host, "."); {
 	case dots == 0:
 		return true
-	case strings.HasSuffix(host, ".svc"):
+	case dots >= 2 && strings.HasSuffix(host, ".svc"):
 		return !c.resolvesTo(ctx, host+"."+c.clusterDomain, want)
 	case dots == 1:
 		return !c.resolvesTo(ctx, host, want) && !c.resolvesTo(ctx, host+".svc."+c.clusterDomain, want)

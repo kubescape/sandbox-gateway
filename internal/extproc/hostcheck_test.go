@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -294,6 +295,7 @@ func TestMultiLabelHostsToAPrivateDestinationAreResolved(t *testing.T) {
 		"other.ns.svc.cluster.local":    addrs("10.96.0.99"),
 		"db.corp.example":               addrs("10.1.2.4"),
 		"my-svc.ns.svc.cluster.example": addrs("10.96.0.11"),
+		"my-svc.svc.svc.cluster.local":  addrs("10.96.0.12"),
 	}}
 	c := newHostCache(dns.resolve, nil)
 	for _, tc := range []struct {
@@ -310,6 +312,8 @@ func TestMultiLabelHostsToAPrivateDestinationAreResolved(t *testing.T) {
 		{"other.ns.svc", "10.96.0.10:80", true},                 // resolves elsewhere
 		{"corp.internal", "10.9.9.9:80", true},                  // resolves elsewhere
 		{"nowhere.ns", "10.96.0.10:80", true},                   // resolves nowhere
+		{"my-svc.svc", "10.96.0.12:80", false},                  // namespace named svc
+		{"my-svc.svc", "10.96.0.10:80", true},                   // namespace named svc, resolves elsewhere
 	} {
 		if got := c.hostUnverified(context.Background(), tc.host, "", tc.dst); got != tc.want {
 			t.Errorf("%s -> %s: unverified = %v, want %v", tc.host, tc.dst, got, tc.want)
@@ -319,6 +323,43 @@ func TestMultiLabelHostsToAPrivateDestinationAreResolved(t *testing.T) {
 	c.clusterDomain = "cluster.example"
 	if c.hostUnverified(context.Background(), "my-svc.ns", "", "10.96.0.11:80") {
 		t.Fatal("name.ns was not qualified with the configured cluster domain")
+	}
+}
+
+func TestSystemLookupsAreFullyQualified(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	orig := lookupNetIP
+	t.Cleanup(func() { lookupNetIP = orig })
+	lookupNetIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, host)
+		return nil, errors.New("no such host")
+	}
+	for _, tc := range []struct {
+		host, dst string
+		want      []string
+	}{
+		{"pod-0.headless-svc", "10.0.0.5:80", []string{"pod-0.headless-svc.", "pod-0.headless-svc.svc.cluster.local."}},
+		{"my-svc.svc", "10.0.0.5:80", []string{"my-svc.svc.", "my-svc.svc.svc.cluster.local."}},
+		{"my-svc.ns.svc", "10.0.0.5:80", []string{"my-svc.ns.svc.cluster.local."}},
+		{"ollama.ai.svc.cluster.local", "10.0.0.5:80", []string{"ollama.ai.svc.cluster.local."}},
+		{"public", "203.0.113.5:80", []string{"public."}},
+		{"API.Example.com.", "203.0.113.5:80", []string{"api.example.com."}},
+	} {
+		asked = nil
+		c := newHostCache(nil, nil)
+		c.clusterDomain = "cluster.local"
+		if !c.hostUnverified(context.Background(), tc.host, "", tc.dst) {
+			t.Errorf("%s: verified with no answers", tc.host)
+		}
+		mu.Lock()
+		got := strings.Join(asked, " ")
+		mu.Unlock()
+		if want := strings.Join(tc.want, " "); got != want {
+			t.Errorf("%s: looked up %q, want %q", tc.host, got, want)
+		}
 	}
 }
 
