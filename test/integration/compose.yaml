@@ -125,6 +125,7 @@ services:
     privileged: true
     cgroup: host
     network_mode: none
+    # Each filled client takes 32768 conns entries; 8 fill the 262144-entry map, so a ninth needs a bigger max_entries in origdst.bpf.c.
     command: ["--pin", "/sys/fs/bpf/${IT_PROJECT:-sandbox-gateway-it}",
               "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25,172.30.0.41=172.30.0.30:8443,172.30.0.42=172.30.0.30:9443"]
     volumes:

@@ -521,7 +521,9 @@ fn no_sni_hello(f: &mut MockEnvoyListenerFilter, dst: Option<(&'static str, u32)
         .with(eq("tls"))
         .times(1)
         .return_const(());
+    // Once for the destination, and once more for the server-first lookup when on_accept runs.
     f.expect_get_local_address()
+        .times(1..=2)
         .returning(move || dst.map(|(a, p)| (a.to_string(), p)));
     from(f, "::ffff:172.30.0.21");
 }

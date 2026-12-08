@@ -280,3 +280,63 @@ func TestTheNoSNIRoutesExistOnlyWithNoSNIChains(t *testing.T) {
 		t.Fatalf("off: %d route configurations, %v", len(off), err)
 	}
 }
+
+func TestNoSNIChainsAndPodModesInOneListener(t *testing.T) {
+	// 10.0.0.1 starts in audit and moves to enforce; 10.0.0.2 stays in enforce.
+	sources := func(flipped bool) []Source {
+		return append(modeSources(flipped, []string{"10.0.0.1"}), enforced("10.0.0.2")...)
+	}
+	build := func(flipped bool, d ...string) *listenerv3.Listener {
+		t.Helper()
+		l, err := noSNIConfig.Egress(sources(flipped), dsts(d...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	const name, chain = "ip-172-30-0-30-p443.nosni.invalid", "nosni-ip-172-30-0-30-p443"
+	before := build(false, "172.30.0.30:443")
+	after := build(true, "172.30.0.30:443")
+	for _, c := range []struct {
+		l     *listenerv3.Listener
+		what  string
+		l4of1 string
+	}{{before, "before the flip", L4AuditChain}, {after, "after the flip", L4EnforceChain}} {
+		for _, src := range []string{"10.0.0.1", "10.0.0.2"} {
+			if got := pickName(t, c.l, src, name); got != chain {
+				t.Errorf("%s, %s, made-up name: %q", c.what, src, got)
+			}
+			if got := pickName(t, c.l, src, "api.example.com"); got != TLSChain {
+				t.Errorf("%s, %s, real SNI: %q", c.what, src, got)
+			}
+		}
+		if got := pick(t, c.l, "10.0.0.1", "raw_buffer", ""); got != c.l4of1 {
+			t.Errorf("%s, 10.0.0.1 L4: %q, want %q", c.what, got, c.l4of1)
+		}
+		if got := pick(t, c.l, "10.0.0.2", "raw_buffer", ""); got != L4EnforceChain {
+			t.Errorf("%s, 10.0.0.2 L4: %q", c.what, got)
+		}
+	}
+	// A mode flip changes the matcher only.
+	b, a := proto.Clone(before).(*listenerv3.Listener), proto.Clone(after).(*listenerv3.Listener)
+	if proto.Equal(b.GetFilterChainMatcher(), a.GetFilterChainMatcher()) {
+		t.Fatal("the flip did not reach the matcher")
+	}
+	b.FilterChainMatcher, a.FilterChainMatcher = nil, nil
+	if !proto.Equal(b, a) {
+		t.Fatal("a mode flip changed more than the matcher")
+	}
+	// A new destination leaves every earlier chain and the sniff filter's config as they were.
+	more := build(true, "172.30.0.30:443", "172.30.0.30:8443")
+	for _, fc := range after.GetFilterChains() {
+		if !proto.Equal(fc, chainByName(more, fc.GetName())) {
+			t.Errorf("chain %s changed when a destination was added", fc.GetName())
+		}
+	}
+	if !proto.Equal(after.GetListenerFilters()[1], more.GetListenerFilters()[1]) {
+		t.Error("the sniff filter's config changed when a destination was added")
+	}
+	if got := pickName(t, more, "10.0.0.1", "ip-172-30-0-30-p8443.nosni.invalid"); got != "nosni-ip-172-30-0-30-p8443" {
+		t.Errorf("the new destination: %q", got)
+	}
+}
