@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"flag"
 	"log/slog"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
+	"github.com/kubescape/sandbox-gateway/internal/accesslog"
 	"github.com/kubescape/sandbox-gateway/internal/ads"
 	"github.com/kubescape/sandbox-gateway/internal/ca"
 	"github.com/kubescape/sandbox-gateway/internal/captureconfig"
@@ -44,6 +46,8 @@ import (
 
 func main() {
 	listen := flag.String("listen", "unix:///run/kubescape-sandbox/xds.sock", "gRPC address of the ADS server Envoy fetches listeners and certificates from: unix:///path or host:port")
+	accessLogListen := flag.String("access-log-listen", "unix:///run/kubescape-sandbox/access-log.sock", "gRPC address of the access log service Envoy sends the HTTP chains' log to; each SNI logged keeps its leaf from idle release")
+	accessLogFlush := flag.Duration("access-log-flush-interval", time.Minute, "how often a long HTTP stream is logged before it ends; at least 1ms, and keep it under half of -idle-after")
 	gatewaySock := flag.String("gateway-socket", "unix:///run/kubescape-sandbox/gateway.sock", "HTTP address of the health listener's certificate path (GET /healthz/certs)")
 	adminSock := flag.String("envoy-admin", "/run/sandbox-gateway/envoy-admin.sock", "Envoy's admin unix socket; read for the node status")
 	processorHealth := flag.String("processor-health-socket", "/run/kubescape-sandbox/processor-health.sock", "the processor's health unix socket; read for the node status")
@@ -85,10 +89,14 @@ func main() {
 	slog.SetDefault(log)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	if *idleAfter > 0 && 2**accessLogFlush >= *idleAfter {
+		log.Warn("-access-log-flush-interval is not under half of -idle-after: a long stream's name can be released while it streams",
+			"access_log_flush_interval", *accessLogFlush, "idle_after", *idleAfter)
+	}
 	listeners := xds.Config{
 		Port: uint32(*port), HealthPort: uint32(*healthPort),
 		ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
-		TLSCluster: *tlsCluster, ListenerFilter: *listenerFilter,
+		TLSCluster: *tlsCluster, ListenerFilter: *listenerFilter, AccessLogFlushInterval: *accessLogFlush,
 		NoSNI: *listenerFilter == xds.ListenerFilterModule && *noSNICap > 0,
 	}
 	if _, err := listeners.Egress(nil, nil); err != nil {
@@ -154,6 +162,13 @@ func main() {
 	})
 	server := ads.New(minter, log)
 	server.RenewEvery = *renew
+	// Envoy's access log: every server name in it is in use, a no-SNI chain's made-up name included.
+	accessLog := accesslog.New(func(name string) {
+		minter.Touch(name)
+		if chains != nil {
+			chains.Touch(name)
+		}
+	}, 0)
 	// The capture config the processor reads decides which routes stream bodies.
 	var captureCfg atomic.Pointer[capture.Config]
 	ctrl := &controller.Controller{
@@ -194,8 +209,9 @@ func main() {
 		ctrl.NoSNI = chains.Destinations
 		go chains.Run(ctx)
 	}
-	// Started once chains is set: the minter reads it.
+	// Started once chains is set: the minter and the access log read it.
 	go server.Run(ctx, authority.Replaced)
+	go accessLog.Run(ctx)
 	go ctrl.Run(ctx)
 
 	// The node's status object, for the backend. The debug server shows it too.
@@ -247,7 +263,7 @@ func main() {
 		}
 	}()
 
-	runutil.ServeDebug(*debug, func() any {
+	runutil.ServeDebugWith(*debug, func() any {
 		current, acked, rejected, reason := server.Version()
 		state := authority.State()
 		vars := map[string]any{
@@ -260,6 +276,7 @@ func main() {
 			"routes":           routeVars(server),
 			"processor_bodies": bodies.Get(),
 			"capture_watch":    captureWatch.Stats(),
+			"access_log":       accessLog.Snapshot(),
 			"ads": map[string]any{
 				"streams": server.Stats.Streams.Load(), "answered": server.Stats.Answered.Load(), "refused": server.Stats.Refused.Load(),
 				"renewed": server.Stats.Renewed.Load(), "released": server.Stats.Released.Load(),
@@ -280,7 +297,10 @@ func main() {
 		defer cancel()
 		vars["status"] = status.Build(sctx)
 		return vars
-	})
+	}, map[string]http.HandlerFunc{"/names": func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(minter.Names())
+	}})
 
 	lis, err := runutil.Listen(*listen)
 	if err != nil {
@@ -288,11 +308,23 @@ func main() {
 	}
 	g := grpc.NewServer()
 	discoveryv3.RegisterAggregatedDiscoveryServiceServer(g, server)
+	al, err := runutil.Listen(*accessLogListen)
+	if err != nil {
+		fatal(log, "listen "+*accessLogListen, err)
+	}
+	ag := grpc.NewServer(grpc.MaxRecvMsgSize(accesslog.MaxMessageBytes))
+	accessLog.Register(ag)
+	go func() {
+		if err := ag.Serve(al); err != nil {
+			log.Error("access log service", "error", err)
+		}
+	}()
 	go func() {
 		<-ctx.Done()
 		g.Stop()
+		ag.Stop()
 	}()
-	log.Info("node controller listening", "ads", *listen, "gateway_socket", *gatewaySock, "node", *node,
+	log.Info("node controller listening", "ads", *listen, "access_log", *accessLogListen, "gateway_socket", *gatewaySock, "node", *node,
 		"name_cap", *nameCap, "mint_rate", *mintRate, "mint_max_delay", *mintMaxDelay, "idle_after", *idleAfter,
 		"nosni_chain_cap", *noSNICap, "nosni_idle_after", *noSNIIdle)
 	if err := g.Serve(lis); err != nil {

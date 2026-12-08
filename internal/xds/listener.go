@@ -34,10 +34,12 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"sigs.k8s.io/yaml"
 
+	"github.com/kubescape/sandbox-gateway/internal/accesslog"
 	"github.com/kubescape/sandbox-gateway/internal/ads"
 	"github.com/kubescape/sandbox-gateway/internal/nosni"
 
 	// The chain templates name these extensions by type URL.
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
 	dynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/dynamic_modules/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
@@ -111,10 +113,14 @@ type Config struct {
 	// NoSNICache is how long the sniff filter uses a chain the node controller confirmed
 	// before asking again. It must stay well under the chains' idle release. Default 10s.
 	NoSNICache time.Duration
+	// AccessLogFlushInterval is how often a long HTTP stream is logged before it ends; at least 1ms. Default 1m.
+	AccessLogFlushInterval time.Duration
 	// Clusters defined in Envoy's bootstrap. NoSNICluster is the no-SNI chains' upstream: the
 	// real TLS one even in test stacks, since its certificate check is what verifies a named Host.
 	ExtProcCluster, TLSCluster, PlainCluster, NoSNICluster string
 	ProcessorHealthCluster, NodeControllerCluster          string
+	// AccessLogCluster is the node controller's access log service.
+	AccessLogCluster string
 }
 
 // NoSNICalloutTimeout bounds the sniff filter's ask for a chain: under the listener filter
@@ -142,6 +148,9 @@ func (c Config) withDefaults() Config {
 	if c.NoSNICache <= 0 {
 		c.NoSNICache = 10 * time.Second
 	}
+	if c.AccessLogFlushInterval <= 0 {
+		c.AccessLogFlushInterval = time.Minute
+	}
 	def := func(v *string, d string) {
 		if *v == "" {
 			*v = d
@@ -153,6 +162,7 @@ func (c Config) withDefaults() Config {
 	def(&c.NoSNICluster, "orig_dst_tls")
 	def(&c.ProcessorHealthCluster, "processor_health")
 	def(&c.NodeControllerCluster, "node_controller")
+	def(&c.AccessLogCluster, "access_log")
 	return c
 }
 
@@ -176,6 +186,10 @@ func (c Config) Egress(sources []netip.Addr, noSNI []netip.AddrPort) (*listenerv
 	}
 	if len(noSNI) > 0 && !c.NoSNI {
 		return nil, fmt.Errorf("xds: %d no-SNI chains, but no-SNI chains are off", len(noSNI))
+	}
+	// Envoy refuses a flush interval under 1ms, and it would render as 0.000s.
+	if c.AccessLogFlushInterval < time.Millisecond {
+		return nil, fmt.Errorf("xds: access log flush interval %v is under 1ms", c.AccessLogFlushInterval)
 	}
 	var chains []*listenerv3.FilterChain
 	for _, ch := range []struct{ file, name, cluster string }{
@@ -307,8 +321,11 @@ func (c Config) sniffConfig() (*anypb.Any, error) {
 	return anypb.New(wrapperspb.String(string(js)))
 }
 
+// HTTPLog is the log name of the HTTP chains' access log.
+const HTTPLog = "egress_http"
+
 func (c Config) checkClusters() error {
-	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.NoSNICluster, c.ProcessorHealthCluster, c.NodeControllerCluster} {
+	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.NoSNICluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster} {
 		if !clusterName.MatchString(cl) {
 			return fmt.Errorf("xds: %q is not a cluster name", cl)
 		}
@@ -380,8 +397,10 @@ func (c Config) render(file string, d chainData) ([]byte, *listenerv3.FilterChai
 		chainData
 		DefaultSecret, TLSConnectTimeout                              string
 		ExtProcCluster, ProcessorHealthCluster, NodeControllerCluster string
-	}{d, ads.DefaultName, fmt.Sprintf("%.3fs", c.TLSConnectTimeout.Seconds()),
-		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster})
+		AccessLogCluster, AccessLogFlushInterval, HTTPLog, ChainTag   string
+	}{d, ads.DefaultName, seconds(c.TLSConnectTimeout),
+		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster,
+		c.AccessLogCluster, seconds(c.AccessLogFlushInterval), HTTPLog, accesslog.ChainTag})
 	if err != nil {
 		return nil, nil, fmt.Errorf("xds: %s: %w", file, err)
 	}
@@ -398,6 +417,8 @@ func (c Config) render(file string, d chainData) ([]byte, *listenerv3.FilterChai
 	}
 	return js, fc, nil
 }
+
+func seconds(d time.Duration) string { return fmt.Sprintf("%.3fs", d.Seconds()) }
 
 func input(name string, msg proto.Message) (*xdscorev3.TypedExtensionConfig, error) {
 	a, err := anypb.New(msg)

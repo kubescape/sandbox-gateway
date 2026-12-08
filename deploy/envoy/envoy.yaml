@@ -160,3 +160,12 @@ static_resources:
     load_assignment:
       cluster_name: node_controller
       endpoints: [{ lb_endpoints: [{ endpoint: { address: { pipe: { path: /run/kubescape-sandbox/gateway.sock } } } }] }]
+
+  # The node controller's access log service, on its own socket so log bursts never share the ADS connection.
+  - name: access_log
+    type: STATIC
+    connect_timeout: 1s
+    typed_extension_protocol_options: *h2_only
+    load_assignment:
+      cluster_name: access_log
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { pipe: { path: /run/kubescape-sandbox/access-log.sock } } } }] }]

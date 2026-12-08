@@ -31,7 +31,9 @@ services:
               # Small and fast on purpose, so run.sh can watch the rules work: leaves that
               # live 40 seconds, so they are renewed during the run, a short handshake
               # bound for the hung case, and a cap the last check fills.
-              "--name-cap", "24", "--leaf-ttl", "40s", "--renew-every", "5s",
+              "--name-cap", "24", "--leaf-ttl", "40s", "--renew-every", "${NC_RENEW_EVERY:-5s}",
+              # A long stream is logged every second; NC_IDLE_AFTER shortens idle release for run.sh's busy-name check.
+              "--access-log-flush-interval", "${NC_ACCESS_LOG_FLUSH:-1s}", "--idle-after", "${NC_IDLE_AFTER:-20m}",
               # NC_TLS_CONNECT_TIMEOUT changes the TLS chain, for run.sh's drain check.
               "--tls-connect-timeout", "${NC_TLS_CONNECT_TIMEOUT:-3s}",
               # LISTENER_FILTER=stock runs Envoy's own inspectors instead of the module.

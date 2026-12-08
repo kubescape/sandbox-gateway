@@ -365,3 +365,29 @@ func TestHandler(t *testing.T) {
 		t.Fatalf("rate limited: %d", rec.Code)
 	}
 }
+
+func TestTheAccessLogKeepsABusyChain(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var mu sync.Mutex
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	e := newFakeEnvoy(Config{IdleAfter: time.Minute, AckTimeout: time.Second, Now: clock})
+	e.run(t)
+	name, err := add(t, e.c, "10.0.0.1:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := add(t, e.c, "10.0.0.2:443"); err != nil {
+		t.Fatal(err)
+	}
+	advance(50 * time.Second)
+	e.c.Touch(name)
+	e.c.Touch("api.example.com") // not a chain: ignored
+	advance(20 * time.Second)
+	if n := e.c.Sweep(); n != 1 {
+		t.Fatalf("Sweep released %d, want only the untouched chain", n)
+	}
+	if !e.c.Has(name) {
+		t.Fatal("the touched chain was released")
+	}
+}

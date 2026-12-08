@@ -14,6 +14,8 @@
     stream_idle_timeout: 300s
     access_log:
     - name: envoy.access_loggers.stdout
+      # One line per request, at its end; the periodic entries below go to the node controller only.
+      filter: { log_type_filter: { types: [DownstreamPeriodic], exclude: true } }
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
         log_format:
@@ -45,6 +47,17 @@
             host_unverified: "%DYNAMIC_METADATA(kubescape.sandbox.audit:host_unverified)%"
             stop_reason: "%DYNAMIC_METADATA(kubescape.sandbox.audit:stop_reason)%"
             early_eos: "%DYNAMIC_METADATA(kubescape.sandbox.audit:early_eos)%"
+    # To the node controller: every SNI logged keeps its leaf from being released as idle.
+    - name: envoy.access_loggers.http_grpc
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig
+        common_config:
+          log_name: {{.HTTPLog}}
+          transport_api_version: V3
+          grpc_service: { envoy_grpc: { cluster_name: {{.AccessLogCluster}} } }
+          custom_tags: [{ tag: {{.ChainTag}}, value: "%FILTER_CHAIN_NAME%" }]
+    # A long stream (SSE, WebSocket) is logged every interval too, not only when it ends.
+    access_log_options: { access_log_flush_interval: {{.AccessLogFlushInterval}} }
     http_filters:
     - name: envoy.filters.http.ext_proc
       typed_config:

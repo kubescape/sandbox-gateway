@@ -19,7 +19,9 @@
 # node status says overloaded. Last, the body mode per route: a capture config change
 # reaches Envoy over RDS and a live stream survives it, while a changed chain cuts one; a
 # headers-only route sends the processor no body and does not ask for identity; and the
-# capture config's first match holds where Envoy's domain precedence would differ.
+# capture config's first match holds where Envoy's domain precedence would differ. The access
+# log reaches the node controller, and a name with a long stream is kept past the idle time
+# while an idle one is released.
 #
 # Protocol detection, in both modes: a request line over 8 KiB reaches the HTTP chain, a split
 # ClientHello gets its leaf, a mixed-case SNI gets one lowercase leaf. With the module only
@@ -101,7 +103,8 @@ result() { grep -E '^[0-9]{3} ' | tail -1 || true; }
 # Asked from sock-probe, which has no fixed address: the client containers do, and only
 # one container can hold an address at a time, so nothing else may run as "client" while
 # a held connection is open from it.
-ncstats() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget http://node-controller:9101/stats 2>&1 | result; }
+ncget() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget "http://node-controller:9101$1" 2>&1 | result; }
+ncstats() { ncget /stats; }
 # Envoy stats by filter, over its admin socket.
 envoystat() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget -unix /run/sandbox-gateway/envoy-admin.sock "http://admin/stats?filter=$1" 2>&1 | grep -v Container || true; }
 # Waits until the node controller's stats match a pattern, up to 60 seconds.
@@ -158,6 +161,11 @@ echo "minted: $minted_before -> $minted_after"
 # Wait for this request's own line; an earlier TLS line may be logged first.
 envoylog access '"sni":"any-' tls-access.json
 grep -q '"chain":"tls"' generated/tls-access.json
+
+echo "--- Envoy sends its access log to the node controller, which touches each SNI"
+until_stats '"access_log":\{[^}]*"touched":[1-9]'
+ncstats | grep -Eo '"access_log":\{[^}]*\}' | tee generated/access-log-stats.txt
+grep -q '"dropped":0' generated/access-log-stats.txt
 
 echo "--- refused names fail the handshake at once"
 # A name under .invalid and an IP literal as SNI; with the stock inspectors also a ClientHello
@@ -713,6 +721,33 @@ cat generated/chain-live.json
 for _ in $(seq 1 10); do [ "$(counter listener_manager.listener_in_place_updated)" -gt "$in_place" ] && break; sleep 1; done
 echo "in_place_updated: $in_place -> $(counter listener_manager.listener_in_place_updated)"
 [ "$(counter listener_manager.listener_in_place_updated)" -gt "$in_place" ]
+
+echo "--- a name with a long stream is not released as idle; an idle name is"
+# Sets busy to kept or released for a name streaming 10s, with 5s idle release and NC_ACCESS_LOG_FLUSH set to $1.
+busy_name() {
+  NC_IDLE_AFTER=5s NC_RENEW_EVERY=1s NC_ACCESS_LOG_FLUSH=$1 "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+  until_stats '"listeners":\{"acked":"[0-9a-f]+"' >/dev/null
+  local n=$RANDOM seen=0 stream
+  busy=kept
+  raw client --hello --sni "idle-$n.example.org" | grep -q '^serverhello '
+  "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
+    --host "busy-$n.example.org" --model slow --wait 10s > "generated/busy-$1.json" 2>&1 &
+  stream=$!
+  while kill -0 "$stream" 2>/dev/null; do
+    if ncget /names | grep -q "\"busy-$n.example.org\""; then seen=1; elif [ "$seen" = 1 ]; then busy=released; fi
+    sleep 1
+  done
+  wait "$stream"
+  grep -q '"stop_reason":"end_turn"' "generated/busy-$1.json"
+  [ "$seen" = 1 ] || { echo "FAIL: the busy name was never cached"; return 1; }
+  if ncget /names | grep -q "\"idle-$n.example.org\""; then echo "FAIL: the idle name was not released"; return 1; fi
+  echo "access log flushed every $1: the busy name was $busy, the idle one released"
+}
+busy_name 1s
+[ "$busy" = kept ]
+echo "--- negative control: with no periodic log the same stream's name is released mid-stream"
+busy_name 1h
+[ "$busy" = released ]
 
 echo "--- envoy access log"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"access"' | tail -1

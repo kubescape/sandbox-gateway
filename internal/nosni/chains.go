@@ -192,6 +192,16 @@ func (c *Chains) Has(name string) bool {
 	return e != nil && e.queued
 }
 
+// Touch marks name's chain as in use, so it is not released as idle. Other names are ignored.
+func (c *Chains) Touch(name string) {
+	now := c.cfg.Now()
+	c.mu.Lock()
+	if e := c.entries[name]; e != nil {
+		e.used = now
+	}
+	c.mu.Unlock()
+}
+
 // Destinations returns the destinations whose chain goes into the listener, sorted.
 func (c *Chains) Destinations() []netip.AddrPort {
 	c.mu.Lock()
