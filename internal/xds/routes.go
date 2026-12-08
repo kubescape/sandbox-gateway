@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/kubescape/sandbox-gateway/internal/hostname"
 	"github.com/kubescape/sandbox-gateway/pkg/capture"
 )
 
@@ -199,6 +200,10 @@ func split(x string, endsDot bool) hostPattern {
 
 // ruleMatchers gives matchers that hold exactly when the rule matches; ok false if it can match nothing here, errTooBig if it cannot be expressed.
 func ruleMatchers(r capture.Rule) (headers []*routev3.HeaderMatcher, ok bool, err error) {
+	// As capture.NewPolicy does: an IPv4-mapped rule host is its IPv4 host.
+	if ip, isIP := hostname.CanonicalIP(r.Host); isIP {
+		r.Host = ip
+	}
 	if !plainHost(r.Host) || !plainHost(r.HostPrefix) || !plainHost(r.HostSuffix) {
 		return nil, false, nil
 	}
@@ -278,7 +283,7 @@ func policyPattern(entry string) (hostPattern, bool) {
 	return hostPattern{twoDots: prefix + strings.Join(labels, `\.`)}, true
 }
 
-// normalizeHost drops a port and a trailing dot and lowers the case, as capture does.
+// normalizeHost drops a port and a trailing dot and lowers the case, as capture does for names; an IPv6 literal stays as written (it streams every route), and an IPv4-mapped one is not unmapped.
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(h)
 	if host, _, err := net.SplitHostPort(h); err == nil {

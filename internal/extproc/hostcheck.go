@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/sandbox-gateway/internal/hostname"
 	"github.com/kubescape/sandbox-gateway/internal/nosni"
 )
 
@@ -212,12 +213,14 @@ func privateAddr(a netip.Addr) bool {
 	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || cgnat.Contains(a)
 }
 
-// hostOnly drops a port, IPv6 brackets and a trailing dot, and lowers the case.
+// hostOnly drops a port and a trailing dot, and lowers the case; an IP literal comes out canonical (hostname.CanonicalIP), as the evaluator and capture read it.
 func hostOnly(h string) string {
 	h = strings.TrimSpace(h)
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}
-	h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if ip, ok := hostname.CanonicalIP(h); ok {
+		return ip
+	}
 	return strings.ToLower(strings.TrimSuffix(h, "."))
 }

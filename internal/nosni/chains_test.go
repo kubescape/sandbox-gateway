@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -125,6 +126,29 @@ func TestAddWaitsForEnvoyThenReusesTheChain(t *testing.T) {
 		t.Fatalf("a known chain pushed again (%d -> %d) or waited %v", before, e.pushCount(), time.Since(start))
 	}
 	if c := e.c.Counts(); c.Added != 1 || c.Reused != 1 || c.Chains != 1 {
+		t.Fatalf("counts %+v", c)
+	}
+}
+
+func TestAMappedDestinationIsItsIPv4ChainAndIPv6GetsItsOwn(t *testing.T) {
+	e := newFakeEnvoy(Config{AckTimeout: time.Second})
+	e.run(t)
+	if name, err := add(t, e.c, "[::ffff:172.30.0.30]:443"); err != nil || name != "ip-172-30-0-30-p443.nosni.invalid" {
+		t.Fatalf("mapped: Add = %q, %v", name, err)
+	}
+	if name, err := add(t, e.c, "172.30.0.30:443"); err != nil || name != "ip-172-30-0-30-p443.nosni.invalid" {
+		t.Fatalf("Add = %q, %v", name, err)
+	}
+	v6, err := add(t, e.c, "[2001:DB8:0::7]:443")
+	if err != nil || v6 != "ip6-2001-db8--7-p443.nosni.invalid" {
+		t.Fatalf("IPv6: Add = %q, %v", v6, err)
+	}
+	got := e.c.Destinations()
+	want := []netip.AddrPort{ap("172.30.0.30:443"), ap("[2001:db8::7]:443")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Destinations = %v, want %v", got, want)
+	}
+	if c := e.c.Counts(); c.Added != 2 || c.Reused != 1 {
 		t.Fatalf("counts %+v", c)
 	}
 }

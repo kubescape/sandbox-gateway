@@ -21,6 +21,32 @@ fn keys_parse_envoy_addresses() {
 }
 
 #[test]
+fn keys_are_canonical_on_both_sides() {
+    // A destination in its IPv4-mapped form is the IPv4 destination; IPv6 spellings are one address.
+    assert_eq!(
+        Key::new("::ffff:10.0.0.1", "::ffff:203.0.113.25", 25),
+        Key::new("10.0.0.1", "203.0.113.25", 25)
+    );
+    assert_eq!(
+        Key::new("FD00:0:0::1", "2001:DB8:0:0::25", 25),
+        Key::new("fd00::1", "2001:db8::25", 25)
+    );
+    // Different families, ports and IPv6 addresses stay apart.
+    assert_ne!(
+        Key::new("10.0.0.1", "203.0.113.25", 25),
+        Key::new("10.0.0.1", "::203.0.113.25", 25)
+    );
+    assert_ne!(
+        Key::new("fd00::1", "2001:db8::25", 25),
+        Key::new("fd00::2", "2001:db8::25", 25)
+    );
+    assert_ne!(
+        Key::new("fd00::1", "2001:db8::25", 25),
+        Key::new("fd00::1", "2001:db8::25", 26)
+    );
+}
+
+#[test]
 fn a_pair_is_known_until_it_expires() {
     let t0 = Instant::now();
     let mut c = Cache::new(8, 8, Duration::from_secs(10));

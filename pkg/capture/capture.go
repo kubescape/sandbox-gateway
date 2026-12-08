@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/kubescape/sandbox-gateway/internal/hostname"
 )
 
 // Level is how much of a transaction is recorded.
@@ -83,6 +85,14 @@ type Policy struct {
 // NewPolicy prepares cfg. A nil mask replaces the value of each credential
 // header with "[masked]".
 func NewPolicy(cfg Config, mask MaskFunc) *Policy {
+	// An IP-literal rule host is compared in the form request hosts take.
+	rules := slices.Clone(cfg.Rules)
+	for i := range rules {
+		if ip, ok := hostname.CanonicalIP(rules[i].Host); ok {
+			rules[i].Host = ip
+		}
+	}
+	cfg.Rules = rules
 	p := &Policy{cfg: cfg, mask: mask, maxFrag: DefaultMaxFragmentBytes, maxTx: DefaultMaxTransactionBytes}
 	if cfg.MaxFragmentBytes > 0 {
 		p.maxFrag = int(cfg.MaxFragmentBytes)
@@ -153,11 +163,14 @@ func (p *Policy) headerBlock(start string, h http.Header) []byte {
 	return []byte(b.String())
 }
 
-// normalizeHost drops a port and a trailing dot, and lowers the case.
+// normalizeHost drops a port and a trailing dot, and lowers the case; an IP literal, bracketed or not, comes out canonical, IPv4-mapped as IPv4.
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(h)
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
+	}
+	if ip, ok := hostname.CanonicalIP(h); ok {
+		return ip
 	}
 	return strings.ToLower(strings.TrimSuffix(h, "."))
 }

@@ -144,13 +144,16 @@ func TestTheRoutesAreSubscribedBeforeTheFirstDestination(t *testing.T) {
 }
 
 func TestTheMatcherSendsOnlyTheMadeUpNameToItsChain(t *testing.T) {
-	l, err := noSNIConfig.Egress(pods(), dsts("172.30.0.30:443"))
+	l, err := noSNIConfig.Egress(pods(), dsts("172.30.0.30:443", "[2001:db8::7]:8443"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ source, name, want string }{
 		{"10.0.0.1", "ip-172-30-0-30-p443.nosni.invalid", "nosni-ip-172-30-0-30-p443"},
 		{"fd00::1", "ip-172-30-0-30-p443.nosni.invalid", "nosni-ip-172-30-0-30-p443"},
+		{"fd00::1", "ip6-2001-db8--7-p8443.nosni.invalid", "nosni-ip6-2001-db8--7-p8443"},
+		{"10.0.0.1", "ip6-2001-db8--7-p8443.nosni.invalid", "nosni-ip6-2001-db8--7-p8443"},
+		{"fd00::1", "ip6-2001-db8--7-p443.nosni.invalid", "tls"},
 		// SNI traffic to the same destination, and other made-up names: the TLS chain.
 		{"10.0.0.1", "api.example.com", "tls"},
 		{"10.0.0.1", "", "tls"},

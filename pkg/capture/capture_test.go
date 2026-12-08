@@ -170,6 +170,37 @@ func TestBeginNormalizesHost(t *testing.T) {
 	}
 }
 
+func TestIPv6HostsMatchUnbracketed(t *testing.T) {
+	t.Parallel()
+	p := NewPolicy(Config{DefaultLevel: LevelNone, Rules: []Rule{{Host: "2001:db8::1", Level: LevelFull}, {Host: "10.0.0.1", Level: LevelHeaders}}}, nil)
+	for host, want := range map[string]Level{
+		"[2001:db8::1]": LevelFull, "[2001:DB8:0::1]:443": LevelFull, "[2001:db8::2]": LevelNone,
+		"[::ffff:10.0.0.1]:80": LevelHeaders, "10.0.0.1": LevelHeaders,
+	} {
+		if got := p.Level("https", host, "/"); got != want {
+			t.Errorf("%s: level %q, want %q", host, got, want)
+		}
+	}
+	// Rule hosts in any IP spelling match too; a name rule is not rewritten.
+	rules := []Rule{{Host: "[2001:db8::1]", Level: LevelNone}, {Host: "2001:DB8:0::2", Level: LevelNone}, {Host: "::ffff:10.0.0.2", Level: LevelNone}, {Host: "Example.ORG", Level: LevelNone}}
+	q := NewPolicy(Config{DefaultLevel: LevelFull, Rules: rules}, nil)
+	for host, want := range map[string]Level{
+		"[2001:db8::1]": LevelNone, "[2001:db8::2]:443": LevelNone, "10.0.0.2": LevelNone, "example.org": LevelNone,
+		"[2001:db8::3]": LevelFull, "10.0.0.3": LevelFull,
+	} {
+		if got := q.Level("https", host, "/"); got != want {
+			t.Errorf("rule side, %s: level %q, want %q", host, got, want)
+		}
+	}
+	if rules[0].Host != "[2001:db8::1]" {
+		t.Errorf("NewPolicy rewrote the caller's rules: %q", rules[0].Host)
+	}
+	r := p.Begin("id", "https", "[2001:DB8::1]", "GET", "/", plugin.Workload{})
+	if tx, _ := r.Finish(); tx.Host != "2001:db8::1" {
+		t.Errorf("host %q", tx.Host)
+	}
+}
+
 func TestParseConfig(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

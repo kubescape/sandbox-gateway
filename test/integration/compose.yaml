@@ -10,7 +10,11 @@
 #
 # Two checkouts on one machine share the Docker daemon. To run both at once, give one of
 # them its own project name and image tag: IT_PROJECT=it-b IT_TAG=it-b test/integration/run.sh
-# (the client addresses are fixed, so each run still needs the 172.30.0.0/24 network free).
+# (the client addresses are fixed, so each run still needs 172.30.0.0/24, 172.30.1.0/24 and fd30::/64 free).
+#
+# IPv6: Envoy, the mock and l4upstream are also on the dual-stack network "v6", where the
+# client6* pods dial Envoy at [fd30::10]. Envoy's listeners bind [::] with ipv4_compat, so the
+# IPv4 clients on "default" reach the same sockets.
 
 name: sandbox-gateway-it
 
@@ -96,12 +100,14 @@ services:
     networks:
       default:
         ipv4_address: 172.30.0.30
+      v6:
+        ipv6_address: fd30::30
 
   # Writes the mock's TLS leaf and its CA, which Envoy trusts in place of the system bundle.
   upstream-cert:
     image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
     user: "0:0"
-    command: ["mock-anthropic", "--write-upstream-cert", "/upstream", "--upstream-ip", "172.30.0.30"]
+    command: ["mock-anthropic", "--write-upstream-cert", "/upstream", "--upstream-ip", "172.30.0.30,fd30::30"]
     volumes:
     - upstream-certs:/upstream
 
@@ -113,6 +119,8 @@ services:
     networks:
       default:
         ipv4_address: 172.30.0.31
+      v6:
+        ipv6_address: fd30::31
 
   # Stands in for the part of the redirect that tells Envoy where a connection was going
   # (test/origdst). No redirect runs here, so it fills the connection table for every
@@ -125,9 +133,9 @@ services:
     privileged: true
     cgroup: host
     network_mode: none
-    # Each filled client takes 32768 conns entries; 8 fill the 262144-entry map, so a ninth needs a bigger max_entries in origdst.bpf.c.
+    # Each filled client takes 32768 conns entries; 16 fill the map, so a seventeenth needs a bigger max_entries in origdst.bpf.c.
     command: ["--pin", "/sys/fs/bpf/${IT_PROJECT:-sandbox-gateway-it}",
-              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25,172.30.0.41=172.30.0.30:8443,172.30.0.42=172.30.0.30:9443"]
+              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25,172.30.0.41=172.30.0.30:8443,172.30.0.42=172.30.0.30:9443,fd30::21=[fd30::30]:443,fd30::22=[fd30::30]:8080,fd30::26=[fd30::31]:6379,fd30::27=[fd30::10]:18443"]
     volumes:
     - /sys/fs/cgroup:/sys/fs/cgroup
     - /sys/fs/bpf:/sys/fs/bpf
@@ -155,6 +163,10 @@ services:
     mem_limit: 1g
     environment:
       ENVOY_MAX_HEAP_BYTES: ${ENVOY_MAX_HEAP_BYTES:-}
+    networks:
+      default: {}
+      v6:
+        ipv6_address: fd30::10
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - envoy-admin:/run/sandbox-gateway
@@ -274,6 +286,45 @@ services:
       default:
         ipv4_address: 172.30.0.21
 
+  # IPv6 pods on the "v6" network: the IPv6 addresses node.yaml gives it-pod, other-pod,
+  # unredirected-pod, l4-audit-pod and l4-enforce-pod, and one that is no pod's. They dial [fd30::10].
+  client6: &client6
+    <<: *client
+    networks:
+      v6:
+        ipv6_address: fd30::21
+
+  client6-other:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::22
+
+  client6-unknown:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::23
+
+  client6-noentry:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::24
+
+  client6-audit:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::26
+
+  # l4-enforce-pod's IPv6 address, whose recorded destination is the listener itself.
+  client6-loop:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::27
+
   # The SDK run (run.sh with SDK=1): the provider SDKs as it-pod, trusting only the gateway
   # CA. They call the real host names on port 443; with no redirect here, each client
   # sends those connections to GATEWAY_ADDR itself (test/sdk), so the URL, SNI and Host
@@ -306,6 +357,10 @@ networks:
   default:
     ipam:
       config: [{ subnet: 172.30.0.0/24, ip_range: 172.30.0.128/25 }]
+  v6:
+    enable_ipv6: true
+    ipam:
+      config: [{ subnet: 172.30.1.0/24 }, { subnet: "fd30::/64", ip_range: "fd30::1:0/112" }]
 
 volumes:
   envoy-admin: {}

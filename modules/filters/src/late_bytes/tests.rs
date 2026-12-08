@@ -234,6 +234,22 @@ fn a_server_that_speaks_first_is_learned_and_starttls_is_not_flagged() {
 }
 
 #[test]
+fn an_ipv6_server_that_speaks_first_is_learned_for_its_pair() {
+    let (mut f, _buf) = conn("fd00:9::1", "2001:db8::25");
+    counted(&mut f, SERVER_FIRST);
+    f.expect_set_dynamic_metadata_bool().return_const(());
+    let mut l = filter(Mode::Audit);
+    l.on_new_connection(&mut f);
+    assert_eq!(l.on_write(&mut f, 22, false), Status::Continue);
+    assert!(server_first::known(
+        &Key::new("FD00:9:0::1", "2001:DB8::25", 25).unwrap()
+    ));
+    assert!(!server_first::known(
+        &Key::new("fd00:9::2", "2001:db8::25", 25).unwrap()
+    ));
+}
+
+#[test]
 fn a_hello_as_the_first_client_bytes_is_flagged_even_after_a_greeting() {
     let (mut f, buf) = conn("10.9.0.2", "203.0.113.25");
     counted(&mut f, SERVER_FIRST);
