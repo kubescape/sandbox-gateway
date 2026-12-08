@@ -2,8 +2,9 @@
   "name": "egress",
   "address": {
     "socketAddress": {
-      "address": "0.0.0.0",
-      "portValue": 18443
+      "address": "::",
+      "portValue": 18443,
+      "ipv4Compat": true
     }
   },
   "filterChains": [

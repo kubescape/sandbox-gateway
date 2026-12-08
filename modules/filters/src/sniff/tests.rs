@@ -465,11 +465,31 @@ fn a_known_server_first_pair_skips_the_wait() {
         let mut g = accepted(pod, dst);
         assert_eq!(sniff().on_accept(&mut g), Status::StopIteration);
     }
+    // An IPv6 pair is known the same way.
+    let v6 = crate::server_first::Key::new("fd00:8::1", "2001:db8::25", 25).unwrap();
+    crate::server_first::learn(v6);
+    let mut f = accepted("fd00:8::1", "2001:db8::25");
+    counted(&mut f, L4, 1);
+    assert_eq!(sniff().on_accept(&mut f), Status::Continue);
+    for (pod, dst) in [("fd00:8::2", "2001:db8::25"), ("fd00:8::1", "2001:db8::26")] {
+        let mut g = accepted(pod, dst);
+        assert_eq!(sniff().on_accept(&mut g), Status::StopIteration);
+    }
     // No address to look up: wait.
     let mut h = MockEnvoyListenerFilter::new();
     h.expect_get_remote_address().returning(|| None);
     h.expect_get_local_address().returning(|| None);
     assert_eq!(sniff().on_accept(&mut h), Status::StopIteration);
+}
+
+#[test]
+fn a_pair_learned_in_mapped_form_is_known_in_plain_form() {
+    // late_bytes and sniff may see one IPv4 pod and destination spelled either way.
+    let key = crate::server_first::Key::new("::ffff:10.8.3.1", "::ffff:203.0.113.27", 25).unwrap();
+    crate::server_first::learn(key);
+    let mut f = accepted("10.8.3.1", "203.0.113.27");
+    counted(&mut f, L4, 1);
+    assert_eq!(sniff().on_accept(&mut f), Status::Continue);
 }
 
 fn mock_config() -> MockEnvoyListenerFilterConfig {
@@ -744,6 +764,69 @@ fn an_ipv6_destination_is_sent_bracketed() {
         nosni_sniff(60_000).on_data(&mut f, 0),
         Status::StopIteration
     );
+}
+
+/// A no-SNI connection to `dst` that calls out with `body_dst`, gets `name`, and goes on with it; then the next one uses the cached chain.
+fn uses_chain(dst: (&'static str, u32), body_dst: &str, name: &'static str) {
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(dst));
+    expect_callout(&mut f, body_dst, CalloutInit::Success);
+    counted(&mut f, NOSNI_CALLOUT, 1);
+    let mut s = nosni_sniff(60_000);
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+    let mut g = MockEnvoyListenerFilter::new();
+    g.expect_record_histogram_value().returning(|_, _| Ok(()));
+    g.expect_set_requested_server_name()
+        .with(eq(name))
+        .times(1)
+        .return_const(());
+    counted(&mut g, NOSNI, 1);
+    g.expect_continue_filter_chain()
+        .with(eq(true))
+        .times(1)
+        .return_const(());
+    s.on_http_callout_done(
+        &mut g,
+        7,
+        CalloutResult::Success,
+        status("200"),
+        answer(name),
+    );
+    let mut h = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut h, Some(dst));
+    h.expect_set_requested_server_name()
+        .with(eq(name))
+        .times(1)
+        .return_const(());
+    counted(&mut h, NOSNI, 1);
+    assert_eq!(nosni_sniff(60_000).on_data(&mut h, 0), Status::Continue);
+}
+
+#[test]
+fn an_ipv6_destination_gets_its_ip6_chain() {
+    uses_chain(
+        ("2001:db8::8", 8443),
+        "[2001:db8::8]:8443",
+        "ip6-2001-db8--8-p8443.nosni.invalid",
+    );
+}
+
+#[test]
+fn a_mapped_destination_is_its_ipv4_chain() {
+    // Asked and named in the IPv4 form, the same chain the plain address gets.
+    uses_chain(
+        ("::ffff:198.51.100.9", 443),
+        "198.51.100.9:443",
+        "ip-198-51-100-9-p443.nosni.invalid",
+    );
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("198.51.100.9", 443)));
+    f.expect_set_requested_server_name()
+        .with(eq("ip-198-51-100-9-p443.nosni.invalid"))
+        .times(1)
+        .return_const(());
+    counted(&mut f, NOSNI, 1);
+    assert_eq!(nosni_sniff(60_000).on_data(&mut f, 0), Status::Continue);
 }
 
 #[test]

@@ -206,7 +206,7 @@ func pickRoute(t *testing.T, routes []*routev3.Route, r request) (bool, int) {
 }
 
 var (
-	ruleHosts = []string{"", "example.com", "api.example.com", "API.Example.com", "api.", "api", "com", ".com", "example.com.", "openai.com", "fd00:", "::1", "a.b"}
+	ruleHosts = []string{"", "example.com", "api.example.com", "API.Example.com", "api.", "api", "com", ".com", "example.com.", "openai.com", "fd00:", "::1", "a.b", "::ffff:10.0.0.1", "[::ffff:10.0.0.1]"}
 	reqHosts  = []string{"example.com", "api.example.com", "API.EXAMPLE.COM", "x.api.example.com", "apiexample.com", "api.", "api..", "api",
 		"example.com.", "example.com..", "openai.com", "api.openai.com", "10.0.0.1", "[fd00::1]", "[::1]", "::1", "a.b.c", "", "xexample.com"}
 	ports = []string{"", ":443", ":8080", ":"}
@@ -299,6 +299,25 @@ func envoyPrecedence(c capture.Config) capture.Config {
 	c.Rules = slices.Clone(c.Rules)
 	slices.SortStableFunc(c.Rules, func(a, b capture.Rule) int { return rank(a) - rank(b) })
 	return c
+}
+
+// capture.NewPolicy reads an IPv4-mapped rule host as its IPv4 host; the routes must stream it the same way.
+func TestAMappedRuleHostStreamsItsIPv4Host(t *testing.T) {
+	for _, host := range []string{"::ffff:10.0.0.1", "[::ffff:10.0.0.1]"} {
+		c := capture.Config{DefaultLevel: capture.LevelHeaders, Rules: []capture.Rule{{Host: host, Level: capture.LevelFull}}}
+		routes := tlsRoutes(t, RouteInput{Capture: &c})
+		for _, authority := range []string{"10.0.0.1", "10.0.0.1:8080"} {
+			if got, _ := pickRoute(t, routes, request{"http", authority, "/v1/messages"}); !got {
+				t.Errorf("rule %s: %s is headers-only, but capture records it in full", host, authority)
+			}
+		}
+		if got, _ := pickRoute(t, routes, request{"http", "10.0.0.2", "/v1/messages"}); got {
+			t.Errorf("rule %s: 10.0.0.2 streams", host)
+		}
+		if bad := mismatches(t, c, routes); len(bad) > 0 {
+			t.Errorf("rule %s: %d mismatches, first: %s", host, len(bad), bad[0])
+		}
+	}
 }
 
 func TestFirstMatchWhereEnvoysPrecedenceWouldDiffer(t *testing.T) {

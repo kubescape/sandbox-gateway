@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+
+	"github.com/kubescape/sandbox-gateway/internal/hostname"
 )
 
 // DestClassModelProvider is the destination class of hosted model inference
@@ -177,11 +179,14 @@ func matchHost(entry, host string) bool {
 	return entry != "" && entry == host
 }
 
-// normalizeHost drops a port and a trailing dot, and lowers the case.
+// normalizeHost drops a port and a trailing dot, and lowers the case; an IP literal, bracketed or not, comes out canonical, IPv4-mapped as IPv4.
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(h)
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
+	}
+	if ip, ok := hostname.CanonicalIP(h); ok {
+		return ip
 	}
 	return strings.ToLower(strings.TrimSuffix(h, "."))
 }

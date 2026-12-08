@@ -25,7 +25,7 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "serve -tls-listen with this certificate (PEM) instead of a self-signed one")
 	tlsKey := flag.String("tls-key", "", "the key of -tls-cert (PEM)")
 	writeCert := flag.String("write-upstream-cert", "", "write a CA and a leaf for mock-internal and -upstream-ip to this directory, then exit")
-	upstreamIP := flag.String("upstream-ip", "172.30.0.30", "with -write-upstream-cert: the IP SAN of the leaf")
+	upstreamIP := flag.String("upstream-ip", "172.30.0.30", "with -write-upstream-cert: the IP SANs of the leaf, comma-separated")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if *writeCert != "" {

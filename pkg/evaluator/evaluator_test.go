@@ -403,6 +403,14 @@ func TestMatchHost(t *testing.T) {
 		{"*.com", "example.com", false},
 		{"api.*", "api.example", false},
 		{"", "example.com", false},
+		// IP literals: brackets, ports, spelling and the IPv4-mapped form do not matter.
+		{"2001:db8::1", "[2001:db8::1]", true},
+		{"2001:db8::1", "[2001:DB8:0::1]:443", true},
+		{"[2001:db8::1]", "[2001:db8::1]:8443", true},
+		{"10.0.0.1", "[::ffff:10.0.0.1]", true},
+		{"::ffff:10.0.0.1", "10.0.0.1:80", true},
+		{"2001:db8::1", "[2001:db8::2]", false},
+		{"2001:db8::1", "2001-db8--1.example", false},
 	}
 	for _, tt := range tests {
 		if got := matchHost(tt.entry, normalizeHost(tt.host)); got != tt.want {

@@ -8,12 +8,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -33,11 +35,19 @@ func serveTLS(addr, certFile, keyFile string, log *slog.Logger) {
 	}
 }
 
-// writeUpstreamCert writes a CA (ca-certificates.crt, for Envoy's trust) and its leaf for mock-internal and ip (tls.crt, tls.key).
-func writeUpstreamCert(dir, ip string) error {
+// writeUpstreamCert writes a CA (ca-certificates.crt, for Envoy's trust) and its leaf for mock-internal and the comma-separated ips (tls.crt, tls.key).
+func writeUpstreamCert(dir, ips string) error {
 	// Kept once written: compose re-runs this, and the mock already serves the first leaf.
 	if _, err := os.Stat(filepath.Join(dir, "tls.key")); err == nil {
 		return nil
+	}
+	var sans []net.IP
+	for ip := range strings.SplitSeq(ips, ",") {
+		a := net.ParseIP(strings.TrimSpace(ip))
+		if a == nil {
+			return fmt.Errorf("upstream ip %q", ip)
+		}
+		sans = append(sans, a)
 	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -61,7 +71,7 @@ func writeUpstreamCert(dir, ip string) error {
 	}
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "mock-internal"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), DNSNames: []string{"mock-internal"},
-		IPAddresses: []net.IP{net.ParseIP(ip)}, KeyUsage: x509.KeyUsageDigitalSignature,
+		IPAddresses: sans, KeyUsage: x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, key.Public(), caKey)
 	if err != nil {

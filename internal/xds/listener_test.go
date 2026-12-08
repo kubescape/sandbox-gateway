@@ -652,3 +652,132 @@ func TestAFlushIntervalUnderAMillisecondIsRefused(t *testing.T) {
 		t.Fatalf("flush interval %v, want 1ms", got)
 	}
 }
+
+// Both listeners take IPv4 and IPv6 on one [::] socket; a node with no IPv6 binds 0.0.0.0.
+func TestListenersBindDualStack(t *testing.T) {
+	for _, c := range []struct {
+		cfg    Config
+		addr   string
+		compat bool
+	}{
+		{Config{}, "::", true},
+		{Config{IPv4Only: true}, "0.0.0.0", false},
+	} {
+		egress, err := c.cfg.Egress(pods(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		health, err := c.cfg.Health(addrs("10.0.0.5"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range []*listenerv3.Listener{egress, health} {
+			if err := l.ValidateAll(); err != nil {
+				t.Fatal(err)
+			}
+			sa := l.GetAddress().GetSocketAddress()
+			if sa.GetAddress() != c.addr || sa.GetIpv4Compat() != c.compat {
+				t.Errorf("%s (IPv4Only %v): binds %s ipv4_compat=%v, want %s ipv4_compat=%v",
+					l.GetName(), c.cfg.IPv4Only, sa.GetAddress(), sa.GetIpv4Compat(), c.addr, c.compat)
+			}
+		}
+	}
+}
+
+// Envoy reports an IPv4 client of the [::] listener as a.b.c.d, so a pod listed in either spelling is keyed that way.
+func TestMappedAndPlainIPv4SourcesAreOneKey(t *testing.T) {
+	mapped, err := Config{}.Egress(append(audited("::ffff:10.0.0.2", "fd00::1"), enforced("::ffff:10.0.0.1")...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := Config{}.Egress(pods(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(mapped, plain) {
+		t.Fatal("a mapped pod address must give the same listener as the plain one")
+	}
+	for _, src := range []string{"::ffff:10.0.0.1", "::ffff:10.0.0.2"} {
+		if _, ok := mapped.GetFilterChainMatcher().GetMatcherTree().GetExactMatchMap().GetMap()[src]; ok {
+			t.Errorf("%s is a key; Envoy never reports that spelling", src)
+		}
+	}
+	// One pod listed in both spellings and both modes is one enforced key.
+	both, err := Config{}.Egress(append(audited("10.0.0.3"), enforced("::ffff:10.0.0.3")...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pick(t, both, "10.0.0.3", "raw_buffer", ""); got != "l4" {
+		t.Fatalf("chain %q", got)
+	}
+	if n := len(both.GetFilterChainMatcher().GetMatcherTree().GetExactMatchMap().GetMap()); n != 1 {
+		t.Fatalf("%d keys for one pod", n)
+	}
+}
+
+// IPv6 pods are matched in Envoy's spelling (RFC 5952), and each gets its protocol and mode like an IPv4 pod.
+func TestIPv6PodsPickTheirChains(t *testing.T) {
+	l, err := Config{ListenerFilter: ListenerFilterModule}.Egress(append(
+		audited("2001:db8:0:0:0:0:0:a", "10.0.0.2"), enforced("FD00:0:0:1::B")...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ source, transport, app, want string }{
+		{"2001:db8::a", "tls", "", "tls"},
+		{"2001:db8::a", "raw_buffer", "'http/1.1'", "http"},
+		{"2001:db8::a", "raw_buffer", "", "l4-audit"},
+		{"fd00:0:0:1::b", "raw_buffer", "", "l4-enforce"},
+		{"fd00:0:0:1::b", "tls", "", "tls"},
+		{"10.0.0.2", "raw_buffer", "", "l4-audit"},
+		// Another address on the same network, and a pod's address in another family's form: no chain.
+		{"2001:db8::b", "tls", "", ""},
+		{"::ffff:10.0.0.2", "tls", "", ""},
+	} {
+		if got := pick(t, l, c.source, c.transport, c.app); got != c.want {
+			t.Errorf("%s %q %q: chain %q, want %q", c.source, c.transport, c.app, got, c.want)
+		}
+	}
+}
+
+// A dual-stack pod changing mode moves both its addresses, in the matcher only.
+func TestADualStackModeChangeTouchesOnlyTheMatcher(t *testing.T) {
+	c := Config{ListenerFilter: ListenerFilterModule}
+	before, err := c.Egress(audited("10.0.0.2", "fd00::2"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := c.Egress(enforced("10.0.0.2", "fd00::2"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{"10.0.0.2", "fd00::2"} {
+		if b, a := pick(t, before, src, "", ""), pick(t, after, src, "", ""); b != "l4-audit" || a != "l4-enforce" {
+			t.Errorf("%s: %s -> %s, want l4-audit -> l4-enforce", src, b, a)
+		}
+	}
+	strip := func(l *listenerv3.Listener) *listenerv3.Listener {
+		c := proto.Clone(l).(*listenerv3.Listener)
+		c.FilterChainMatcher = nil
+		return c
+	}
+	if !proto.Equal(strip(before), strip(after)) {
+		t.Fatal("something outside the matcher changed; Envoy would drain it")
+	}
+}
+
+func TestHealthListenerTakesIPv6NodeAddresses(t *testing.T) {
+	l, err := Config{}.Health(addrs("2001:db8::5", "fd00::7", "10.0.0.5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{"2001:db8::5", "fd00::7", "10.0.0.5", "::1", "127.0.0.1"} {
+		if got := pick(t, l, src, "", ""); got != "health" {
+			t.Errorf("%s: chain %q, want health", src, got)
+		}
+	}
+	for _, src := range []string{"2001:db8::6", "::ffff:10.0.0.5", "::"} {
+		if got := pick(t, l, src, "", ""); got != "" {
+			t.Errorf("%s is not on the node but reached chain %q", src, got)
+		}
+	}
+}
