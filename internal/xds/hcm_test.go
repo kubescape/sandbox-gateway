@@ -12,7 +12,7 @@ import (
 
 // Envoy's message_timeout must be the bound the processor checks its header-answer budget against.
 func TestTheMessageTimeoutIsTheProcessorsBound(t *testing.T) {
-	l, err := Config{}.Egress(pods())
+	l, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestTheMessageTimeoutIsTheProcessorsBound(t *testing.T) {
 // The transaction id is the x-request-id, which is safe only while Envoy
 // regenerates it on every pod request instead of keeping the client's.
 func TestEnvoyRegeneratesTheRequestID(t *testing.T) {
-	l, err := Config{}.Egress(pods())
+	l, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

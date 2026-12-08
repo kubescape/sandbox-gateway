@@ -38,6 +38,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/eventstream"
 	"github.com/kubescape/sandbox-gateway/internal/lookup"
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 	"github.com/kubescape/sandbox-gateway/internal/renumber"
 	"github.com/kubescape/sandbox-gateway/internal/sse"
 	"github.com/kubescape/sandbox-gateway/internal/stale"
@@ -144,6 +145,8 @@ type Config struct {
 	// Resolve looks up a plain HTTP request's Host for the destination check;
 	// nil uses the system resolver. Results are cached for 30s.
 	Resolve ResolveFunc
+	// NoSNINamedHost takes a named Host on a no-SNI chain as verified (Envoy checks the upstream certificate against it); off, Host must be the destination IP.
+	NoSNINamedHost bool
 	// MaxPodRequests caps one pod's inference requests in flight, and
 	// MaxNodeRequests all pods'; a request over either is shed. An inference
 	// request goes to a host Providers names and is not a WebSocket upgrade.
@@ -218,8 +221,10 @@ type Record struct {
 	ModelUnreadable bool `json:"model_unreadable,omitempty"`
 	// HostUnverified: Host is not the SNI, or the original destination is not
 	// among the addresses Host resolves to. Such a host satisfies no allow.
-	HostUnverified bool     `json:"host_unverified,omitempty"`
-	Verdict        *Verdict `json:"verdict,omitempty"`
+	HostUnverified bool `json:"host_unverified,omitempty"`
+	// NoSNI: a TLS connection whose ClientHello had no SNI, on its destination's own chain.
+	NoSNI   bool     `json:"no_sni,omitempty"`
+	Verdict *Verdict `json:"verdict,omitempty"`
 	// WouldDeny is a deny verdict in audit mode: the request passed.
 	WouldDeny bool `json:"would_deny,omitempty"`
 	// Degraded marks a request decided without a full evaluation.
@@ -315,7 +320,9 @@ func New(cfg Config) *Server {
 	if cfg.Stale == nil {
 		cfg.Stale = stale.New(DefaultStaleAfter, time.Now)
 	}
-	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls), hosts: newHostCache(cfg.Resolve, nil),
+	hosts := newHostCache(cfg.Resolve, nil)
+	hosts.noSNINamedHost = cfg.NoSNINamedHost
+	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls), hosts: hosts,
 		limits: newLimits(cfg.MaxPodRequests, cfg.MaxNodeRequests)}
 }
 
@@ -675,6 +682,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			t.admitted, t.admittedPod = true, t.rec.Identity.BindingID
 		}
 		// Only an attributed connection may cost a DNS lookup.
+		t.rec.NoSNI = nosni.IsName(sni)
 		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)
 		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
 		if v.RequestHeaders.GetEndOfStream() {

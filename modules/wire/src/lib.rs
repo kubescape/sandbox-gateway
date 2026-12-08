@@ -2,6 +2,7 @@
 
 mod http;
 pub mod late;
+pub mod nosni;
 mod proxy;
 mod reader;
 mod tls;

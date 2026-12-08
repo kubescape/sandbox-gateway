@@ -5,3 +5,11 @@ modules/target/
 modules/fuzz/target/
 modules/fuzz/artifacts/
 modules/fuzz/coverage/
+
+# Test binaries built with go build at the repo root.
+/rawconn
+/tlshold
+/httpget
+/streamcheck
+/mock-anthropic
+/l4upstream

@@ -264,6 +264,9 @@ const HTTP: EnvoyCounterId = EnvoyCounterId(1);
 const L4: EnvoyCounterId = EnvoyCounterId(2);
 const DENIED: EnvoyCounterId = EnvoyCounterId(3);
 const TLS_TIMEOUT: EnvoyCounterId = EnvoyCounterId(4);
+const NOSNI: EnvoyCounterId = EnvoyCounterId(5);
+const NOSNI_CALLOUT: EnvoyCounterId = EnvoyCounterId(6);
+const NOSNI_REFUSED: EnvoyCounterId = EnvoyCounterId(7);
 
 /// Expects exactly one increment of `id` by `n`; any other counter fails the test.
 fn counted(f: &mut MockEnvoyListenerFilter, id: EnvoyCounterId, n: u64) {
@@ -278,15 +281,20 @@ fn with_bytes(f: &mut MockEnvoyListenerFilter, bytes: Vec<u8>) {
         .returning(move || Some(EnvoyBuffer::new(&bytes)));
 }
 
-fn sniff_with(timeouts: Arc<AtomicU64>) -> Sniff {
-    let counters = Counters {
-        tls: TLS,
-        http: HTTP,
-        l4: L4,
-        denied: DENIED,
-        tls_timeout: TLS_TIMEOUT,
-    };
-    Sniff::new(counters, timeouts)
+const COUNTERS: Counters = Counters {
+    tls: TLS,
+    http: HTTP,
+    l4: L4,
+    denied: DENIED,
+    tls_timeout: TLS_TIMEOUT,
+    nosni: NOSNI,
+    nosni_callout: NOSNI_CALLOUT,
+    nosni_refused: NOSNI_REFUSED,
+    nosni_callout_ms: EnvoyHistogramId(0),
+};
+
+fn sniff_with(late: Arc<Late>) -> Sniff {
+    Sniff::new(COUNTERS, late, None)
 }
 
 fn sniff() -> Sniff {
@@ -397,7 +405,7 @@ fn filter_waits_for_bytes_and_peeks_max_read() {
 
 #[test]
 fn a_partial_hello_cut_by_the_timeout_is_counted_on_the_next_accept() {
-    let timeouts = Arc::new(AtomicU64::new(0));
+    let timeouts = Arc::new(Late::default());
     // Marked tls, then dropped with no verdict: Envoy's timeout.
     let mut f = MockEnvoyListenerFilter::new();
     with_bytes(&mut f, GO_PQ_H2[..100].to_vec());
@@ -433,7 +441,7 @@ fn a_partial_hello_cut_by_the_timeout_is_counted_on_the_next_accept() {
         sniff_with(timeouts.clone()).on_accept(&mut next),
         Status::StopIteration
     );
-    assert_eq!(timeouts.load(Ordering::Relaxed), 0);
+    assert_eq!(timeouts.tls_timeouts.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -455,21 +463,604 @@ fn a_known_server_first_pair_skips_the_wait() {
     assert_eq!(sniff().on_accept(&mut h), Status::StopIteration);
 }
 
-#[test]
-fn config_refuses_settings() {
+fn mock_config() -> MockEnvoyListenerFilterConfig {
     let mut c = MockEnvoyListenerFilterConfig::new();
     c.expect_define_counter()
         .returning(|_| Ok(EnvoyCounterId(0)));
+    c.expect_define_histogram()
+        .returning(|_| Ok(EnvoyHistogramId(0)));
+    c
+}
+
+#[test]
+fn config_refuses_unknown_or_bad_settings() {
+    let mut c = mock_config();
     assert!(Config::new(&mut c, b"").is_some());
-    assert!(Config::new(&mut c, b"{}").is_none());
+    assert!(Config::new(&mut c, b"{}").is_some());
+    let good = br#"{"nosni":{"cluster":"node_controller","timeout_ms":750,"cache_ms":10000,"refused_ms":2000}}"#;
+    assert!(Config::new(&mut c, good).is_some());
+    for bad in [
+        &br#"{"typo":1}"#[..],
+        br#"{"nosni":{"cluster":"node_controller","timeout_ms":750,"cache_ms":10000,"refused_ms":2000,"x":1}}"#,
+        br#"{"nosni":{"cluster":"","timeout_ms":750,"cache_ms":10000,"refused_ms":2000}}"#,
+        br#"{"nosni":{"cluster":"n","timeout_ms":0,"cache_ms":10000,"refused_ms":2000}}"#,
+        br#"{"nosni":{"cluster":"n","timeout_ms":60001,"cache_ms":10000,"refused_ms":2000}}"#,
+        br#"{"nosni":{"cluster":"n","timeout_ms":750,"cache_ms":3600001,"refused_ms":2000}}"#,
+        br#"{"nosni":{"cluster":"n","timeout_ms":750,"cache_ms":10000,"refused_ms":60001}}"#,
+        br#"{"nosni":{"cluster":"n","timeout_ms":750}}"#,
+        b"not json",
+    ] {
+        assert!(
+            Config::new(&mut c, bad).is_none(),
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn settings_parse_the_nosni_block() {
+    let s = Settings::parse(
+        br#"{"nosni":{"cluster":"nc","timeout_ms":750,"cache_ms":0,"refused_ms":0}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        s.nosni,
+        Some(NoSni {
+            cluster: "nc".into(),
+            timeout_ms: 750,
+            cache_ms: 0,
+            refused_ms: 0
+        })
+    );
+    assert_eq!(Settings::parse(b"").unwrap(), Settings::default());
+    // A config from before refused_ms takes its default.
+    let old = Settings::parse(br#"{"nosni":{"cluster":"nc","timeout_ms":750,"cache_ms":10000}}"#)
+        .unwrap();
+    assert_eq!(old.nosni.map(|n| n.refused_ms), Some(2_000));
+}
+
+#[test]
+fn a_client_sni_in_the_made_up_namespace_is_denied() {
+    for sni in [
+        "ip-1-2-3-4-p443.nosni.invalid",
+        "IP-1-2-3-4-P443.NOSNI.INVALID",
+        "x.nosni.invalid",
+    ] {
+        let hello = records(&hello_msg(sni, &[]), 16384);
+        assert_eq!(decide(&hello), Verdict::Deny, "{sni}");
+    }
+    // Negative control: the SNI path's own refused names still reach the TLS chain.
+    let hello = records(&hello_msg("x.refused.invalid", &[]), 16384);
+    assert_eq!(decide(&hello), tls(Some("x.refused.invalid"), &[]));
+}
+
+#[test]
+fn chains_expire_and_stay_bounded() {
+    let c = Chains::new();
+    let t0 = Instant::now();
+    assert!(!c.fresh("a", t0));
+    c.confirm("a", t0, Duration::from_secs(10));
+    assert!(c.fresh("a", t0 + Duration::from_secs(9)));
+    assert!(!c.fresh("a", t0 + Duration::from_secs(10)));
+    // Zero ttl: confirmed, but asked again next time.
+    c.confirm("b", t0, Duration::ZERO);
+    assert!(!c.fresh("b", t0));
+    for i in 0..MAX_CACHED + 10 {
+        c.confirm(&format!("n{i}"), t0, Duration::from_secs(10));
+    }
+    assert!(c.len() <= MAX_CACHED);
+    assert!(c.fresh(&format!("n{}", MAX_CACHED + 9), t0));
+}
+
+fn nosni_cfg(cache_ms: u64) -> Option<Arc<NoSni>> {
+    Some(Arc::new(NoSni {
+        cluster: "node_controller".into(),
+        timeout_ms: 750,
+        cache_ms,
+        refused_ms: 60_000,
+    }))
+}
+
+fn nosni_sniff(cache_ms: u64) -> Sniff {
+    Sniff::new(COUNTERS, Arc::default(), nosni_cfg(cache_ms))
+}
+
+/// A no-SNI ClientHello to dst, through the parts every no-SNI connection shares.
+fn no_sni_hello(f: &mut MockEnvoyListenerFilter, dst: Option<(&'static str, u32)>) {
+    with_bytes(f, GO_NOSNI.to_vec());
+    counted(f, TLS, 1);
+    f.expect_set_detected_transport_protocol()
+        .with(eq("tls"))
+        .times(1)
+        .return_const(());
+    // Once for the destination, and once more for the server-first lookup when on_accept runs.
+    f.expect_get_local_address()
+        .times(1..=2)
+        .returning(move || dst.map(|(a, p)| (a.to_string(), p)));
+    from(f, "::ffff:172.30.0.21");
+}
+
+/// A connection whose addresses Envoy cannot give: the server-first lookup finds nothing.
+fn no_address() -> MockEnvoyListenerFilter {
+    let mut f = MockEnvoyListenerFilter::new();
+    f.expect_get_remote_address().returning(|| None);
+    f.expect_get_local_address().returning(|| None);
+    f
+}
+
+/// The pod the connection comes from.
+fn from(f: &mut MockEnvoyListenerFilter, src: &'static str) {
+    f.expect_get_remote_address()
+        .returning(move || Some((src.to_string(), 40000)));
+}
+
+/// Expects one callout for dst from 172.30.0.21, with the whole 750ms budget left.
+fn expect_callout(f: &mut MockEnvoyListenerFilter, dst: &str, init: CalloutInit) {
+    let body = format!(r#"{{"destination":"{dst}","source":"172.30.0.21","timeout_ms":750}}"#);
+    f.expect_send_http_callout()
+        .withf(move |cluster, headers, b, timeout| {
+            cluster == "node_controller"
+                && headers.contains(&(":method", b"POST".as_slice()))
+                && headers.contains(&(":path", NOSNI_PATH.as_bytes()))
+                && headers.iter().any(|(k, _)| *k == ":authority")
+                && *b == Some(body.as_bytes())
+                && *timeout == 750
+        })
+        .times(1)
+        .returning(move |_, _, _, _| (init, 7));
+}
+
+/// The node controller's 200 body naming a chain, split in two chunks as Envoy may hand it over.
+fn answer(name: &str) -> Vec<EnvoyBuffer<'static>> {
+    let raw: &'static str = Box::leak(format!(r#"{{"serverName":"{name}"}}"#).into_boxed_str());
+    let (a, b) = raw.split_at(5);
+    vec![
+        EnvoyBuffer::new(a.as_bytes()),
+        EnvoyBuffer::new(b.as_bytes()),
+    ]
+}
+
+fn status(code: &'static str) -> Vec<(EnvoyBuffer<'static>, EnvoyBuffer<'static>)> {
+    vec![(
+        EnvoyBuffer::new(b":status"),
+        EnvoyBuffer::new(code.as_bytes()),
+    )]
+}
+
+#[test]
+fn no_sni_without_chains_goes_to_the_tls_chain_unnamed() {
+    let mut f = MockEnvoyListenerFilter::new();
+    counted(&mut f, TLS, 1);
+    with_bytes(&mut f, GO_NOSNI.to_vec());
+    f.expect_set_detected_transport_protocol()
+        .with(eq("tls"))
+        .times(1)
+        .return_const(());
+    // No server name, no callout: a call to either fails the test.
+    assert_eq!(sniff().on_data(&mut f, 0), Status::Continue);
+}
+
+#[test]
+fn no_sni_holds_the_socket_asks_once_then_uses_the_chain() {
+    let name = "ip-198-51-100-1-p443.nosni.invalid";
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("198.51.100.1", 443)));
+    expect_callout(&mut f, "198.51.100.1:443", CalloutInit::Success);
+    counted(&mut f, NOSNI_CALLOUT, 1);
+    let mut s = nosni_sniff(60_000);
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+    // More bytes while held: nothing is decided again.
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+
+    let mut g = MockEnvoyListenerFilter::new();
+    g.expect_record_histogram_value()
+        .times(1)
+        .returning(|_, _| Ok(()));
+    g.expect_set_requested_server_name()
+        .with(eq(name))
+        .times(1)
+        .return_const(());
+    counted(&mut g, NOSNI, 1);
+    g.expect_continue_filter_chain()
+        .with(eq(true))
+        .times(1)
+        .return_const(());
+    s.on_http_callout_done(
+        &mut g,
+        7,
+        CalloutResult::Success,
+        status("200"),
+        answer(name),
+    );
+    // A late second answer changes nothing.
+    s.on_http_callout_done(
+        &mut g,
+        7,
+        CalloutResult::Success,
+        status("200"),
+        answer(name),
+    );
+
+    // The next connection to the same destination needs no callout.
+    let mut h = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut h, Some(("198.51.100.1", 443)));
+    h.expect_set_requested_server_name()
+        .with(eq(name))
+        .times(1)
+        .return_const(());
+    counted(&mut h, NOSNI, 1);
+    assert_eq!(nosni_sniff(60_000).on_data(&mut h, 0), Status::Continue);
+}
+
+#[test]
+fn an_expired_chain_is_asked_for_again() {
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("198.51.100.2", 8443)));
+    expect_callout(&mut f, "198.51.100.2:8443", CalloutInit::Success);
+    counted(&mut f, NOSNI_CALLOUT, 1);
+    f.expect_record_histogram_value().returning(|_, _| Ok(()));
+    f.expect_set_requested_server_name()
+        .times(1)
+        .return_const(());
+    counted(&mut f, NOSNI, 1);
+    f.expect_continue_filter_chain()
+        .with(eq(true))
+        .times(1)
+        .return_const(());
+    let mut s = nosni_sniff(0);
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+    s.on_http_callout_done(
+        &mut f,
+        7,
+        CalloutResult::Success,
+        status("200"),
+        answer("ip-198-51-100-2-p8443.nosni.invalid"),
+    );
+    // cache_ms 0: the next connection asks again.
+    let mut g = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut g, Some(("198.51.100.2", 8443)));
+    expect_callout(&mut g, "198.51.100.2:8443", CalloutInit::Success);
+    counted(&mut g, NOSNI_CALLOUT, 1);
+    assert_eq!(nosni_sniff(0).on_data(&mut g, 0), Status::StopIteration);
+}
+
+#[test]
+fn an_ipv6_destination_is_sent_bracketed() {
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("2001:db8::7", 443)));
+    expect_callout(&mut f, "[2001:db8::7]:443", CalloutInit::Success);
+    counted(&mut f, NOSNI_CALLOUT, 1);
+    assert_eq!(
+        nosni_sniff(60_000).on_data(&mut f, 0),
+        Status::StopIteration
+    );
+}
+
+#[test]
+fn a_refused_or_failed_callout_closes_the_socket() {
+    for (i, (result, code)) in [
+        (CalloutResult::Success, "429"),
+        (CalloutResult::Success, "503"),
+        (CalloutResult::Success, "504"),
+        (CalloutResult::Reset, "200"),
+        (CalloutResult::ExceedResponseBufferLimit, "200"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ip: &'static str = Box::leak(format!("198.51.100.{}", 10 + i).into_boxed_str());
+        let body = format!("{ip}:443");
+        let mut f = MockEnvoyListenerFilter::new();
+        no_sni_hello(&mut f, Some((ip, 443)));
+        expect_callout(&mut f, &body, CalloutInit::Success);
+        counted(&mut f, NOSNI_CALLOUT, 1);
+        let mut s = nosni_sniff(60_000);
+        assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+        let mut g = MockEnvoyListenerFilter::new();
+        g.expect_record_histogram_value().returning(|_, _| Ok(()));
+        counted(&mut g, NOSNI_REFUSED, 1);
+        g.expect_close_socket()
+            .withf(|d| *d == Some("sniff_nosni_refused"))
+            .times(1)
+            .return_const(());
+        g.expect_continue_filter_chain()
+            .with(eq(false))
+            .times(1)
+            .return_const(());
+        s.on_http_callout_done(&mut g, 7, result, status(code), vec![]);
+        // Not confirmed: the next connection asks again.
+        assert!(!CHAINS.fresh(
+            &format!("ip-198-51-100-{}-p443.nosni.invalid", 10 + i),
+            Instant::now()
+        ));
+    }
+}
+
+#[test]
+fn a_callout_that_cannot_be_sent_closes_the_socket() {
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("198.51.100.30", 443)));
+    expect_callout(&mut f, "198.51.100.30:443", CalloutInit::ClusterNotFound);
+    counted(&mut f, NOSNI_REFUSED, 1);
+    f.expect_close_socket()
+        .withf(|d| *d == Some("sniff_nosni_refused"))
+        .times(1)
+        .return_const(());
+    assert_eq!(
+        nosni_sniff(60_000).on_data(&mut f, 0),
+        Status::StopIteration
+    );
+}
+
+#[test]
+fn no_sni_with_no_usable_destination_closes_the_socket() {
+    for dst in [
+        None,
+        Some(("0.0.0.0", 443)),
+        Some(("198.51.100.31", 0)),
+        Some(("not-an-ip", 443)),
+    ] {
+        let mut f = MockEnvoyListenerFilter::new();
+        no_sni_hello(&mut f, dst);
+        counted(&mut f, NOSNI_REFUSED, 1);
+        f.expect_close_socket()
+            .withf(|d| *d == Some("sniff_nosni_refused"))
+            .times(1)
+            .return_const(());
+        assert_eq!(
+            nosni_sniff(60_000).on_data(&mut f, 0),
+            Status::StopIteration,
+            "{dst:?}"
+        );
+    }
+}
+
+#[test]
+fn an_sni_hello_never_calls_out() {
+    let mut f = MockEnvoyListenerFilter::new();
+    counted(&mut f, TLS, 1);
+    with_bytes(&mut f, GO_PQ_H2.to_vec());
+    f.expect_set_detected_transport_protocol().return_const(());
+    f.expect_set_requested_server_name()
+        .with(eq("api.example.com"))
+        .times(1)
+        .return_const(());
+    f.expect_set_requested_application_protocols()
+        .return_const(());
+    assert_eq!(nosni_sniff(60_000).on_data(&mut f, 0), Status::Continue);
+}
+
+/// A no-SNI connection from 172.30.0.21 to dst that calls out and gets this answer.
+fn answered(dst: (&'static str, u32), code: &'static str, body: Vec<EnvoyBuffer<'static>>) {
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(dst));
+    expect_callout(
+        &mut f,
+        &format!("{}:{}", dst.0, dst.1),
+        CalloutInit::Success,
+    );
+    counted(&mut f, NOSNI_CALLOUT, 1);
+    let mut s = nosni_sniff(60_000);
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+    let mut g = MockEnvoyListenerFilter::new();
+    g.expect_record_histogram_value().returning(|_, _| Ok(()));
+    counted(&mut g, NOSNI_REFUSED, 1);
+    g.expect_close_socket().times(1).return_const(());
+    g.expect_continue_filter_chain()
+        .with(eq(false))
+        .times(1)
+        .return_const(());
+    s.on_http_callout_done(&mut g, 7, CalloutResult::Success, status(code), body);
+}
+
+#[test]
+fn a_pod_over_the_cap_is_closed_at_once_for_a_while_and_only_that_pod() {
+    answered(("198.51.100.50", 443), "429", vec![]);
+    // The same pod and destination: closed without asking.
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("198.51.100.50", 443)));
+    counted(&mut f, NOSNI_REFUSED, 1);
+    f.expect_close_socket()
+        .withf(|d| *d == Some("sniff_nosni_refused"))
+        .times(1)
+        .return_const(());
+    assert_eq!(
+        nosni_sniff(60_000).on_data(&mut f, 0),
+        Status::StopIteration
+    );
+    // Another pod to the same destination still asks.
+    let mut g = MockEnvoyListenerFilter::new();
+    with_bytes(&mut g, GO_NOSNI.to_vec());
+    counted(&mut g, TLS, 1);
+    counted(&mut g, NOSNI_CALLOUT, 1);
+    g.expect_set_detected_transport_protocol().return_const(());
+    g.expect_get_local_address()
+        .returning(|| Some(("198.51.100.50".to_string(), 443)));
+    from(&mut g, "172.30.0.22");
+    g.expect_send_http_callout()
+        .withf(|_, _, b, _| {
+            String::from_utf8_lossy(b.unwrap_or_default()).contains(r#""source":"172.30.0.22""#)
+        })
+        .times(1)
+        .returning(|_, _, _, _| (CalloutInit::Success, 8));
+    assert_eq!(
+        nosni_sniff(60_000).on_data(&mut g, 0),
+        Status::StopIteration
+    );
+    // Negative control: a 503 is not remembered.
+    answered(("198.51.100.51", 443), "503", vec![]);
+    let mut h = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut h, Some(("198.51.100.51", 443)));
+    expect_callout(&mut h, "198.51.100.51:443", CalloutInit::Success);
+    counted(&mut h, NOSNI_CALLOUT, 1);
+    assert_eq!(
+        nosni_sniff(60_000).on_data(&mut h, 0),
+        Status::StopIteration
+    );
+}
+
+#[test]
+fn a_200_naming_another_chain_is_a_refusal() {
+    answered(
+        ("198.51.100.52", 443),
+        "200",
+        answer("ip-198-51-100-53-p443.nosni.invalid"),
+    );
+    answered(("198.51.100.54", 443), "200", vec![EnvoyBuffer::new(b"ok")]);
+    assert!(!CHAINS.fresh("ip-198-51-100-52-p443.nosni.invalid", Instant::now()));
+}
+
+#[test]
+fn the_callout_gets_what_is_left_of_the_budget_since_accept() {
+    let cfg = Some(Arc::new(NoSni {
+        cluster: "node_controller".into(),
+        timeout_ms: 200,
+        cache_ms: 0,
+        refused_ms: 0,
+    }));
+    // A hello 50ms after accept: the callout gets at most 150ms, and says so.
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("198.51.100.55", 443)));
+    counted(&mut f, NOSNI_CALLOUT, 1);
+    f.expect_send_http_callout()
+        .withf(|_, _, b, timeout| {
+            let body = String::from_utf8_lossy(b.unwrap_or_default()).into_owned();
+            *timeout <= 150
+                && *timeout > 0
+                && body.contains(&format!(r#""timeout_ms":{timeout}}}"#))
+        })
+        .times(1)
+        .returning(|_, _, _, _| (CalloutInit::Success, 7));
+    let mut s = Sniff::new(COUNTERS, Arc::default(), cfg.clone());
+    assert_eq!(s.on_accept(&mut f), Status::StopIteration);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+    // A hello after the whole budget: closed without asking.
+    let mut g = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut g, Some(("198.51.100.56", 443)));
+    counted(&mut g, NOSNI_REFUSED, 1);
+    g.expect_close_socket().times(1).return_const(());
+    let mut late = Sniff::new(COUNTERS, Arc::default(), cfg);
+    assert_eq!(late.on_accept(&mut g), Status::StopIteration);
+    std::thread::sleep(Duration::from_millis(210));
+    assert_eq!(late.on_data(&mut g, 0), Status::StopIteration);
+}
+
+#[test]
+fn a_held_connection_that_ends_unanswered_is_counted() {
+    let late = Arc::new(Late::default());
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("198.51.100.57", 443)));
+    expect_callout(&mut f, "198.51.100.57:443", CalloutInit::Success);
+    counted(&mut f, NOSNI_CALLOUT, 1);
+    let mut s = Sniff::new(COUNTERS, late.clone(), nosni_cfg(60_000));
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+    drop(s);
+    // Flushed on the next accept, once.
+    let mut g = no_address();
+    counted(&mut g, NOSNI_REFUSED, 1);
+    assert_eq!(
+        Sniff::new(COUNTERS, late.clone(), None).on_accept(&mut g),
+        Status::StopIteration
+    );
+    let mut h = no_address();
+    assert_eq!(
+        Sniff::new(COUNTERS, late, None).on_accept(&mut h),
+        Status::StopIteration
+    );
+}
+
+#[test]
+fn an_unsent_callout_leaves_nothing_pending() {
+    let mut f = MockEnvoyListenerFilter::new();
+    no_sni_hello(&mut f, Some(("198.51.100.58", 443)));
+    expect_callout(
+        &mut f,
+        "198.51.100.58:443",
+        CalloutInit::CannotCreateRequest,
+    );
+    counted(&mut f, NOSNI_REFUSED, 1);
+    f.expect_close_socket().times(1).return_const(());
+    let mut s = nosni_sniff(60_000);
+    assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
+    // A stray answer after that does nothing: no call on g is expected.
+    let mut g = MockEnvoyListenerFilter::new();
+    s.on_http_callout_done(
+        &mut g,
+        7,
+        CalloutResult::Success,
+        status("200"),
+        answer("x"),
+    );
+    drop(s);
+    // And the drop counts nothing.
+    let mut h = no_address();
+    assert_eq!(nosni_sniff(60_000).on_accept(&mut h), Status::StopIteration);
+}
+
+#[test]
+fn a_pod_address_that_cannot_be_read_is_left_out() {
+    let mut f = MockEnvoyListenerFilter::new();
+    with_bytes(&mut f, GO_NOSNI.to_vec());
+    counted(&mut f, TLS, 1);
+    counted(&mut f, NOSNI_CALLOUT, 1);
+    f.expect_set_detected_transport_protocol().return_const(());
+    f.expect_get_local_address()
+        .returning(|| Some(("198.51.100.59".to_string(), 443)));
+    f.expect_get_remote_address().returning(|| None);
+    f.expect_send_http_callout()
+        .withf(|_, _, b, _| {
+            *b == Some(br#"{"destination":"198.51.100.59:443","timeout_ms":750}"#.as_slice())
+        })
+        .times(1)
+        .returning(|_, _, _, _| (CalloutInit::Success, 7));
+    assert_eq!(
+        nosni_sniff(60_000).on_data(&mut f, 0),
+        Status::StopIteration
+    );
+}
+
+#[cfg(feature = "panic-trigger")]
+#[test]
+fn a_panic_in_the_callout_answer_closes_and_releases_the_socket() {
+    let mut c = mock_config();
+    let config = Config::new(
+        &mut c,
+        br#"{"nosni":{"cluster":"node_controller","timeout_ms":750,"cache_ms":60000,"refused_ms":2000}}"#,
+    )
+    .unwrap();
+    let mut f = MockEnvoyListenerFilter::new();
+    with_bytes(&mut f, GO_NOSNI.to_vec());
+    f.expect_increment_counter().returning(|_, _| Ok(()));
+    f.expect_set_detected_transport_protocol().return_const(());
+    f.expect_get_local_address()
+        .returning(|| Some(("198.51.100.40".to_string(), 443)));
+    f.expect_get_remote_address().returning(|| None);
+    f.expect_send_http_callout()
+        .returning(|_, _, _, _| (CalloutInit::Success, 7));
+    let mut filter = config.new_listener_filter(&mut f);
+    assert_eq!(filter.on_data(&mut f, 0), Status::StopIteration);
+    let mut g = MockEnvoyListenerFilter::new();
+    g.expect_close_socket()
+        .withf(|d| *d == Some("filter panic"))
+        .times(1)
+        .return_const(());
+    g.expect_continue_filter_chain()
+        .with(eq(false))
+        .times(1)
+        .return_const(());
+    let headers = vec![
+        (EnvoyBuffer::new(b":status"), EnvoyBuffer::new(b"200")),
+        (EnvoyBuffer::new(PANIC_HEADER), EnvoyBuffer::new(b"1")),
+    ];
+    filter.on_http_callout_done(&mut g, 7, CalloutResult::Success, headers, vec![]);
 }
 
 #[cfg(feature = "panic-trigger")]
 #[test]
 fn a_panic_closes_only_its_socket() {
-    let mut c = MockEnvoyListenerFilterConfig::new();
-    c.expect_define_counter()
-        .returning(|_| Ok(EnvoyCounterId(0)));
+    let mut c = mock_config();
     let config = Config::new(&mut c, b"").unwrap();
     let mut f = MockEnvoyListenerFilter::new();
     with_bytes(&mut f, PANIC_TRIGGER.to_vec());
@@ -481,9 +1072,7 @@ fn a_panic_closes_only_its_socket() {
 #[cfg(feature = "panic-trigger")]
 #[test]
 fn a_panic_after_a_partial_hello_is_not_a_timeout() {
-    let mut c = MockEnvoyListenerFilterConfig::new();
-    c.expect_define_counter()
-        .returning(|_| Ok(EnvoyCounterId(0)));
+    let mut c = mock_config();
     let config = Config::new(&mut c, b"").unwrap();
     let mut f = MockEnvoyListenerFilter::new();
     with_bytes(&mut f, GO_PQ_H2[..100].to_vec());
@@ -495,5 +1084,5 @@ fn a_panic_after_a_partial_hello_is_not_a_timeout() {
     g.expect_close_socket().times(1).return_const(());
     assert_eq!(filter.on_data(&mut g, 0), Status::StopIteration);
     drop(filter);
-    assert_eq!(config.tls_timeouts.load(Ordering::Relaxed), 0);
+    assert_eq!(config.late.tls_timeouts.load(Ordering::Relaxed), 0);
 }

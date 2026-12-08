@@ -64,7 +64,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [classify, late]
+        # nosni's inputs are an address and a port: short inputs and a short run cover them.
+        include:
+          - { target: classify, max_len: 24576, seconds: 180, nightly_seconds: 1800 }
+          - { target: late, max_len: 24576, seconds: 180, nightly_seconds: 1800 }
+          - { target: nosni, max_len: 256, seconds: 60, nightly_seconds: 300 }
     defaults:
       run:
         working-directory: modules
@@ -77,9 +81,10 @@ jobs:
           cargo "+$FUZZ_TOOLCHAIN" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
       - name: Fuzz
         env:
-          SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && '1800' || '180' }}
+          SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && matrix.nightly_seconds || matrix.seconds }}
           TARGET: ${{ matrix.target }}
-        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run "$TARGET" -- -max_total_time="$SECONDS_TO_RUN" -max_len=24576 -timeout=10
+          MAX_LEN: ${{ matrix.max_len }}
+        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run "$TARGET" -- -max_total_time="$SECONDS_TO_RUN" -max_len="$MAX_LEN" -timeout=10
 
   image:
     name: Envoy image with modules (amd64, arm64)
@@ -126,6 +131,10 @@ jobs:
                   "@type": type.googleapis.com/envoy.extensions.filters.listener.dynamic_modules.v3.DynamicModuleListenerFilter
                   dynamic_module_config: { name: sandbox_gateway, do_not_close: true }
                   filter_name: sniff
+                  # The settings the node controller sends with no-SNI chains on.
+                  filter_config:
+                    "@type": type.googleapis.com/google.protobuf.StringValue
+                    value: '{"nosni":{"cluster":"c","timeout_ms":750,"cache_ms":10000,"refused_ms":2000}}'
               filter_chains:
               - filters:
                 - name: sandbox_gateway.late_bytes
