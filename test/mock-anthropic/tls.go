@@ -35,6 +35,10 @@ func serveTLS(addr, certFile, keyFile string, log *slog.Logger) {
 
 // writeUpstreamCert writes a CA (ca-certificates.crt, for Envoy's trust) and its leaf for mock-internal and ip (tls.crt, tls.key).
 func writeUpstreamCert(dir, ip string) error {
+	// Kept once written: compose re-runs this, and the mock already serves the first leaf.
+	if _, err := os.Stat(filepath.Join(dir, "tls.key")); err == nil {
+		return nil
+	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err

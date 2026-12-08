@@ -769,7 +769,14 @@ busy_chain() {
   done
   wait "$stream" || true
   cat "generated/busy-chain-$1.txt"
-  [ "$seen" = 1 ] || { echo "FAIL: the busy chain was never added"; return 1; }
+  if [ "$seen" != 1 ]; then
+    sleep 2 # Envoy flushes its stdout access log every second
+    "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | tail -8 || true
+    "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | tail -1 || true
+    envoystat 'cluster.orig_dst_tls' | grep -Ev ': 0$|No recorded' | head -30 || true
+    ncstats | grep -Eo '"nosni":\{[^}]*\}' || true
+    echo "FAIL: the busy chain was never seen"; return 1
+  fi
   [ "$(nosnichain 8443)" = 0 ] || { echo "FAIL: the idle chain was not released"; return 1; }
   echo "access log flushed every $1: the busy chain was $busy, the idle one released"
 }
