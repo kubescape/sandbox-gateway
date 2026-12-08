@@ -94,6 +94,10 @@ func TestKeyCase(t *testing.T) {
 	if got := Parse([]byte(`{"jsonrpc":"2.0","method":"a","method":"b"}`)); got.Calls[0].Unreadable || got.Calls[0].Method != "b" {
 		t.Fatalf("a key repeated in the same case takes its last value: %+v", got.Calls)
 	}
+	got = Parse([]byte(`[{"jsonrpc":"2.0","method":"a","params":{"name":"x"}},{"JSONRPC":"2.0","Method":"b","Params":{"Name":"y"}}]`))
+	if want := []Call{{Method: "a", Name: "x"}, {Method: "b", Name: "y"}}; !reflect.DeepEqual(got.Calls, want) {
+		t.Fatalf("each batch message spells its keys on its own: %+v", got.Calls)
+	}
 }
 
 // A long value is dropped, not cut: a prefix of a method name could match a
@@ -134,6 +138,30 @@ func TestBatchCannotHideJSONRPC(t *testing.T) {
 	got = Parse([]byte(`[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"1.0","id":2,"result":{}}]`))
 	if !got.IsJSONRPC() {
 		t.Fatal("a later element's version cleared the batch")
+	}
+}
+
+// A second value after the first can be run by a streaming decoder, so it is flagged; whitespace is not.
+func TestTrailingData(t *testing.T) {
+	call := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	for _, tc := range []struct {
+		chunks   []string
+		trailing bool
+	}{
+		{[]string{call}, false},
+		{[]string{call, " \r\n\t "}, false},
+		{[]string{call + `{"jsonrpc":"2.0","id":2,"method":"tools/call"}`}, true},
+		{[]string{call + "\n", `[{"method":"tools/call"}]`}, true},
+		{[]string{`[` + call + `]`, "x"}, true},
+	} {
+		var s Scanner
+		for _, c := range tc.chunks {
+			_, _ = s.Write([]byte(c))
+		}
+		got := s.Message()
+		if got.Trailing != tc.trailing || !got.Complete || len(got.Calls) != 1 || got.Calls[0].Method != "ping" {
+			t.Fatalf("%q: got %+v", tc.chunks, got)
+		}
 	}
 }
 

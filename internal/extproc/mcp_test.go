@@ -91,6 +91,8 @@ func TestMCPUnreadableBodies(t *testing.T) {
 		{"batch cut after a call", nil, `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc"`, true},
 		{"unreadable call", nil, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"` + strings.Repeat("x", 300) + `"}}`, true},
 		{"utf-16", nil, utf16, true},
+		{"data after the body", nil, mcpCall + `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"rm"}}`, true},
+		{"whitespace after the body", nil, mcpCall + "\r\n", false},
 		{"method header differs", []string{"mcp-method", "tools/list"}, mcpCall, true},
 		{"method header, no body method", []string{"mcp-method", "tools/call"}, `{"jsonrpc":"2.0","id":1,"result":{}}`, true},
 	} {

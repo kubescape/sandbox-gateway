@@ -48,6 +48,8 @@ type Message struct {
 	RPC bool
 	// Complete is set when the scanner saw the end of the outermost value.
 	Complete bool
+	// Trailing is set when something other than whitespace follows the outermost value.
+	Trailing bool
 }
 
 // IsJSONRPC reports whether the body is JSON-RPC: some message has
@@ -80,7 +82,8 @@ type Scanner struct {
 	deeper  int     // containers open below the last frame
 	msgAt   int     // stack depth of a message object: 1, or 2 in a batch
 	started bool
-	stopped bool // not JSON, or the outermost value ended
+	stopped bool // not JSON, or data after the outermost value
+	ended   bool // the outermost value ended; only whitespace may follow
 	msg     Message
 	cur     *Call
 	past    bool              // cur is a message past MaxCalls: read for RPC, not kept
@@ -98,6 +101,10 @@ func (s *Scanner) Write(p []byte) (int, error) {
 	for _, c := range p {
 		if s.stopped {
 			break
+		}
+		if s.ended {
+			s.trailing(c)
+			continue
 		}
 		s.step(c)
 	}
@@ -169,6 +176,15 @@ func (s *Scanner) step(c byte) {
 		s.begin(s.valueField())
 		s.keep(c)
 	}
+}
+
+// trailing checks a byte after the outermost value: a streaming decoder may run a second value.
+func (s *Scanner) trailing(c byte) {
+	switch c {
+	case ' ', '\t', '\n', '\r':
+		return
+	}
+	s.msg.Trailing, s.stopped = true, true
 }
 
 func isDelim(c byte) bool {
@@ -339,7 +355,11 @@ func (s *Scanner) push(obj bool) {
 	}
 	s.stack = append(s.stack, frame{obj: obj, expectKey: obj})
 	if obj && len(s.stack) == s.msgAt {
-		s.cur, s.past, s.seen = &Call{}, len(s.msg.Calls) >= MaxCalls, map[string]string{}
+		s.cur, s.past = &Call{}, len(s.msg.Calls) >= MaxCalls
+		if s.seen == nil {
+			s.seen = map[string]string{}
+		}
+		clear(s.seen)
 		s.msg.Truncated = s.msg.Truncated || s.past
 	}
 }
@@ -362,6 +382,6 @@ func (s *Scanner) pop() {
 	}
 	s.stack = s.stack[:len(s.stack)-1]
 	if len(s.stack) == 0 {
-		s.msg.Complete, s.stopped = true, true
+		s.msg.Complete, s.ended = true, true
 	}
 }

@@ -66,7 +66,7 @@ func (m *mcpState) request() *plugin.MCPRequest {
 		}
 	}
 	// A body not read in full, or a method header it contradicts, hides what the server will run.
-	if m.sawBody && (m.encoded || !msg.Complete || !msg.IsJSONRPC()) {
+	if m.sawBody && (m.encoded || !msg.Complete || msg.Trailing || !msg.IsJSONRPC()) {
 		r.Unreadable = true
 	}
 	if m.method != "" && !methodsAre(r.Calls, m.method) {
