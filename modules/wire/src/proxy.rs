@@ -61,7 +61,7 @@ fn v2(b: &[u8], room: usize) -> Proxy {
     }
 }
 
-/// A text header: a known start, then anything up to LF within MAX_V1 bytes, unless the line is an HTTP request line.
+/// A text header: a known start, then anything up to CRLF within MAX_V1 bytes, unless the line is an HTTP request line.
 fn v1(b: &[u8], room: usize) -> Proxy {
     let sig = V1.map(|s| starts(b, s));
     if !sig.contains(&Some(true)) {
@@ -70,17 +70,20 @@ fn v1(b: &[u8], room: usize) -> Proxy {
             false => Proxy::Absent,
         };
     }
-    let cap = MAX_V1.min(room);
-    let window = b.get(..cap).unwrap_or(b);
-    match window.iter().position(|&c| c == b'\n') {
-        Some(i) => {
-            let line = b.get(..=i).unwrap_or(b);
-            match http::request_line(line) {
-                Class::Http { .. } => Proxy::Absent,
-                _ => Proxy::Header(line.len()),
-            }
-        }
-        None if b.len() >= cap => Proxy::OverLimit,
-        None => Proxy::Need(1),
+    // The window is MAX_V1 whatever room is left, so a request line is told apart the same way when stacked.
+    let window = b.get(..MAX_V1).unwrap_or(b);
+    let Some(i) = window.iter().position(|&c| c == b'\n') else {
+        return match b.len() >= MAX_V1 {
+            true => Proxy::OverLimit,
+            false => Proxy::Need(1),
+        };
+    };
+    let line = b.get(..=i).unwrap_or(b);
+    // A bare LF is not where servers end it: nginx reads an UNKNOWN header on to the first CRLF.
+    let crlf = i.checked_sub(1).and_then(|j| b.get(j)) == Some(&b'\r');
+    match http::request_line(line) {
+        Class::Http { .. } => Proxy::Absent,
+        _ if !crlf || line.len() > room => Proxy::OverLimit,
+        _ => Proxy::Header(line.len()),
     }
 }

@@ -45,7 +45,7 @@ filters:
             bytes_sent: "%BYTES_SENT%"
             bytes_received: "%BYTES_RECEIVED%"
 {{- if .LateBytes}}
-            # tls, http or h2c when the client's first bytes belonged on another chain.
+            # tls, http, h2c or proxy when the client's first bytes belonged on another chain.
             late_proto: "%DYNAMIC_METADATA(sandbox_gateway:late_proto)%"
             server_first: "%DYNAMIC_METADATA(sandbox_gateway:server_first)%"
 {{- end}}

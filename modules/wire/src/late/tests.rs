@@ -49,7 +49,6 @@ fn other_protocols_are_other() {
         b"EHLO client.example\r\n",
         b"*1\r\n$4\r\nPING\r\n",
         b"\x00\x00\x00\x08\x04\xd2\x16\x2f",
-        b"GET / HTTP/2.0\r\n",
     ] {
         assert_eq!(feed_in(b, 1).0, Some(Late::Other), "{b:?}");
     }
@@ -251,5 +250,16 @@ fn a_request_line_a_byte_at_a_time_costs_linear_work() {
             work < 4 * crate::MAX_REQUEST_LINE,
             "{work} bytes classified"
         );
+    }
+}
+
+#[test]
+fn a_v1_header_ended_by_a_bare_lf_is_proxy() {
+    // A server reads an UNKNOWN header on to the first CRLF, so TLS or HTTP may follow "x".
+    for rest in [&b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"[..], GO_PQ_H2] {
+        let probe = [b"PROXY UNKNOWN\nx\r\n".as_slice(), rest].concat();
+        for size in [1, 5, 4096] {
+            assert_eq!(feed_in(&probe, size).0, Some(Late::Proxy), "size {size}");
+        }
     }
 }

@@ -37,6 +37,16 @@ fn check(data: &[u8]) {
             data.len()
         );
     }
+    // A v1 header ends at CRLF: one whose first LF is bare is never skipped as a header.
+    if data.starts_with(b"PROXY ")
+        && let Some(i) = data.iter().take(107).position(|&b| b == b'\n')
+        && (i == 0 || data[i - 1] != b'\r')
+    {
+        assert!(
+            !matches!(proxy_prefix(data), Proxy::Header(_)),
+            "bare LF at {i}"
+        );
+    }
     // Over the PROXY limit only once its bytes are in.
     if full == Class::ProxyOverLimit {
         assert_eq!(proxy_prefix(data), Proxy::OverLimit);

@@ -158,7 +158,6 @@ fn other_bytes_go_to_l4() {
         &b"SSH-2.0-OpenSSH_9.6\r\n"[..],
         b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n",
         b"\x00\x00\x00\x00",
-        b"GET / HTTP/2.0\r\n",
     ] {
         assert_eq!(decide(b), Verdict::L4, "{b:?}");
     }
@@ -184,6 +183,9 @@ fn a_proxy_header_goes_to_l4_whatever_follows() {
     // Past the limit: L4 too, where late_bytes flags it.
     let long = [b"PROXY UNKNOWN ".as_slice(), &[b'x'; 200]].concat();
     assert_eq!(decide(&long), Verdict::L4);
+    // A v1 header ended by a bare LF: L4, where late_bytes flags it.
+    let bare = [b"PROXY UNKNOWN\nx\r\n".as_slice(), GO_PQ_H2].concat();
+    assert_eq!(decide(&bare), Verdict::L4);
     // A cut header waits; a v1 line that is a request line is HTTP.
     assert_eq!(decide(&PROXY_V1[..20]), Verdict::Wait { tls: false });
     assert_eq!(decide(&v2[..14]), Verdict::Wait { tls: false });
@@ -234,7 +236,7 @@ fn max_read_holds_the_largest_hello() {
 }
 
 #[test]
-fn random_bytes_never_panic_and_tls_is_never_l4() {
+fn random_bytes_never_panic_and_tls_is_never_l4_unless_behind_a_proxy_header() {
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut next = || {
         x ^= x << 13;
@@ -249,12 +251,19 @@ fn random_bytes_never_panic_and_tls_is_never_l4() {
         if i % 2 == 0 && len >= 3 {
             buf[..3].copy_from_slice(&[0x16, 3, (next() % 5) as u8]);
         }
+        // A quarter behind a PROXY header.
+        if i % 4 == 0 {
+            buf.splice(0..0, PROXY_V1.iter().copied());
+        }
         let v = decide(&buf);
-        if wire::looks_tls(&buf) {
-            assert!(
+        match wire::proxy_prefix(&buf) {
+            // late_bytes judges what follows a header, by the pod's mode.
+            Proxy::Header(_) | Proxy::OverLimit => assert_eq!(v, Verdict::L4, "{buf:?}"),
+            _ if wire::looks_tls(&buf) => assert!(
                 !matches!(v, Verdict::L4 | Verdict::Http { .. }),
                 "{buf:?}: {v:?}"
-            );
+            ),
+            _ => {}
         }
     }
 }

@@ -100,11 +100,14 @@ pub fn looks_tls(buf: &[u8]) -> bool {
     let buf = payload(buf);
     let rest = buf.get(crlf_prefix(buf)..).unwrap_or_default();
     match rest {
-        [tls::HANDSHAKE, more @ ..] => {
-            more.first().is_none_or(|&b| b == 3) && more.get(1).is_none_or(|&b| b <= 4)
-        }
+        [tls::HANDSHAKE, more @ ..] => record_start(more),
         _ => sslv2_hello(rest) == Some(true),
     }
+}
+
+/// Whether the bytes after 0x16 fit a record header so far: major 3, then a minor of at most 4.
+fn record_start(more: &[u8]) -> bool {
+    more.first().is_none_or(|&b| b == 3) && more.get(1).is_none_or(|&b| b <= 4)
 }
 
 /// Whether `looks_tls` still needs bytes: a TLS record header or SSLv2 header started but not whole.
@@ -112,7 +115,7 @@ pub fn tls_pending(buf: &[u8]) -> bool {
     let buf = payload(buf);
     let rest = buf.get(crlf_prefix(buf)..).unwrap_or_default();
     match rest {
-        [tls::HANDSHAKE, more @ ..] => more.len() < 2 && looks_tls(buf),
+        [tls::HANDSHAKE, more @ ..] => more.len() < 2 && record_start(more),
         _ => sslv2_hello(rest).is_none(),
     }
 }

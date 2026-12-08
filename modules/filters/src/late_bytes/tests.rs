@@ -543,3 +543,16 @@ fn other_bytes_behind_a_proxy_header_pass() {
     // No counter, no metadata, no close: the mock fails on any of them.
     assert_eq!(l.on_read(&mut f, bytes.len(), false), Status::Continue);
 }
+
+#[test]
+fn enforce_resets_a_v1_header_ended_by_a_bare_lf() {
+    let probe = [b"PROXY UNKNOWN\nx\r\n".as_slice(), GO_PQ_H2].concat();
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    counted(&mut f, PROXY);
+    flagged(&mut f, "proxy");
+    reset(&mut f, "late_bytes_proxy");
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    buf.set(&[&probe]);
+    assert_eq!(l.on_read(&mut f, probe.len(), false), Status::StopIteration);
+}

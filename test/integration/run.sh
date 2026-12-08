@@ -620,6 +620,18 @@ if module_only; then
   if grep -qE '"received":[1-9]' generated/proxy-enforce-upstream.jsonl; then
     echo "FAIL: a reset connection's bytes reached the upstream"; exit 1
   fi
+  # A v1 header ended by a bare LF: nginx would read on to the CRLF and take the TLS after it.
+  echoes=$(upstreamlog echo | wc -l)
+  n=$(l4count 172.30.0.27)
+  out=$(raw client-enforce --hello --sni "late.example.org" --prefix 'PROXY UNKNOWN\nx\r\n')
+  echo "bare-LF proxy, then hello: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next 172.30.0.27 "$n" proxy-bare-lf.json
+  grep -q '"late_proto":"proxy"' generated/proxy-bare-lf.json
+  upstreamnew echo "$echoes" 1 | tee generated/proxy-bare-lf-upstream.jsonl
+  if grep -qE '"received":[1-9]' generated/proxy-bare-lf-upstream.jsonl; then
+    echo "FAIL: a reset connection's bytes reached the upstream"; exit 1
+  fi
   # Other bytes behind a PROXY header pass, unflagged, in enforce too.
   n=$(l4count 172.30.0.27)
   out=$(raw client-enforce --send "${proxy_v1}PING\r\n")

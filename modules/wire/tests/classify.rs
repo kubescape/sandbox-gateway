@@ -387,8 +387,10 @@ fn http_need_is_one_byte() {
 #[test]
 fn http_rejects() {
     let cases: &[&[u8]] = &[
-        b"GET / HTTP/2.0\r\n",
-        b"GET / HTTP/1.2\r\n",
+        b"GET / HTTP/1.\r\n",
+        b"GET / HTTP/.1\r\n",
+        b"GET / HTTP/1\r\n",
+        b"GET / HTTP/1.1.1\r\n",
         b"GET / HTTP/1.1\rX",
         b"GET / HTTP/1.1 \r x",
         b"GET /\x01 HTTP/1.1\r\n",
@@ -405,7 +407,6 @@ fn http_rejects() {
         b"(GET) / HTTP/1.1\r\n",
         b" GET / HTTP/1.1\r\n",
         b"GET / HTTPS",
-        b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n",
     ];
     for c in cases {
         assert_eq!(
@@ -415,8 +416,10 @@ fn http_rejects() {
             String::from_utf8_lossy(c)
         );
     }
-    assert_eq!(classify(&[b'A'; 33]), Class::Other, "method over 32");
-    assert_eq!(classify(&[b'A'; 32]), Class::Need(1));
+    // Long token methods are HTTP, as nginx and Go take them.
+    assert_eq!(classify(&[b'A'; 1000]), Class::Need(1));
+    let long = [&[b'A'; 1000][..], b" / HTTP/1.1\r\n"].concat();
+    check_prefixes(&long, &http(&"A".repeat(1000), Version::Http11));
 }
 
 #[test]
@@ -466,9 +469,10 @@ fn leading_crlf() {
         check_prefixes(&req, &http("GET", Version::Http11));
         // No TLS stack or h2 server skips empty lines.
         check_prefixes(&[&crlf[..], GO_TLS12].concat(), &Class::Other);
+        // After empty lines the preface is only a request line, as an HTTP/1 server reads it.
         check_prefixes(
             &[&crlf[..], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"].concat(),
-            &Class::Other,
+            &http("PRI", Version::Http11),
         );
         assert_eq!(classify(&crlf), Class::Need(1));
     }
@@ -668,7 +672,7 @@ fn proxy_headers_are_skipped() {
         V1,
         b"PROXY TCP6 2001:db8::1 2001:db8::2 4242 443\r\n",
         b"PROXY UNKNOWN\r\n",
-        b"PROXY UNKNOWN anything at all\n",
+        b"PROXY UNKNOWN anything at all\r\n",
         &v2_ipv4(),
         &v2(&[]),
     ];
@@ -776,4 +780,95 @@ fn proxy_lookalikes() {
         assert_eq!(classify(&[b, GO_TLS12].concat()), Class::Other, "{b:?}");
     }
     check_prefixes(b"PROXY / HTTP/1.1\r\n", &http("PROXY", Version::Http11));
+}
+
+#[test]
+fn any_http_version_is_http() {
+    let v11 = Version::Http11;
+    let cases: &[(&[u8], Version)] = &[
+        (b"GET / HTTP/1.2\r\n", v11),
+        (b"GET / HTTP/1.10\r\n", v11),
+        (b"GET / HTTP/01.1\r\n", v11),
+        (b"GET / HTTP/1.00\r\n", Version::Http10),
+        (b"GET / HTTP/001.0 \r\n", Version::Http10),
+        (b"GET / HTTP/2.0\r\n", v11),
+        (b"GET / HTTP/0.9\r\n", v11),
+        (b"GET / HTTP/99999999999.99999999999\r\n", v11),
+    ];
+    for (line, version) in cases {
+        check_prefixes(line, &http("GET", *version));
+    }
+}
+
+#[test]
+fn http09_takes_paths_and_http_urls() {
+    for line in [
+        &b"GET http://host/x\r\n"[..],
+        b"GET HTTPS://host/x \r\n",
+        b"HEAD Http://h\n",
+    ] {
+        check_prefixes(
+            line,
+            &http(
+                &String::from_utf8_lossy(&line[..line.iter().position(|&b| b == b' ').unwrap()]),
+                Version::Http09,
+            ),
+        );
+    }
+    for line in [
+        &b"GET ftp://host/x\r\n"[..],
+        b"GET http:/x\r\n",
+        b"GET httpx://h\r\n",
+        b"GET host/x\r\n",
+    ] {
+        assert_eq!(classify(line), Class::Other, "{line:?}");
+    }
+}
+
+/// Probes where a server ends a v1 header at the first CRLF, past a bare LF.
+fn bare_lf_probes() -> Vec<Vec<u8>> {
+    vec![
+        b"PROXY UNKNOWN\nx\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n".to_vec(),
+        [b"PROXY UNKNOWN\nx\r\n".as_slice(), GO_TLS12].concat(),
+        [
+            b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\n".as_slice(),
+            GO_TLS12,
+        ]
+        .concat(),
+    ]
+}
+
+#[test]
+fn a_v1_header_must_end_with_crlf() {
+    for p in bare_lf_probes() {
+        assert_eq!(proxy_prefix(&p), Proxy::OverLimit, "{p:?}");
+        check_prefixes(&p, &Class::ProxyOverLimit);
+    }
+    // CRs before the CRLF are part of the header.
+    check_prefixes(
+        &[b"PROXY UNKNOWN \r\r\n".as_slice(), GO_TLS12].concat(),
+        &tls(Some("example.org"), &["http/1.1"]),
+    );
+    // A bare-LF line that is a request line is still HTTP.
+    check_prefixes(b"PROXY TCP4 HTTP/1.1\n", &http("PROXY", Version::Http11));
+}
+
+#[test]
+fn a_request_line_after_stacked_headers_is_http_whatever_room_is_left() {
+    let mut stacked = Vec::new();
+    while stacked.len() + V1.len() + 22 <= MAX_PROXY {
+        stacked.extend(V1);
+    }
+    stacked.extend(v2(&vec![0; MAX_PROXY - stacked.len() - 16 - 6]));
+    let room = MAX_PROXY - stacked.len();
+    let line = b"PROXY TCP4 HTTP/1.1\r\n";
+    assert!(room < line.len(), "room {room}");
+    check_prefixes(
+        &[&stacked[..], line].concat(),
+        &http("PROXY", Version::Http11),
+    );
+    assert_eq!(
+        proxy_prefix(&[&stacked[..], line].concat()),
+        Proxy::Header(stacked.len())
+    );
 }
