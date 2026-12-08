@@ -44,8 +44,13 @@ rules:
 
 func startWithRules(t *testing.T) (extprocv3.ExternalProcessor_ProcessClient, *harness) {
 	t.Helper()
+	return startWithSection(t, managedAndMCP)
+}
+
+func startWithSection(t *testing.T, doc string) (extprocv3.ExternalProcessor_ProcessClient, *harness) {
+	t.Helper()
 	var h v1alpha1.HTTPSection
-	if err := yaml.UnmarshalStrict([]byte(managedAndMCP), &h); err != nil {
+	if err := yaml.UnmarshalStrict([]byte(doc), &h); err != nil {
 		t.Fatal(err)
 	}
 	s := plugin.PolicySection{Ref: plugin.PolicyRef{UID: "uid-r", Generation: 1}, Mode: "enforce", HTTP: h}
@@ -185,5 +190,113 @@ func TestMCPRecordUnreadableAndEventStream(t *testing.T) {
 		if rec := h.waitRecords(t, 1)[0]; rec.MCP == nil || rec.MCP.Unreadable || rec.C7().Attrs()["gateway.mcp_unreadable"] != nil {
 			t.Fatalf("accept %q: record %+v", accept, rec.MCP)
 		}
+	}
+}
+
+// onlyAnthropic approves one model provider; MCP falls to an audit default.
+const onlyAnthropic = `
+default: {llm: deny, mcp: audit, other: audit}
+rules:
+  - name: approvedModelProviders/http-confine
+    target: {destClass: [modelProvider]}
+    action: deny
+    except:
+      - target: {llm: {provider: [anthropic]}}
+`
+
+// An MCP header or the MCP Accept on a provider call with no model and no JSON-RPC body does not move it out of the model rules.
+func TestMCPHeadersDoNotFreeAProviderCall(t *testing.T) {
+	batch := `{"input_file_id":"file-abc","endpoint":"/v1/chat/completions"}`
+	rpc := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	for _, c := range []struct {
+		name, path, body string
+		kv               []string
+		blocked          bool
+	}{
+		{"batches with an MCP header", "/v1/batches", batch, []string{"mcp-protocol-version", "2025-06-18"}, true},
+		{"batches with the MCP accept", "/v1/batches", batch, []string{"accept", "application/json, text/event-stream"}, true},
+		{"runs with a session header", "/v1/threads/runs", `{"assistant_id":"a"}`, []string{"mcp-session-id", "s-1"}, true},
+		{"UTF-16 body with an MCP header", "/v1/batches", "{\x00\"\x00", []string{"mcp-protocol-version", "2025-06-18"}, true},
+		// Negative controls: a JSON-RPC body, or no body, on the provider host is MCP and falls to the mcp default.
+		{"JSON-RPC body", "/mcp", rpc, []string{"mcp-protocol-version", "2025-06-18"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st, h := startWithSection(t, onlyAnthropic)
+			r := sendRaw(t, st, c.body, append([]string{":method", "POST", ":path", c.path, ":authority", "api.openai.com",
+				"content-type", "application/json"}, c.kv...)...)
+			if got := r.GetImmediateResponse() != nil; got != c.blocked {
+				t.Fatalf("blocked %v, want %v", got, c.blocked)
+			}
+			must(t, st.CloseSend())
+			rec := h.waitRecords(t, 1)[0]
+			want := map[bool]string{true: "approvedModelProviders/http-confine", false: "default/mcp"}[c.blocked]
+			if rec.Verdict.Rule != want || (rec.MCP == nil) == !c.blocked {
+				t.Fatalf("rule %q, MCP %+v", rec.Verdict.Rule, rec.MCP)
+			}
+		})
+	}
+	t.Run("stream open", func(t *testing.T) {
+		st, h := startWithSection(t, onlyAnthropic)
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: true,
+				Headers: hdrs(":method", "GET", ":path", "/mcp", ":authority", "api.openai.com", "mcp-protocol-version", "2025-06-18")}}}))
+		recv(t, st)
+		must(t, st.CloseSend())
+		if rec := h.waitRecords(t, 1)[0]; rec.Verdict.Rule != "default/mcp" || rec.MCP == nil {
+			t.Fatalf("rule %q, MCP %+v", rec.Verdict.Rule, rec.MCP)
+		}
+	})
+}
+
+// A JSON body in UTF-16 or UTF-32, or with another declared charset, is an unreadable MCP candidate without any MCP header, so an mcp.method deny holds.
+func TestWideJSONBodyIsUnreadableMCP(t *testing.T) {
+	const denyCalls = `
+default: {llm: deny, mcp: allow, other: allow}
+rules:
+  - name: no-calls
+    target: {mcp: {method: [tools/call]}}
+    action: deny
+`
+	utf16 := func(s string, bom bool) string {
+		var b strings.Builder
+		if bom {
+			b.WriteString("\xff\xfe")
+		}
+		for _, r := range s {
+			b.WriteByte(byte(r))
+			b.WriteByte(0)
+		}
+		return b.String()
+	}
+	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rm"}}`
+	for _, c := range []struct {
+		name, ct, body string
+		blocked        bool
+	}{
+		{"UTF-16LE", "application/json", utf16(call, false), true},
+		{"UTF-16LE with a BOM", "application/json", utf16(call, true), true},
+		{"UTF-16BE", "application/json", "\x00" + strings.Join(strings.Split(call, ""), "\x00"), true},
+		{"declared charset", "application/json; charset=utf-16", call, true},
+		{"no Content-Type", "", utf16(call, false), true},
+		// Negative controls: UTF-8 JSON that is not JSON-RPC, binary data and a non-JSON type are not MCP.
+		{"UTF-8 other JSON", "application/json", `{"a":1}`, false},
+		{"binary", "application/octet-stream", utf16(call, false), false},
+		{"NULs that do not start JSON", "", "\x00\x01\x02\x03", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st, h := startWithSection(t, denyCalls)
+			kv := []string{":method", "POST", ":path", "/mcp", ":authority", "mcp.example.com", "accept", "application/json"}
+			if c.ct != "" {
+				kv = append(kv, "content-type", c.ct)
+			}
+			r := sendRaw(t, st, c.body, kv...)
+			if got := r.GetImmediateResponse() != nil; got != c.blocked {
+				t.Fatalf("blocked %v, want %v", got, c.blocked)
+			}
+			must(t, st.CloseSend())
+			if rec := h.waitRecords(t, 1)[0]; (rec.MCP != nil && rec.MCP.Unreadable) != c.blocked {
+				t.Fatalf("MCP record %+v", rec.MCP)
+			}
+		})
 	}
 }

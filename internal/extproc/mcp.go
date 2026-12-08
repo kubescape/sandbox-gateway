@@ -1,6 +1,7 @@
 package extproc
 
 import (
+	"bytes"
 	"net/http"
 	"strings"
 
@@ -32,6 +33,9 @@ type mcpState struct {
 	streamable bool     // a POST that accepts both JSON and an event stream, as MCP clients send
 	sseOnly    bool     // the client accepts an event stream and not JSON
 	encoded    bool     // the body has a content encoding or charset the scanner cannot read
+	jsonBody   bool     // the Content-Type is JSON, or there is none
+	charset    bool     // the Content-Type names a charset that is not UTF-8
+	head       []byte   // the body's first bytes, to spot UTF-16 and UTF-32
 	sawBody    bool
 	body       jsonrpc.Scanner
 	fixed      bool               // the class is fixed: req is the request's class from then on
@@ -50,7 +54,30 @@ func (m *mcpState) headersSeen(method string, h http.Header) {
 	jsonType, sse := accepts(h, "application/json"), accepts(h, "text/event-stream")
 	m.streamable = method == http.MethodPost && jsonType && sse
 	m.sseOnly = sse && !jsonType && !accepts(h, "application/*") && !accepts(h, "*/*")
-	m.encoded = encodedBody(h)
+	m.encoded, m.charset, m.jsonBody = encodedBody(h), foreignCharset(h), jsonContent(h)
+}
+
+// jsonContent reports a JSON Content-Type, or none.
+func jsonContent(h http.Header) bool {
+	ct := h.Get("Content-Type")
+	if ct == "" {
+		return true
+	}
+	t, _, _ := strings.Cut(ct, ";")
+	t = strings.ToLower(strings.TrimSpace(t))
+	return t == "application/json" || strings.HasSuffix(t, "+json")
+}
+
+// wideJSON: a JSON body with a charset other than UTF-8, or in UTF-16 or UTF-32 (a wide byte order mark, or NULs around a JSON start).
+func (m *mcpState) wideJSON() bool {
+	if !m.sawBody || !m.jsonBody {
+		return false
+	}
+	if m.charset || bytes.HasPrefix(m.head, []byte{0xfe, 0xff}) || bytes.HasPrefix(m.head, []byte{0xff, 0xfe}) {
+		return true
+	}
+	rest := bytes.Trim(m.head, "\x00")
+	return len(rest) > 0 && len(rest) < len(m.head) && strings.IndexByte("{[ \t\r\n", rest[0]) >= 0
 }
 
 // accepts reports whether an Accept header lists the media type.
@@ -69,14 +96,17 @@ func accepts(h http.Header, mediaType string) bool {
 // write feeds a request body chunk to the scanner.
 func (m *mcpState) write(chunk []byte) {
 	m.sawBody = m.sawBody || len(chunk) > 0
+	if n := min(4-len(m.head), len(chunk)); n > 0 {
+		m.head = append(m.head, chunk[:n]...)
+	}
 	_, _ = m.body.Write(chunk)
 }
 
-// request is the request as the evaluator sees it, nil without MCP headers or a JSON-RPC body; unsent: the route did not send the body.
+// request is the request as the evaluator sees it, nil without MCP headers, a JSON-RPC body or a JSON body it cannot read; unsent: the route did not send the body.
 func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
 	msg := m.body.Message()
 	rpc := msg.IsJSONRPC()
-	if m.version == "" && !m.hasSession && len(m.methods) == 0 && !m.streamable && !rpc {
+	if m.version == "" && !m.hasSession && len(m.methods) == 0 && !m.streamable && !rpc && !m.wideJSON() {
 		return nil
 	}
 	r := &plugin.MCPRequest{ProtocolVersion: m.version, HasSession: m.hasSession, EventStream: m.sseOnly}
@@ -100,10 +130,11 @@ func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
 	return r
 }
 
-// classify fixes the request's class once Classify has run: a request that carries a model is not MCP.
-func (m *mcpState) classify(hasModel, unsent bool) *plugin.MCPRequest {
+// classify fixes the class once Classify has run: a model request is not MCP, nor is one to a provider host unless its body is JSON-RPC or absent.
+func (m *mcpState) classify(provider string, hasModel, unsent bool) *plugin.MCPRequest {
 	m.fixed, m.req = true, nil
-	if !hasModel {
+	rpcOrNoBody := m.body.Message().IsJSONRPC() || (!m.sawBody && !unsent)
+	if !hasModel && (provider == "" || rpcOrNoBody) {
 		m.req = m.request(unsent)
 	}
 	return m.req

@@ -168,6 +168,31 @@
               "prefix": "/",
               "headers": [
                 {
+                  "name": "mcp-method",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
                   "name": ":method",
                   "stringMatch": {
                     "exact": "POST"
@@ -300,6 +325,31 @@
               "headers": [
                 {
                   "name": "mcp-session-id",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
                   "presentMatch": true
                 }
               ]
@@ -485,6 +535,31 @@
               "headers": [
                 {
                   "name": "mcp-session-id",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
                   "presentMatch": true
                 }
               ]
@@ -761,6 +836,31 @@
               "prefix": "/",
               "headers": [
                 {
+                  "name": "mcp-method",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
                   "name": ":method",
                   "stringMatch": {
                     "exact": "POST"
@@ -922,6 +1022,31 @@
               "headers": [
                 {
                   "name": "mcp-session-id",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
                   "presentMatch": true
                 }
               ]

@@ -61,9 +61,7 @@ func (e *Evaluator) newRequest(host, method, path string, headers http.Header, m
 	return r
 }
 
-// trafficClasses picks the defaults a request falls to; the most limiting of
-// them applies. An MCP request is mcp, even on a provider host. An unverified
-// provider host could be anything, so it gets the stricter of llm and other.
+// trafficClasses picks the defaults a request falls to, most limiting first wins; an unverified provider host gets llm and other.
 func (r request) trafficClasses() []string {
 	switch {
 	case r.mcp != nil:
@@ -160,9 +158,7 @@ func (r request) matchMCPServer(t *v1alpha1.HTTPTarget) (bool, bool) {
 	return true, r.mcp != nil && slices.ContainsFunc(t.MCP.Server, func(p string) bool { return matchHost(p, r.host) })
 }
 
-// matchMCPMethod: a deny matches when any call's method is listed, an allow or
-// an exception only when every call's is. A method that is not known satisfies
-// a deny only; a request with no body has no method, so the list does not apply.
+// matchMCPMethod: a deny needs any call listed, an allow every call; an unknown method satisfies a deny only, and no body skips it.
 func (r request) matchMCPMethod(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
 	if t.MCP == nil || len(t.MCP.Method) == 0 {
 		return false, false

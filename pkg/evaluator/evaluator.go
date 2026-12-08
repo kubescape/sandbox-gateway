@@ -96,8 +96,11 @@ type hit struct {
 // Evaluate merges the sections and decides.
 func (e *Evaluator) Evaluate(_ context.Context, r plugin.Request) plugin.Verdict {
 	req := e.newRequest(r.Host, r.Method, r.Path, r.Headers, r.Model, r.HasModel)
-	req.hostUnverified, req.mcp = r.HostUnverified, r.MCP
-	req.provider = req.provider && r.MCP == nil // an MCP request is never a model request
+	req.hostUnverified = r.HostUnverified
+	if !r.HasModel { // a request that carries a model is never MCP
+		req.mcp = r.MCP
+	}
+	req.provider = req.provider && req.mcp == nil // an MCP request is never a model request
 	base := plugin.Verdict{Provider: req.endpoint.Provider, Model: r.Model}
 	active := activeSections(r.Sections)
 	if len(active) == 0 {

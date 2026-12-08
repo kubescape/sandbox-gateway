@@ -531,6 +531,7 @@ func TestMCPRequestsAlwaysStream(t *testing.T) {
 		}{
 			{"protocol version header", map[string]string{":method": "GET", "mcp-protocol-version": "2025-06-18"}, true},
 			{"session header", map[string]string{":method": "DELETE", "mcp-session-id": "s-1"}, true},
+			{"method header", map[string]string{":method": "POST", "accept": "application/json", "mcp-method": "tools/call"}, true},
 			{"POST accepting an event stream", map[string]string{":method": "POST", "accept": sse}, true},
 			{"accept in any case", map[string]string{":method": "POST", "accept": "Application/JSON, Text/Event-Stream"}, true},
 			// Negative controls: a POST that accepts only JSON, and a GET that accepts an event stream, are not the MCP shape.

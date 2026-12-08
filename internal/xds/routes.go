@@ -103,6 +103,7 @@ func plan(in RouteInput) []route {
 var mcpRoutes = []route{
 	{headers: []*routev3.HeaderMatcher{present("mcp-protocol-version")}, streamed: true},
 	{headers: []*routev3.HeaderMatcher{present("mcp-session-id")}, streamed: true},
+	{headers: []*routev3.HeaderMatcher{present("mcp-method")}, streamed: true},
 	{headers: []*routev3.HeaderMatcher{exact(":method", "POST"), regex("accept", `(?i).*text/event-stream.*`)}, streamed: true},
 }
 

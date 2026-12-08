@@ -27,10 +27,7 @@ type rpcResponse struct {
 	Error   rpcError        `json:"error"`
 }
 
-// MCPDenyResponse answers each request call with a JSON-RPC error carrying its
-// id, status 200, so the client raises it against the call and does not retry.
-// With no id to answer, or a call that may be unanswered (a cut batch, a call
-// not read in full), it is 403 with one error whose id is null.
+// MCPDenyResponse is a 200 with a JSON-RPC error per call id, or a 403 with a null id when a call has none or could go unanswered.
 func (*Evaluator) MCPDenyResponse(r plugin.MCPRequest, v plugin.Verdict) (int, http.Header, []byte) {
 	msg := "request blocked by the sandbox policy"
 	if v.Rule != "" {

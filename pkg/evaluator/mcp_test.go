@@ -100,7 +100,7 @@ func TestMCPDefault(t *testing.T) {
 		want{action: "deny", mode: "enforce", rule: "default/mcp"})
 	// Negative control: a request that is not MCP falls to other.
 	check(t, evaluateMCP(t, "mcp.unlisted.example.com", nil, false, s), want{action: "allow", mode: "enforce", rule: "default/other"})
-	// An MCP request on a provider host is mcp, never llm.
+	// A JSON-RPC request on a provider host is mcp, never llm.
 	check(t, evaluateMCP(t, "api.anthropic.com", calls(call("tools/list", "1")), false, s),
 		want{action: "deny", mode: "enforce", rule: "default/mcp"})
 	check(t, evaluateMCP(t, "api.anthropic.com", nil, false, s), want{action: "allow", mode: "enforce", rule: "default/llm"})
@@ -210,9 +210,10 @@ func TestMCPAndModelClassesAreApart(t *testing.T) {
 
 	check(t, run("/mcp", rpc, list, mcpOnProvider), want{action: "allow", mode: "enforce", rule: mcpServers})
 	check(t, run("/mcp", rpc, list, mcpHTTP), want{action: "deny", mode: "enforce", rule: mcpConfine})
-	// A model request is never matched by destClass mcp, even with the class set by mistake upstream.
-	check(t, run("/v1/messages", `{"model":"claude-opus-5-5"}`, nil, mcpOnProvider), want{action: "allow", mode: "enforce", rule: "approvedModelProviders/http-models"})
-	check(t, run("/v1/messages", `{"model":"gpt-5"}`, nil, mcpOnProvider), want{action: "deny", mode: "enforce", rule: confine})
+	// A request that carries a model is a model request even when MCP is set upstream.
+	spoof := &plugin.MCPRequest{ProtocolVersion: "2025-06-18"}
+	check(t, run("/v1/messages", `{"model":"claude-opus-5-5"}`, spoof, mcpOnProvider), want{action: "allow", mode: "enforce", rule: "approvedModelProviders/http-models"})
+	check(t, run("/v1/messages", `{"model":"gpt-5"}`, spoof, mcpOnProvider), want{action: "deny", mode: "enforce", rule: confine})
 }
 
 func TestMCPTargetsMatchNothingOutsideMCP(t *testing.T) {

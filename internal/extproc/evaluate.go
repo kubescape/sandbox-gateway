@@ -37,6 +37,11 @@ func encodedBody(h http.Header) bool {
 			}
 		}
 	}
+	return foreignCharset(h)
+}
+
+// foreignCharset reports a Content-Type charset that is not known to be UTF-8.
+func foreignCharset(h http.Header) bool {
 	for _, v := range h.Values("Content-Type") {
 		_, params, err := mime.ParseMediaType(v)
 		if err != nil {
@@ -180,7 +185,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 	req := plugin.Request{
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,
 		Host: t.rec.Authority, Method: t.rec.Method, Path: t.rec.Path,
-		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.classify(cls.hasModel, t.bodyUnsent),
+		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.classify(cls.provider, cls.hasModel, t.bodyUnsent),
 		HostUnverified: t.rec.HostUnverified,
 	}
 	ev := s.cfg.Evaluator

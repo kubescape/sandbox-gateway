@@ -228,8 +228,8 @@ func TestRoutesFollowTheCaptureConfigAndThePolicies(t *testing.T) {
 	}
 	cfg = &capture.Config{DefaultLevel: capture.LevelHeaders}
 	reconcile()
-	if s, n := streamedRoutes(out); s != 4 || n != 5 {
-		t.Fatalf("headers by default: %d of %d routes stream, want only the unusual-authority and the three MCP ones", s, n)
+	if s, n := streamedRoutes(out); s != 5 || n != 6 {
+		t.Fatalf("headers by default: %d of %d routes stream, want only the unusual-authority and the four MCP ones", s, n)
 	}
 	v.snap.HTTP = []v1alpha1.HTTPSection{{Rules: []v1alpha1.HTTPRule{{Name: "m", Action: v1alpha1.ActionDeny,
 		Target: v1alpha1.HTTPTarget{LLM: &v1alpha1.HTTPLLMTarget{Model: []string{"x"}}}}}}}
@@ -240,7 +240,7 @@ func TestRoutesFollowTheCaptureConfigAndThePolicies(t *testing.T) {
 	// Negative control: a provider rule needs no body.
 	v.snap.HTTP[0].Rules[0].Target.LLM = &v1alpha1.HTTPLLMTarget{Provider: []string{"openai"}}
 	reconcile()
-	if s, n := streamedRoutes(out); s != 4 || n != 5 {
+	if s, n := streamedRoutes(out); s != 5 || n != 6 {
 		t.Fatalf("a provider rule: %d of %d routes stream", s, n)
 	}
 }
@@ -297,8 +297,8 @@ func TestARefusedRouteSetIsReplacedByOneThatStreamsEverything(t *testing.T) {
 	if err := c.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, n := streamedRoutes(out); n != 5 {
-		t.Fatalf("%d routes, want the five built", n)
+	if _, n := streamedRoutes(out); n != 6 {
+		t.Fatalf("%d routes, want the six built", n)
 	}
 }
 
