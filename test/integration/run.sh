@@ -119,14 +119,16 @@ if [ "${MCP:-}" = 1 ]; then
   done
   fail() { echo "FAIL: $*"; exit 1; }
   # policies FILE HOST: restarts the processor on FILE, then waits until HOST answers through the gateway.
+  # Exported, and --no-deps below, so a later run does not recreate the processor on another file.
   policies() {
-    IT_POLICIES=$1 "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
-    "${COMPOSE[@]}" --profile mcp run --rm -T mcp-client wait "$2"
+    export IT_POLICIES=$1
+    "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+    "${COMPOSE[@]}" --profile mcp run --rm -T --no-deps mcp-client wait "$2"
   }
   # mcp HOST JQ: the SDK's outcome for a session to HOST passes JQ.
   mcp() {
     local out
-    out="$("${COMPOSE[@]}" --profile mcp run --rm -T mcp-client "$1")"
+    out="$("${COMPOSE[@]}" --profile mcp run --rm -T --no-deps mcp-client "$1")"
     echo "$out"
     jq -e "$2" <<<"$out" >/dev/null || fail "$1: $2"
   }
@@ -174,7 +176,7 @@ if [ "${MCP:-}" = 1 ]; then
   policies ./generated/policies-mcp-enforce.yaml mcp.approved.example.com
   # Wait for the routes to reach Envoy; the negative control: a request with no MCP shape is headers-only.
   for _ in $(seq 1 30); do
-    "${COMPOSE[@]}" --profile mcp run --rm -T mcp-client wait mcp.approved.example.com
+    "${COMPOSE[@]}" --profile mcp run --rm -T --no-deps mcp-client wait mcp.approved.example.com
     records
     jq -es 'any(.[]; .headers_only == true)' generated/mcp-records.jsonl >/dev/null && break
     sleep 1

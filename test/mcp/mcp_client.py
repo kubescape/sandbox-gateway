@@ -7,8 +7,9 @@ retries one plain ping until the gateway answers, for a processor that just
 restarted.
 
 There is no redirect in the integration stack, so this client does its job:
-connections to *.example.com on port 443 go to GATEWAY_ADDR (Envoy's redirect
-listener). The URL, SNI and Host header stay the server's.
+*.example.com resolves to 127.0.0.1, where entrypoint.sh relays port 443 to
+GATEWAY_ADDR (Envoy's redirect listener). The URL, SNI and Host header stay the
+server's.
 """
 import asyncio
 import json
@@ -23,13 +24,13 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 CA = os.environ.get("GATEWAY_CA", "/certs/ca.crt")
-GW_HOST, GW_PORT = os.environ.get("GATEWAY_ADDR", "envoy:18443").rsplit(":", 1)
 _getaddrinfo = socket.getaddrinfo
 
 
 def redirected(host, port, *args, **kwargs):
-    if isinstance(host, str) and host.endswith(".example.com") and int(port) == 443:
-        return _getaddrinfo(GW_HOST, int(GW_PORT), *args, **kwargs)
+    name = host.decode() if isinstance(host, bytes) else host  # anyio passes the name IDNA-encoded
+    if isinstance(name, str) and name.endswith(".example.com"):
+        return _getaddrinfo("127.0.0.1", port, *args, **kwargs)
     return _getaddrinfo(host, port, *args, **kwargs)
 
 
@@ -59,7 +60,17 @@ def wait(host):
             time.sleep(1)
 
 
+def relay_up():
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", 443), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+
+
 def main():
+    relay_up()
     if sys.argv[1] == "wait":
         wait(sys.argv[2])
         return
