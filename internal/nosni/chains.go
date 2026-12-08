@@ -3,6 +3,7 @@ package nosni
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"sort"
 	"sync"
@@ -14,6 +15,7 @@ import (
 var (
 	ErrBadDestination = errors.New("nosni: no chain can be made for this destination")
 	ErrOverCap        = errors.New("nosni: the node's no-SNI chain cap is reached")
+	ErrOverQuota      = errors.New("nosni: this source's share of the no-SNI chain cap is reached")
 	ErrRateLimited    = errors.New("nosni: the mint rate limit is reached")
 	ErrStopped        = errors.New("nosni: stopped")
 )
@@ -22,13 +24,15 @@ var (
 type Config struct {
 	// Cap is the most chains at once. Default 64.
 	Cap int
+	// PerSource is the most chains one source address may add, so one pod cannot fill Cap. Default Cap/4, at least 1.
+	PerSource int
 	// IdleAfter releases a chain not asked for this long. Default 10m; < 0 never releases.
 	IdleAfter time.Duration
 	// Coalesce is how long a push waits for more new chains to go with it. Default 10ms.
 	Coalesce time.Duration
 	// CalloutTimeout is the sniff filter's bound on its ask; every wait here ends before it. Default 750ms.
 	CalloutTimeout time.Duration
-	// AckTimeout bounds the wait for Envoy to accept a pushed listener. Default CalloutTimeout less 250ms, at least 100ms.
+	// AckTimeout bounds the wait for Envoy to accept a pushed listener. Default CalloutTimeout less min(250ms, a third of it).
 	AckTimeout time.Duration
 	Now        func() time.Time
 }
@@ -40,14 +44,17 @@ func (c Config) withDefaults() Config {
 	if c.IdleAfter == 0 {
 		c.IdleAfter = 10 * time.Minute
 	}
-	if c.Coalesce <= 0 {
-		c.Coalesce = 10 * time.Millisecond
+	if c.PerSource <= 0 {
+		c.PerSource = max(c.Cap/4, 1)
 	}
 	if c.CalloutTimeout <= 0 {
 		c.CalloutTimeout = 750 * time.Millisecond
 	}
+	if c.Coalesce <= 0 {
+		c.Coalesce = min(10*time.Millisecond, c.CalloutTimeout/10)
+	}
 	if c.AckTimeout <= 0 {
-		c.AckTimeout = max(c.CalloutTimeout-250*time.Millisecond, 100*time.Millisecond)
+		c.AckTimeout = c.CalloutTimeout - min(250*time.Millisecond, c.CalloutTimeout/3)
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -71,8 +78,9 @@ type Hooks struct {
 type Counts struct {
 	Chains, Cap int
 	// Added counts chains Envoy accepted; Reused asks for a chain that was there.
-	Added, Reused                           int64
-	RefusedOverCap, RefusedRate, RefusedBad int64
+	Added, Reused                                         int64
+	PerSource                                             int
+	RefusedOverCap, RefusedQuota, RefusedRate, RefusedBad int64
 	// Failed counts new chains Envoy did not accept in time.
 	Failed   int64
 	Released int64
@@ -81,6 +89,7 @@ type Counts struct {
 // entry is one destination's chain.
 type entry struct {
 	dst    netip.AddrPort
+	owner  netip.Addr // the source that added it, counted against its quota
 	used   time.Time
 	queued bool          // admitted, and in every listener built from now on
 	done   chan struct{} // closed once Envoy accepted it, or it failed
@@ -93,22 +102,36 @@ type Chains struct {
 	hooks Hooks
 
 	mu      sync.Mutex
-	entries map[string]*entry // by made-up name
-	queue   []string          // names waiting for the next push
+	entries map[string]*entry  // by made-up name
+	owned   map[netip.Addr]int // chains per source that added them
+	queue   []string           // names waiting for the next push
 	signal  chan struct{}
 	stopped bool // Run ended: nothing will push again
 
-	added, reused, refusedCap, refusedRate, refusedBad, failed, released atomic.Int64
+	added, reused, refusedCap, refusedQuota, refusedRate, refusedBad, failed, released atomic.Int64
 }
 
 // New returns an empty set.
 func New(cfg Config, hooks Hooks) *Chains {
-	return &Chains{cfg: cfg.withDefaults(), hooks: hooks, entries: map[string]*entry{}, signal: make(chan struct{}, 1)}
+	return &Chains{cfg: cfg.withDefaults(), hooks: hooks, entries: map[string]*entry{}, owned: map[netip.Addr]int{}, signal: make(chan struct{}, 1)}
 }
 
-// Add makes sure dst has a chain in the listener Envoy runs, and returns its made-up name.
-// A new chain takes a cap slot and a rate-limit token; Add returns once Envoy accepted it.
+// deadline is how long an ask may take: within the filter's own wait, so the answer lands before it gives up.
+func (c *Chains) deadline(filterWait time.Duration) time.Duration {
+	d := c.cfg.CalloutTimeout
+	if filterWait > 0 {
+		d = min(d, filterWait)
+	}
+	return d * 9 / 10
+}
+
+// Add is AddFrom with no source, so no per-source quota.
 func (c *Chains) Add(ctx context.Context, dst netip.AddrPort) (string, error) {
+	return c.AddFrom(ctx, dst, netip.Addr{})
+}
+
+// AddFrom makes sure dst has a chain Envoy runs and returns its made-up name; a new one takes a cap slot, src's quota and a token.
+func (c *Chains) AddFrom(ctx context.Context, dst netip.AddrPort, src netip.Addr) (string, error) {
 	if !Usable(dst) {
 		c.refusedBad.Add(1)
 		return "", ErrBadDestination
@@ -128,16 +151,29 @@ func (c *Chains) Add(ctx context.Context, dst netip.AddrPort) (string, error) {
 		c.mu.Unlock()
 		c.refusedCap.Add(1)
 		return "", ErrOverCap
+	case src.IsValid() && c.owned[src] >= c.cfg.PerSource:
+		c.mu.Unlock()
+		c.refusedQuota.Add(1)
+		return "", ErrOverQuota
 	default:
-		e = &entry{dst: dst, used: now, done: make(chan struct{})}
+		e = &entry{dst: dst, owner: src, used: now, done: make(chan struct{})}
 		c.entries[name] = e
+		if src.IsValid() {
+			c.owned[src]++
+		}
 	}
 	c.mu.Unlock()
 	if !ok {
 		if err := c.hooks.Admit(ctx); err != nil {
-			c.refusedRate.Add(1)
-			c.finish([]string{name}, ErrRateLimited)
-			return "", ErrRateLimited
+			// A caller that went away is not a rate-limit refusal.
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			} else {
+				c.refusedRate.Add(1)
+				err = ErrRateLimited
+			}
+			c.finish([]string{name}, err)
+			return "", err
 		}
 		c.mu.Lock()
 		if c.stopped {
@@ -177,7 +213,7 @@ func (c *Chains) finish(names []string, err error) {
 			continue
 		}
 		if err != nil {
-			delete(c.entries, n)
+			c.dropLocked(n, e)
 			e.err = err
 		}
 		close(e.done)
@@ -297,7 +333,7 @@ func (c *Chains) Sweep() int {
 			continue // still being added
 		}
 		if now.Sub(e.used) >= c.cfg.IdleAfter {
-			delete(c.entries, name)
+			c.dropLocked(name, e)
 			n++
 		}
 	}
@@ -309,14 +345,38 @@ func (c *Chains) Sweep() int {
 	return n
 }
 
+// dropLocked removes a chain and gives its slot back to the source that added it.
+func (c *Chains) dropLocked(name string, e *entry) {
+	delete(c.entries, name)
+	if e.owner.IsValid() {
+		if c.owned[e.owner]--; c.owned[e.owner] <= 0 {
+			delete(c.owned, e.owner)
+		}
+	}
+}
+
+// CheckIdle refuses an idle release the filter's cache could outlive, and warns when the access log cannot keep a busy chain.
+func CheckIdle(idle, filterCache, accessLogFlush time.Duration) (warning string, err error) {
+	if idle < 0 {
+		return "", nil
+	}
+	if idle <= filterCache {
+		return "", fmt.Errorf("nosni: idle release %v is not over the filter's cache %v: the filter would name released chains", idle, filterCache)
+	}
+	if idle <= 2*accessLogFlush {
+		return "the access log is flushed too rarely to keep a chain with a long stream: its connections can be drained", nil
+	}
+	return "", nil
+}
+
 // Counts returns the counters now.
 func (c *Chains) Counts() Counts {
 	c.mu.Lock()
 	n := len(c.entries)
 	c.mu.Unlock()
 	return Counts{
-		Chains: n, Cap: c.cfg.Cap, Added: c.added.Load(), Reused: c.reused.Load(),
-		RefusedOverCap: c.refusedCap.Load(), RefusedRate: c.refusedRate.Load(), RefusedBad: c.refusedBad.Load(),
+		Chains: n, Cap: c.cfg.Cap, PerSource: c.cfg.PerSource, Added: c.added.Load(), Reused: c.reused.Load(),
+		RefusedOverCap: c.refusedCap.Load(), RefusedQuota: c.refusedQuota.Load(), RefusedRate: c.refusedRate.Load(), RefusedBad: c.refusedBad.Load(),
 		Failed: c.failed.Load(), Released: c.released.Load(),
 	}
 }

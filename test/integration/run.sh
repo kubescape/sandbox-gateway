@@ -749,6 +749,39 @@ echo "--- negative control: with no periodic log the same stream's name is relea
 busy_name 1h
 [ "$busy" = released ]
 
+echo "--- a no-SNI chain with a long stream is not released as idle; an idle one is"
+# Sets busy to kept or released for 172.30.0.30:443's chain while a 10s stream runs on it, with 3s idle release and NC_ACCESS_LOG_FLUSH=$1.
+nosnichain() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget -unix /run/sandbox-gateway/envoy-admin.sock "http://admin/config_dump?resource=dynamic_listeners" 2>&1 | grep -c "\"name\": \"nosni-ip-172-30-0-30-p$1\"" || true; }
+busy_chain() {
+  NC_NOSNI_IDLE=3s NC_NOSNI_CACHE=1s NC_ACCESS_LOG_FLUSH=$1 "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+  until_stats '"listeners":\{"acked":"[0-9a-f]+"' >/dev/null
+  sleep 11 # the sniff filter's confirmations from before the restart (10s) run out
+  local seen=0 stream
+  busy=kept
+  raw client-nosni-a --hello --sni "" | grep -q '^serverhello ' # an idle chain for :8443
+  "${COMPOSE[@]}" run --rm -T --no-deps curl -sS -o /dev/null -w '%{http_code}\n' --cacert /certs/ca.crt \
+    --connect-to 172.30.0.30:443:envoy:18443 -X POST -d '{"model":"slow","stream":true,"max_tokens":8,"messages":[]}' \
+    https://172.30.0.30/v1/messages > "generated/busy-chain-$1.txt" 2>&1 &
+  stream=$!
+  while kill -0 "$stream" 2>/dev/null; do
+    if [ "$(nosnichain 443)" -gt 0 ]; then seen=1; elif [ "$seen" = 1 ]; then busy=released; fi
+    sleep 1
+  done
+  wait "$stream" || true
+  cat "generated/busy-chain-$1.txt"
+  [ "$seen" = 1 ] || { echo "FAIL: the busy chain was never added"; return 1; }
+  [ "$(nosnichain 8443)" = 0 ] || { echo "FAIL: the idle chain was not released"; return 1; }
+  echo "access log flushed every $1: the busy chain was $busy, the idle one released"
+}
+if module_only; then
+  busy_chain 1s
+  [ "$busy" = kept ]
+  grep -q '^200$' generated/busy-chain-1s.txt
+  echo "--- negative control: with no periodic log the same stream's chain is released mid-stream"
+  busy_chain 1h
+  [ "$busy" = released ]
+fi
+
 echo "--- envoy access log"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"access"' | tail -1
 echo "PASS"

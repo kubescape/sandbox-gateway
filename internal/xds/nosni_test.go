@@ -211,6 +211,7 @@ func TestTheSniffFilterIsToldWhereToAsk(t *testing.T) {
 			Cluster   string `json:"cluster"`
 			TimeoutMs int64  `json:"timeout_ms"`
 			CacheMs   int64  `json:"cache_ms"`
+			RefusedMs int64  `json:"refused_ms"`
 		} `json:"nosni"`
 	}
 	dec := json.NewDecoder(strings.NewReader(s.GetValue()))
@@ -218,7 +219,7 @@ func TestTheSniffFilterIsToldWhereToAsk(t *testing.T) {
 	if err := dec.Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got.NoSNI.Cluster != "node_controller" || got.NoSNI.TimeoutMs != 600 || got.NoSNI.CacheMs != 10000 {
+	if got.NoSNI.Cluster != "node_controller" || got.NoSNI.TimeoutMs != 600 || got.NoSNI.CacheMs != 10000 || got.NoSNI.RefusedMs != 2000 {
 		t.Fatalf("sniff config %s", s.GetValue())
 	}
 	// Negative control: with no-SNI chains off, the filter gets no config, as before.
@@ -244,5 +245,38 @@ func TestNoSNIChainsNeedTheModule(t *testing.T) {
 	}
 	if _, err := (Config{ListenerFilter: ListenerFilterModule, NoSNI: true, NoSNICluster: "bad name"}).Egress(pods(), nil); err == nil {
 		t.Fatal("a bad no-SNI cluster name")
+	}
+}
+
+func TestTheSniffSettingsAreCheckedAtStartup(t *testing.T) {
+	for _, c := range []Config{
+		{ListenerFilter: ListenerFilterModule, NoSNI: true, ListenerFilterTimeout: time.Millisecond},
+		{ListenerFilter: ListenerFilterModule, NoSNI: true, ListenerFilterTimeout: 81 * time.Second},
+		{ListenerFilter: ListenerFilterModule, NoSNI: true, NoSNICache: 61 * time.Minute},
+		{ListenerFilter: ListenerFilterModule, NoSNI: true, NoSNIRefusedCache: 61 * time.Second},
+	} {
+		if _, err := c.Egress(pods(), nil); err == nil {
+			t.Errorf("%+v: no error; Envoy's sniff filter would refuse the listener", c)
+		}
+	}
+	// Negative control: the edges are taken.
+	for _, c := range []Config{
+		{ListenerFilter: ListenerFilterModule, NoSNI: true, ListenerFilterTimeout: 2 * time.Millisecond},
+		{ListenerFilter: ListenerFilterModule, NoSNI: true, ListenerFilterTimeout: 80 * time.Second, NoSNICache: time.Hour},
+	} {
+		if _, err := c.Egress(pods(), nil); err != nil {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+}
+
+func TestTheNoSNIRoutesExistOnlyWithNoSNIChains(t *testing.T) {
+	on, err := noSNIConfig.Routes(RouteInput{})
+	if err != nil || len(on) != 3 || on[2].GetName() != RouteName(NoSNIChain) {
+		t.Fatalf("on: %v, %v", on, err)
+	}
+	off, err := Config{ListenerFilter: ListenerFilterModule}.Routes(RouteInput{})
+	if err != nil || len(off) != 2 {
+		t.Fatalf("off: %d route configurations, %v", len(off), err)
 	}
 }

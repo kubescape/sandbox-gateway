@@ -17,9 +17,7 @@ import (
 	"time"
 )
 
-// serveTLS answers HTTPS with a leaf whose CN is "mock-internal", so a client can tell the
-// mock answered directly rather than the gateway's MITM leaf. With no certFile the leaf is
-// self-signed; else it is the one writeUpstreamCert wrote.
+// serveTLS answers HTTPS as "mock-internal", with certFile's leaf or a self-signed one, so a client can tell the mock from the gateway.
 func serveTLS(addr, certFile, keyFile string, log *slog.Logger) {
 	srv := &http.Server{Addr: addr}
 	if certFile == "" {
@@ -35,9 +33,7 @@ func serveTLS(addr, certFile, keyFile string, log *slog.Logger) {
 	}
 }
 
-// writeUpstreamCert writes a CA (ca-certificates.crt, for Envoy's upstream trust) and a leaf it
-// signed (tls.crt, tls.key) for mock-internal and ip, so Envoy can check the mock's
-// certificate as it checks a real upstream's.
+// writeUpstreamCert writes a CA (ca-certificates.crt, for Envoy's trust) and its leaf for mock-internal and ip (tls.crt, tls.key).
 func writeUpstreamCert(dir, ip string) error {
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

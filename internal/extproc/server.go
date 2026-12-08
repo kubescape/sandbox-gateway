@@ -145,9 +145,7 @@ type Config struct {
 	// Resolve looks up a plain HTTP request's Host for the destination check;
 	// nil uses the system resolver. Results are cached for 30s.
 	Resolve ResolveFunc
-	// NoSNINamedHost: on a TLS connection with no SNI, a named Host counts as
-	// verified, since Envoy sends it upstream as the SNI and checks the
-	// certificate against it. Off, Host must be the destination IP.
+	// NoSNINamedHost takes a named Host on a no-SNI chain as verified (Envoy checks the upstream certificate against it); off, Host must be the destination IP.
 	NoSNINamedHost bool
 	// MaxPodRequests caps one pod's inference requests in flight, and
 	// MaxNodeRequests all pods'; a request over either is shed. An inference

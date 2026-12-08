@@ -35,7 +35,7 @@ type route struct {
 	streamed bool
 }
 
-// Routes builds the TLS, HTTP and no-SNI chains' route configurations; only the cluster differs.
+// Routes builds the TLS and HTTP chains' route configurations, and the no-SNI chains' when on; only the cluster differs.
 func (c Config) Routes(in RouteInput) ([]*routev3.RouteConfiguration, error) {
 	c = c.withDefaults()
 	if err := c.checkClusters(); err != nil {
@@ -43,7 +43,12 @@ func (c Config) Routes(in RouteInput) ([]*routev3.RouteConfiguration, error) {
 	}
 	plan := plan(in)
 	var out []*routev3.RouteConfiguration
-	for _, ch := range []struct{ chain, cluster string }{{TLSChain, c.TLSCluster}, {HTTPChain, c.PlainCluster}, {NoSNIChain, c.NoSNICluster}} {
+	chains := []struct{ chain, cluster string }{{TLSChain, c.TLSCluster}, {HTTPChain, c.PlainCluster}}
+	if c.NoSNI {
+		// Only then does a listener name it; an unsubscribed route would never count as held on a reconnect.
+		chains = append(chains, struct{ chain, cluster string }{NoSNIChain, c.NoSNICluster})
+	}
+	for _, ch := range chains {
 		rc, err := routeConfig(RouteName(ch.chain), ch.cluster, plan)
 		if err != nil {
 			return nil, err

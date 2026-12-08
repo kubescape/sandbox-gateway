@@ -66,7 +66,9 @@ func main() {
 	tlsTimeout := flag.Duration("tls-connect-timeout", 5*time.Second, "bound on a downstream TLS handshake, the wait for its leaf included")
 	listenerFilter := flag.String("listener-filter", xds.ListenerFilterStock, "protocol detection on the redirect listener: stock (Envoy's tls_inspector and http_inspector, any Envoy image) or module (the gateway's sniff filter; needs the gateway's Envoy image)")
 	noSNICap := flag.Int("nosni-chain-cap", 64, "with -listener-filter=module: most destinations with a chain for ClientHellos with no SNI; 0 turns them off, so such a handshake fails")
-	noSNIIdle := flag.Duration("nosni-idle-after", 10*time.Minute, "release a no-SNI chain not asked for in this long; negative never releases")
+	noSNIIdle := flag.Duration("nosni-idle-after", 10*time.Minute, "release a no-SNI chain not asked for in this long; must be over -nosni-cache; negative never releases")
+	noSNIPerSource := flag.Int("nosni-chains-per-source", 0, "most no-SNI chains one pod address may add; 0 is a quarter of -nosni-chain-cap, at least 1")
+	noSNICache := flag.Duration("nosni-cache", 10*time.Second, "how long the sniff filter uses a confirmed no-SNI chain before asking again")
 	tlsCluster := flag.String("tls-cluster", "orig_dst_tls", "bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock")
 	issuerURL := flag.String("issuer-url", "", "base URL of the operator's intermediate signing endpoint, e.g. https://operator.kubescape.svc:8446")
 	issuerToken := flag.String("issuer-token", "/var/run/secrets/sandbox-gateway/token", "projected service-account token sent to the issuer; read on every request")
@@ -97,7 +99,16 @@ func main() {
 		Port: uint32(*port), HealthPort: uint32(*healthPort),
 		ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
 		TLSCluster: *tlsCluster, ListenerFilter: *listenerFilter, AccessLogFlushInterval: *accessLogFlush,
-		NoSNI: *listenerFilter == xds.ListenerFilterModule && *noSNICap > 0,
+		NoSNI: *listenerFilter == xds.ListenerFilterModule && *noSNICap > 0, NoSNICache: *noSNICache,
+	}
+	if listeners.NoSNI {
+		warning, err := nosni.CheckIdle(*noSNIIdle, *noSNICache, *accessLogFlush)
+		if err != nil {
+			fatal(log, "-nosni-idle-after", err)
+		}
+		if warning != "" {
+			log.Warn("-nosni-idle-after: "+warning, "nosni_idle_after", *noSNIIdle, "access_log_flush_interval", *accessLogFlush)
+		}
 	}
 	if _, err := listeners.Egress(nil, nil); err != nil {
 		fatal(log, "listener config", err)
@@ -195,7 +206,7 @@ func main() {
 		}
 	}
 	if listeners.NoSNI {
-		chains = nosni.New(nosni.Config{Cap: *noSNICap, IdleAfter: *noSNIIdle, CalloutTimeout: listeners.NoSNICalloutTimeout()}, nosni.Hooks{
+		chains = nosni.New(nosni.Config{Cap: *noSNICap, PerSource: *noSNIPerSource, IdleAfter: *noSNIIdle, CalloutTimeout: listeners.NoSNICalloutTimeout()}, nosni.Hooks{
 			Push: func(ctx context.Context) (uint64, error) {
 				if err := ctrl.Reconcile(ctx); err != nil {
 					return 0, err

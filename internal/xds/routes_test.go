@@ -61,7 +61,7 @@ var routeCases = []struct {
 func TestRoutesGolden(t *testing.T) {
 	got := map[string]json.RawMessage{}
 	for _, c := range routeCases {
-		rcs, err := Config{}.Routes(c.in)
+		rcs, err := Config{ListenerFilter: ListenerFilterModule, NoSNI: true}.Routes(c.in)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}

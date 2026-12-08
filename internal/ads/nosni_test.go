@@ -171,3 +171,33 @@ func TestAReconnectHoldingTheListenersAnswersTheWait(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNoSNILeavesTakeNoSNICapSlot(t *testing.T) {
+	chains := map[string]bool{"ip-172-30-0-30-p443.nosni.invalid": true, "ip-172-30-0-31-p443.nosni.invalid": true}
+	m, _ := newTestMinter(t, newClock(), MinterConfig{Cap: 1, NoSNIChain: func(n string) bool { return chains[n] }})
+	ctx := context.Background()
+	for n := range chains {
+		if _, err := m.Get(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two no-SNI leaves cached; the one SNI slot is still free.
+	if _, err := m.Get(ctx, "a.example.com"); err != nil {
+		t.Fatalf("an SNI name with only no-SNI leaves cached: %v", err)
+	}
+	if _, err := m.Get(ctx, "b.example.com"); !errors.Is(err, ErrOverCap) {
+		t.Fatalf("a second SNI name past a cap of 1: %v", err)
+	}
+	if c := m.Counts(); c.Cached != 3 {
+		t.Fatalf("counts %+v", c)
+	}
+	// Released no-SNI leaves do not free SNI slots they never held.
+	m.mu.Lock()
+	for n := range chains {
+		m.releaseLocked(n)
+	}
+	m.mu.Unlock()
+	if _, err := m.Get(ctx, "b.example.com"); !errors.Is(err, ErrOverCap) {
+		t.Fatalf("after releasing the no-SNI leaves: %v", err)
+	}
+}

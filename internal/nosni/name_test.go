@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The vectors modules/wire checks too: the filter and the node controller must make the same names.
@@ -79,13 +80,16 @@ func TestParseTakesOnlyTheCanonicalSpelling(t *testing.T) {
 
 func TestIsNameMatchesTheNamespaceInAnyCase(t *testing.T) {
 	for name, want := range map[string]bool{
-		"ip-1-2-3-4-p443.nosni.invalid": true,
-		"X.NoSNI.Invalid":               true,
-		"nosni.invalid":                 true,
-		"no-sni.refused.invalid":        false,
-		"xnosni.invalid":                false,
-		"nosni.invalid.example.com":     false,
-		"":                              false,
+		"ip-1-2-3-4-p443.nosni.invalid":  true,
+		"X.NoSNI.Invalid":                true,
+		"nosni.invalid":                  true,
+		"ip-1-2-3-4-p443.nosni.invalid.": true,
+		"X.NOSNI.INVALID.":               true,
+		"nosni.invalid.":                 true,
+		"no-sni.refused.invalid":         false,
+		"xnosni.invalid":                 false,
+		"nosni.invalid.example.com":      false,
+		"":                               false,
 	} {
 		if got := IsName(name); got != want {
 			t.Errorf("IsName(%q) = %v, want %v", name, got, want)
@@ -123,10 +127,14 @@ func TestParseRequest(t *testing.T) {
 		` {"destination":"10.0.0.1:80"} ` + "\n": "10.0.0.1:80",
 	}
 	for body, want := range good {
-		dst, err := ParseRequest([]byte(body))
-		if err != nil || dst.String() != want {
-			t.Errorf("ParseRequest(%s) = %v, %v; want %s", body, dst, err, want)
+		req, err := ParseRequest([]byte(body))
+		if err != nil || req.Destination.String() != want || req.Source.IsValid() || req.Timeout != 0 {
+			t.Errorf("ParseRequest(%s) = %+v, %v; want %s", body, req, err, want)
 		}
+	}
+	req, err := ParseRequest([]byte(`{"destination":"10.0.0.1:443","source":"::ffff:172.30.0.21","timeout_ms":500}`))
+	if err != nil || req.Source != netip.MustParseAddr("172.30.0.21") || req.Timeout != 500*time.Millisecond {
+		t.Errorf("with source and timeout: %+v, %v", req, err)
 	}
 	for _, body := range []string{
 		``, `{}`, `null`, `[]`, `{"destination":""}`,
@@ -136,7 +144,13 @@ func TestParseRequest(t *testing.T) {
 		`{"destination":"10.0.0.1:443","extra":1}`,
 		`{"destination":"10.0.0.1:443"}{"destination":"10.0.0.2:443"}`,
 		`{"destination":"10.0.0.1:443"} x`,
+		`{"destination":"10.0.0.1:443"}}`,
+		`{"destination":"10.0.0.1:443"}]`,
 		`{"destination":10}`,
+		`{"destination":"10.0.0.1:443","source":"pod-a"}`,
+		`{"destination":"10.0.0.1:443","source":"fe80::1%eth0"}`,
+		`{"destination":"10.0.0.1:443","timeout_ms":-1}`,
+		`{"destination":"10.0.0.1:443","timeout_ms":60001}`,
 	} {
 		if dst, err := ParseRequest([]byte(body)); err == nil {
 			t.Errorf("ParseRequest(%s) = %v, want an error", body, dst)
@@ -192,12 +206,12 @@ func FuzzParseRequest(f *testing.F) {
 	f.Add([]byte(`{"destination":"172.30.0.30:443"}`))
 	f.Add([]byte(`{"destination":"[2001:db8::1]:443"}`))
 	f.Fuzz(func(t *testing.T, body []byte) {
-		dst, err := ParseRequest(body)
+		req, err := ParseRequest(body)
 		if err != nil {
 			return
 		}
-		if !Usable(dst) {
-			t.Fatalf("ParseRequest(%q) = %v, which is not usable", body, dst)
+		if !Usable(req.Destination) || req.Timeout < 0 || req.Source.Is4In6() {
+			t.Fatalf("ParseRequest(%q) = %+v", body, req)
 		}
 	})
 }

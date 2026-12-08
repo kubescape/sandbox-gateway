@@ -359,6 +359,13 @@ func TestHandler(t *testing.T) {
 		t.Fatalf("not accepted in time: %d %s", code, body)
 	}
 	limited := New(Config{}, Hooks{Admit: func(context.Context) error { return errors.New("no token") }})
+	quota := New(Config{Cap: 4, PerSource: 1}, Hooks{})
+	quota.owned[netip.MustParseAddr("172.30.0.21")] = 1
+	rec0 := httptest.NewRecorder()
+	quota.ServeHTTP(rec0, httptest.NewRequest(http.MethodPost, Path, strings.NewReader(`{"destination":"10.0.0.1:443","source":"172.30.0.21"}`)))
+	if rec0.Code != http.StatusTooManyRequests {
+		t.Fatalf("over the quota: %d", rec0.Code)
+	}
 	rec := httptest.NewRecorder()
 	limited.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, Path, strings.NewReader(`{"destination":"10.0.0.1:443"}`)))
 	if rec.Code != http.StatusTooManyRequests {
@@ -389,5 +396,100 @@ func TestTheAccessLogKeepsABusyChain(t *testing.T) {
 	}
 	if !e.c.Has(name) {
 		t.Fatal("the touched chain was released")
+	}
+}
+
+func addFrom(t *testing.T, c *Chains, dst, src string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return c.AddFrom(ctx, ap(dst), netip.MustParseAddr(src))
+}
+
+func TestOnePodCannotFillTheCap(t *testing.T) {
+	e := newFakeEnvoy(Config{Cap: 8, AckTimeout: time.Second}) // PerSource defaults to 2
+	e.run(t)
+	for _, d := range []string{"10.0.0.1:443", "10.0.0.2:443"} {
+		if _, err := addFrom(t, e.c, d, "172.30.0.21"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := addFrom(t, e.c, "10.0.0.3:443", "172.30.0.21"); !errors.Is(err, ErrOverQuota) {
+		t.Fatalf("third chain from one pod: %v, want ErrOverQuota", err)
+	}
+	// Another pod adds its own, and reuses the first pod's chain without spending its quota.
+	for _, d := range []string{"10.0.0.1:443", "10.0.0.3:443", "10.0.0.4:443"} {
+		if _, err := addFrom(t, e.c, d, "172.30.0.22"); err != nil {
+			t.Fatalf("other pod, %s: %v", d, err)
+		}
+	}
+	if c := e.c.Counts(); c.RefusedQuota != 1 || c.PerSource != 2 || c.Chains != 4 {
+		t.Fatalf("counts %+v", c)
+	}
+	// A released chain gives its slot back.
+	e.c.mu.Lock()
+	for name, en := range e.c.entries {
+		if en.dst == ap("10.0.0.2:443") {
+			e.c.dropLocked(name, en)
+		}
+	}
+	e.c.mu.Unlock()
+	if _, err := addFrom(t, e.c, "10.0.0.5:443", "172.30.0.21"); err != nil {
+		t.Fatalf("after a release: %v", err)
+	}
+	// Negative control: with no source the quota does not apply.
+	if _, err := add(t, e.c, "10.0.0.6:443"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestACallerThatGoesAwayIsNotRateLimited(t *testing.T) {
+	e := newFakeEnvoy(Config{AckTimeout: time.Second})
+	e.c.hooks.Admit = func(ctx context.Context) error { <-ctx.Done(); return ErrRateLimited }
+	e.run(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := e.c.Add(ctx, ap("10.0.0.1:443")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Add = %v, want the caller's deadline", err)
+	}
+	if c := e.c.Counts(); c.RefusedRate != 0 || c.Chains != 0 {
+		t.Fatalf("counts %+v", c)
+	}
+}
+
+func TestTheAnswerComesBeforeTheFilterGivesUp(t *testing.T) {
+	for _, tc := range []struct {
+		callout, filter, want time.Duration
+	}{
+		{750 * time.Millisecond, 0, 675 * time.Millisecond},
+		{750 * time.Millisecond, 300 * time.Millisecond, 270 * time.Millisecond},
+		{750 * time.Millisecond, time.Second, 675 * time.Millisecond},
+		{30 * time.Millisecond, 0, 27 * time.Millisecond},
+	} {
+		c := New(Config{CalloutTimeout: tc.callout}, Hooks{})
+		if got := c.deadline(tc.filter); got != tc.want {
+			t.Errorf("callout %v, filter %v: deadline %v, want %v", tc.callout, tc.filter, got, tc.want)
+		}
+		if c.cfg.AckTimeout+c.cfg.Coalesce >= c.deadline(0) {
+			t.Errorf("callout %v: ack %v + coalesce %v not under the deadline %v", tc.callout, c.cfg.AckTimeout, c.cfg.Coalesce, c.deadline(0))
+		}
+	}
+}
+
+func TestCheckIdle(t *testing.T) {
+	for _, tc := range []struct {
+		idle, cache, flush time.Duration
+		err, warn          bool
+	}{
+		{10 * time.Minute, 10 * time.Second, time.Minute, false, false},
+		{10 * time.Second, 10 * time.Second, time.Second, true, false},
+		{5 * time.Second, 10 * time.Second, time.Second, true, false},
+		{time.Minute, 10 * time.Second, 30 * time.Second, false, true},
+		{-1, 10 * time.Second, time.Hour, false, false},
+	} {
+		warn, err := CheckIdle(tc.idle, tc.cache, tc.flush)
+		if (err != nil) != tc.err || (warn != "") != tc.warn {
+			t.Errorf("%+v: warning %q, error %v", tc, warn, err)
+		}
 	}
 }

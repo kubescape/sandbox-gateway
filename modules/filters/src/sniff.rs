@@ -130,6 +130,8 @@ pub struct NoSni {
     pub timeout_ms: u64,
     /// How long a chain the node controller confirmed is used without asking again.
     pub cache_ms: u64,
+    /// How long a pod's connections to a destination are closed at once after the cap refused it.
+    pub refused_ms: u64,
 }
 
 impl Settings {
@@ -152,6 +154,12 @@ impl Settings {
             if n.cache_ms > 3_600_000 {
                 return Err(format!("nosni.cache_ms {} is over an hour", n.cache_ms));
             }
+            if n.refused_ms > 60_000 {
+                return Err(format!(
+                    "nosni.refused_ms {} is over a minute",
+                    n.refused_ms
+                ));
+            }
         }
         Ok(s)
     }
@@ -161,8 +169,17 @@ impl Settings {
 pub struct Config {
     counters: Counters,
     nosni: Option<Arc<NoSni>>,
-    // Timeouts on a partial ClientHello, counted when the filter drops and flushed on the next accept.
-    tls_timeouts: Arc<AtomicU64>,
+    // Counted when a filter drops, flushed on the next accept: Envoy gives no callback for its own timeout.
+    late: Arc<Late>,
+}
+
+/// Outcomes known only when a filter drops.
+#[derive(Default)]
+pub(crate) struct Late {
+    // A partial ClientHello the listener filter timeout cut.
+    tls_timeouts: AtomicU64,
+    // A held no-SNI connection that ended before the node controller answered.
+    nosni_dropped: AtomicU64,
 }
 
 impl Config {
@@ -190,7 +207,7 @@ impl Config {
                 nosni_callout_ms,
             },
             nosni: settings.nosni.map(Arc::new),
-            tls_timeouts: Arc::default(),
+            late: Arc::default(),
         })
     }
 }
@@ -200,7 +217,7 @@ impl<ELF: EnvoyListenerFilter> ListenerFilterConfig<ELF> for Config {
         // A panic closes this socket only; the SDK's own guard would leave it to the timeout.
         Box::new(CatchUnwind::new(Sniff::new(
             self.counters,
-            self.tls_timeouts.clone(),
+            self.late.clone(),
             self.nosni.clone(),
         )))
     }
@@ -213,6 +230,9 @@ pub(crate) struct Chains {
 
 /// The process-wide set: a listener update makes a new Config, and the chains outlive it.
 pub(crate) static CHAINS: LazyLock<Chains> = LazyLock::new(Chains::new);
+
+/// Pod and destination pairs the cap just refused, keyed "source name", so a pod over its share stops calling out.
+pub(crate) static REFUSED: LazyLock<Chains> = LazyLock::new(Chains::new);
 
 impl Chains {
     fn new() -> Self {
@@ -252,15 +272,26 @@ impl Chains {
 /// A callout in flight for the made-up server name of this connection's destination.
 struct Pending {
     name: String,
+    refused_key: String,
     started: Instant,
     cache: Duration,
+    refused: Duration,
+}
+
+/// The body of the node controller's 200.
+#[derive(Deserialize)]
+struct Answer {
+    #[serde(rename = "serverName")]
+    server_name: String,
 }
 
 /// One accepted connection.
 struct Sniff {
     counters: Counters,
-    tls_timeouts: Arc<AtomicU64>,
+    late: Arc<Late>,
     nosni: Option<Arc<NoSni>>,
+    // When Envoy accepted the socket: the listener filter timeout runs from here.
+    accepted: Option<Instant>,
     tls_marked: bool,
     // A verdict was reached or the client closed; Envoy has no callback for its own timeout.
     done: bool,
@@ -269,11 +300,12 @@ struct Sniff {
 }
 
 impl Sniff {
-    fn new(counters: Counters, tls_timeouts: Arc<AtomicU64>, nosni: Option<Arc<NoSni>>) -> Self {
+    fn new(counters: Counters, late: Arc<Late>, nosni: Option<Arc<NoSni>>) -> Self {
         Self {
             counters,
-            tls_timeouts,
+            late,
             nosni,
+            accepted: None,
             tls_marked: false,
             done: false,
             pending: None,
@@ -302,26 +334,54 @@ impl Sniff {
             let _ = envoy.increment_counter(self.counters.nosni, 1);
             return Status::Continue;
         }
-        let body = format!(r#"{{"destination":"{}"}}"#, SocketAddr::new(ip, port));
+        let source = envoy
+            .get_remote_address()
+            .and_then(|(addr, _)| nosni::source(&addr));
+        let refused_key = format!(
+            "{} {name}",
+            source.map(|s| s.to_string()).unwrap_or_default()
+        );
+        if REFUSED.fresh(&refused_key, now) {
+            self.refuse(envoy);
+            return Status::StopIteration;
+        }
+        // The budget runs from accept: the ClientHello may have come late.
+        let waited = self.accepted.map_or(0, |a| {
+            u64::try_from(now.saturating_duration_since(a).as_millis()).unwrap_or(u64::MAX)
+        });
+        let timeout_ms = cfg.timeout_ms.saturating_sub(waited);
+        if timeout_ms == 0 {
+            self.refuse(envoy);
+            return Status::StopIteration;
+        }
+        let source_field = source.map_or(String::new(), |s| format!(r#","source":"{s}""#));
+        let body = format!(
+            r#"{{"destination":"{}"{source_field},"timeout_ms":{timeout_ms}}}"#,
+            SocketAddr::new(ip, port)
+        );
         let headers = vec![
             (":method", b"POST".as_slice()),
             (":path", NOSNI_PATH.as_bytes()),
             (":authority", b"node-controller".as_slice()),
             ("content-type", b"application/json".as_slice()),
         ];
+        // Set first: an answer delivered inside send_http_callout must find it.
+        self.pending = Some(Pending {
+            name,
+            refused_key,
+            started: now,
+            cache: Duration::from_millis(cfg.cache_ms),
+            refused: Duration::from_millis(cfg.refused_ms),
+        });
         let (init, _) =
-            envoy.send_http_callout(&cfg.cluster, headers, Some(body.as_bytes()), cfg.timeout_ms);
+            envoy.send_http_callout(&cfg.cluster, headers, Some(body.as_bytes()), timeout_ms);
         if init != CalloutInit::Success {
+            self.pending = None;
             envoy_log_debug!("sniff: no-SNI callout not sent: {}", init as i32);
             self.refuse(envoy);
             return Status::StopIteration;
         }
         let _ = envoy.increment_counter(self.counters.nosni_callout, 1);
-        self.pending = Some(Pending {
-            name,
-            started: now,
-            cache: Duration::from_millis(cfg.cache_ms),
-        });
         Status::StopIteration
     }
 
@@ -331,6 +391,7 @@ impl Sniff {
         envoy: &mut ELF,
         result: CalloutResult,
         headers: &[(EnvoyBuffer, EnvoyBuffer)],
+        body: &[EnvoyBuffer],
     ) {
         let Some(p) = self.pending.take() else {
             return;
@@ -344,11 +405,24 @@ impl Sniff {
         }
         let ms = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let _ = envoy.record_histogram_value(self.counters.nosni_callout_ms, ms);
-        let ok = result == CalloutResult::Success
-            && headers
+        let status = |code: &[u8]| {
+            result == CalloutResult::Success
+                && headers
+                    .iter()
+                    .any(|(k, v)| k.as_slice() == b":status" && v.as_slice() == code)
+        };
+        // The 200 must name this connection's chain: a misrouted answer is a refusal.
+        let named = || {
+            let raw: Vec<u8> = body
                 .iter()
-                .any(|(k, v)| k.as_slice() == b":status" && v.as_slice() == b"200");
-        if !ok {
+                .flat_map(|b| b.as_slice().iter().copied())
+                .collect();
+            serde_json::from_slice::<Answer>(&raw).is_ok_and(|a| a.server_name == p.name)
+        };
+        if !(status(b"200") && named()) {
+            if status(b"429") {
+                REFUSED.confirm(&p.refused_key, Instant::now(), p.refused);
+            }
             self.refuse(envoy);
             envoy.continue_filter_chain(false);
             return;
@@ -364,7 +438,11 @@ impl Drop for Sniff {
     fn drop(&mut self) {
         // Marked tls with no verdict: the timeout sent it to the TLS chain without a server name.
         if self.tls_marked && !self.done {
-            self.tls_timeouts.fetch_add(1, Ordering::Relaxed);
+            self.late.tls_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        // Held and never answered: the client left, or Envoy's timeout sent it on unnamed.
+        if self.pending.is_some() {
+            self.late.nosni_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -376,9 +454,14 @@ fn known_server_first<ELF: EnvoyListenerFilter>(_envoy: &ELF) -> bool {
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for Sniff {
     fn on_accept(&mut self, envoy: &mut ELF) -> Status {
-        let timeouts = self.tls_timeouts.swap(0, Ordering::Relaxed);
+        self.accepted = Some(Instant::now());
+        let timeouts = self.late.tls_timeouts.swap(0, Ordering::Relaxed);
         if timeouts > 0 {
             let _ = envoy.increment_counter(self.counters.tls_timeout, timeouts);
+        }
+        let dropped = self.late.nosni_dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            let _ = envoy.increment_counter(self.counters.nosni_refused, dropped);
         }
         if known_server_first(envoy) {
             self.done = true;
@@ -472,11 +555,11 @@ impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for Sniff {
         _callout_id: u64,
         result: CalloutResult,
         headers: Vec<(EnvoyBuffer, EnvoyBuffer)>,
-        _body: Vec<EnvoyBuffer>,
+        body: Vec<EnvoyBuffer>,
     ) {
         // CatchUnwind would close the socket but leave it to the listener timeout; this also releases it.
         let done = catch_unwind(AssertUnwindSafe(|| {
-            self.callout_done(envoy, result, &headers)
+            self.callout_done(envoy, result, &headers, &body)
         }));
         if done.is_err() {
             envoy_log_error!("sniff: panic in the no-SNI callout answer");

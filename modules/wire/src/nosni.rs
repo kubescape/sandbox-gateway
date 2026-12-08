@@ -24,11 +24,17 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Whether a server name is in the made-up namespace, in any case.
+/// Whether a server name is in the made-up namespace, in any case and with or without a trailing dot.
 pub fn is_server_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
     let tail = |n: usize| name.len().checked_sub(n).and_then(|i| name.get(i..));
     let ends = |s: &str| tail(s.len()).is_some_and(|t| t.eq_ignore_ascii_case(s));
     name.eq_ignore_ascii_case(SUFFIX.trim_start_matches('.')) || ends(SUFFIX)
+}
+
+/// A connection's source address, IPv4-mapped addresses as IPv4.
+pub fn source(address: &str) -> Option<IpAddr> {
+    address.parse().ok().map(canonical)
 }
 
 /// The destination an Envoy address string and port name, if it is one a chain can be made for.
@@ -117,6 +123,9 @@ mod tests {
         assert!(is_server_name("ip-1-2-3-4-p443.NoSNI.Invalid"));
         assert!(is_server_name("nosni.invalid"));
         assert!(is_server_name("anything.nosni.invalid"));
+        assert!(is_server_name("ip-1-2-3-4-p443.nosni.invalid."));
+        assert!(is_server_name("NOSNI.INVALID."));
+        assert!(!is_server_name("nosni.invalid.."));
         assert!(!is_server_name("nosni.invalid.example.com"));
         assert!(!is_server_name("xnosni.invalid"));
         assert!(!is_server_name("refused.invalid"));

@@ -191,8 +191,7 @@ func (s *Server) ListenerSeq() uint64 {
 	return s.kinds[ListenerTypeURL].seq
 }
 
-// WaitListenersAcked returns once an Envoy accepted the listener version numbered seq or a later
-// one. It fails when such a version was refused, or when ctx ends first.
+// WaitListenersAcked returns once an Envoy (any of them) accepted listener version seq or a later one, and fails on a refusal or ctx.
 func (s *Server) WaitListenersAcked(ctx context.Context, seq uint64) error {
 	if seq == 0 {
 		return errors.New("ads: no listener version to wait for")

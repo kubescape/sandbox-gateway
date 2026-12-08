@@ -1,15 +1,4 @@
-// Package nosni gives a TLS connection with no SNI a chain of its own.
-//
-// Envoy's on-demand certificate picks a leaf by SNI, so a ClientHello with
-// none has nothing to pick by. The module's sniff listener filter names such a
-// connection after its original destination, in a namespace no SNI can reach
-// (Name), and asks the node controller for a chain matching that name
-// (POST /v1/nosni-chains). The node controller adds the chain over LDS, waits
-// for Envoy to accept it, and answers; the held connection then matches the new
-// chain, whose leaf carries an IP SAN for the destination.
-//
-// Chains holds those chains: a cap, the node's mint rate limit for new ones,
-// coalesced pushes (each push re-sends the whole listener), and idle release.
+// Package nosni gives each original destination of TLS with no SNI its own chain (docs/features/node-controller.md, "No SNI").
 package nosni
 
 import (
@@ -22,8 +11,7 @@ import (
 // Suffix ends every made-up name. The SNI path never mints a name under .invalid.
 const Suffix = ".nosni.invalid"
 
-// Name is the made-up server name of a destination: ip-a-b-c-d-pPORT.nosni.invalid,
-// or ip6-<RFC 5952 address, ':' as '-'>-pPORT.nosni.invalid. modules/wire makes the same names.
+// Name is a destination's made-up server name, the same as modules/wire's: ip-a-b-c-d-pPORT or ip6-<address, ':' as '-'>-pPORT, then Suffix.
 func Name(dst netip.AddrPort) string {
 	a := dst.Addr().Unmap().WithZone("")
 	if a.Is4() {
@@ -33,9 +21,9 @@ func Name(dst netip.AddrPort) string {
 	return "ip6-" + strings.ReplaceAll(a.String(), ":", "-") + "-p" + strconv.Itoa(int(dst.Port())) + Suffix
 }
 
-// IsName reports whether a server name is in the made-up namespace, in any case.
+// IsName reports whether a server name is in the made-up namespace, in any case and with or without a trailing dot.
 func IsName(name string) bool {
-	n := strings.ToLower(name)
+	n := strings.ToLower(strings.TrimSuffix(name, "."))
 	return n == Suffix[1:] || strings.HasSuffix(n, Suffix)
 }
 

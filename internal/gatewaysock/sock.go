@@ -1,13 +1,6 @@
-// Package gatewaysock is the node controller's HTTP interface on its unix
-// socket.
+// Package gatewaysock serves the node controller's socket: GET /healthz/certs (routed by Envoy's health listener) and POST /v1/nosni-chains (Envoy's sniff filter only).
 //
-//	GET  /healthz/certs     whether the node can decrypt, and until when
-//	POST /v1/nosni-chains   a chain for a destination's ClientHellos with no SNI (package nosni)
-//
-// node-agent does not read it from this socket: Envoy's health listener
-// routes its /healthz/certs path here. Only Envoy's sniff filter posts to
-// /v1/nosni-chains; the health listener routes no other path here, so pods
-// cannot reach it.
+// Nothing here is authenticated: on -gateway-socket host:port anyone who reaches it could have chains and leaves minted.
 package gatewaysock
 
 import (

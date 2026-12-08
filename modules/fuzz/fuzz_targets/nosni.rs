@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use wire::nosni::{SUFFIX, destination, is_server_name, server_name};
+use wire::nosni::{SUFFIX, destination, is_server_name, server_name, source};
 
 /// A made-up name is a lowercase DNS name in the namespace, whatever the address.
 fn check_name(ip: IpAddr, port: u16) {
@@ -34,6 +34,10 @@ fuzz_target!(|data: &[u8]| {
             check_name(ip, p);
         }
         let _ = is_server_name(addr);
+        // A source is never left in its IPv4-mapped form.
+        if let Some(IpAddr::V6(v6)) = source(addr) {
+            assert!(v6.to_ipv4_mapped().is_none(), "{v6}");
+        }
     }
     // Any address and port: the name is well formed, and only an IPv4 address or one mapped to it uses the IPv4 form.
     let p = (port & 0xffff) as u16;

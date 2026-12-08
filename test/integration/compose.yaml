@@ -38,8 +38,8 @@ services:
               "--tls-connect-timeout", "${NC_TLS_CONNECT_TIMEOUT:-3s}",
               # LISTENER_FILTER=stock runs Envoy's own inspectors instead of the module.
               "--listener-filter=${LISTENER_FILTER:-module}",
-              # Two no-SNI destinations (module only), so the third shows the cap.
-              "--nosni-chain-cap", "2",
+              # Two no-SNI destinations (module only), so the third shows the cap; NC_NOSNI_* shorten idle release for run.sh.
+              "--nosni-chain-cap", "2", "--nosni-idle-after", "${NC_NOSNI_IDLE:-10m}", "--nosni-cache", "${NC_NOSNI_CACHE:-10s}",
               "--debug-addr", "0.0.0.0:9101"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
@@ -85,8 +85,8 @@ services:
       upstream-cert: { condition: service_completed_successfully }
     # A fixed address: the "original destination" the test's connection table records,
     # :443 (TLS) for it-pod and :8080 (plain HTTP) for other-pod. Plain HTTP and L4
-    # connections must land here. Its TLS leaf has an IP SAN for this address, from a CA
-    # Envoy's upstream trust holds, as a real upstream's would.
+    # connections must land here.
+    # Its TLS leaf has an IP SAN for this address, from a CA Envoy trusts, as a real upstream's would.
     command: ["mock-anthropic", "--listen", ":8080", "--tls-listen", ":443",
               "--tls-cert", "/upstream/tls.crt", "--tls-key", "/upstream/tls.key"]
     volumes:
@@ -95,8 +95,7 @@ services:
       default:
         ipv4_address: 172.30.0.30
 
-  # Writes the mock's TLS leaf and the CA it chains to. Envoy trusts that CA in place of the
-  # system bundle, so the no-SNI chains' upstream check runs against the mock.
+  # Writes the mock's TLS leaf and its CA, which Envoy trusts in place of the system bundle.
   upstream-cert:
     image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
     user: "0:0"
@@ -213,8 +212,7 @@ services:
       default:
         ipv4_address: 172.30.0.23
 
-  # Two more pods whose connections go to other ports of the mock: no-SNI destinations of
-  # their own, for the chain add and the cap.
+  # Two more pods, to two more mock ports: no-SNI destinations for the chain add and the cap.
   client-nosni-a:
     <<: *client
     networks:

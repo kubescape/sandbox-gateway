@@ -107,24 +107,22 @@ type Config struct {
 	// ListenerFilter detects the protocol: ListenerFilterStock (default) or
 	// ListenerFilterModule.
 	ListenerFilter string
-	// NoSNI gives a ClientHello with no SNI a chain per destination (package nosni). It needs
-	// ListenerFilterModule; without it such a handshake fails.
+	// NoSNI gives a ClientHello with no SNI a chain per destination (package nosni); it needs ListenerFilterModule.
 	NoSNI bool
-	// NoSNICache is how long the sniff filter uses a chain the node controller confirmed
-	// before asking again. It must stay well under the chains' idle release. Default 10s.
+	// NoSNICache is how long the sniff filter uses a confirmed chain without asking again; keep it under the idle release. Default 10s.
 	NoSNICache time.Duration
+	// NoSNIRefusedCache is how long the filter closes a pod's connections to a destination the cap refused it. Default 2s.
+	NoSNIRefusedCache time.Duration
 	// AccessLogFlushInterval is how often a long HTTP stream is logged before it ends; at least 1ms. Default 1m.
 	AccessLogFlushInterval time.Duration
-	// Clusters defined in Envoy's bootstrap. NoSNICluster is the no-SNI chains' upstream: the
-	// real TLS one even in test stacks, since its certificate check is what verifies a named Host.
+	// Clusters defined in Envoy's bootstrap; NoSNICluster stays the real TLS one in test stacks, since its certificate check verifies a named Host.
 	ExtProcCluster, TLSCluster, PlainCluster, NoSNICluster string
 	ProcessorHealthCluster, NodeControllerCluster          string
 	// AccessLogCluster is the node controller's access log service.
 	AccessLogCluster string
 }
 
-// NoSNICalloutTimeout bounds the sniff filter's ask for a chain: under the listener filter
-// timeout, so the filter closes a refused connection before Envoy sends it on unnamed.
+// NoSNICalloutTimeout is the sniff filter's budget from accept to the answer: under the listener filter timeout, so the filter decides.
 func (c Config) NoSNICalloutTimeout() time.Duration {
 	return c.withDefaults().ListenerFilterTimeout * 3 / 4
 }
@@ -147,6 +145,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.NoSNICache <= 0 {
 		c.NoSNICache = 10 * time.Second
+	}
+	if c.NoSNIRefusedCache <= 0 {
+		c.NoSNIRefusedCache = 2 * time.Second
 	}
 	if c.AccessLogFlushInterval <= 0 {
 		c.AccessLogFlushInterval = time.Minute
@@ -172,10 +173,7 @@ func StatPrefix(chain string) string { return "egress_" + chain }
 // clusterName is what a cluster flag may hold.
 var clusterName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-// Egress builds the redirect listener. Only connections from sources reach a
-// chain; any other source is reset. Each of noSNI, which needs c.NoSNI, gets a
-// chain of its own. The same input always gives an equal listener, so an
-// unchanged node pushes nothing.
+// Egress builds the redirect listener: only sources reach a chain, each of noSNI gets its own, and equal input gives an equal listener.
 func (c Config) Egress(sources []netip.Addr, noSNI []netip.AddrPort) (*listenerv3.Listener, error) {
 	c = c.withDefaults()
 	if err := c.checkClusters(); err != nil {
@@ -210,8 +208,7 @@ func (c Config) Egress(sources []netip.Addr, noSNI []netip.AddrPort) (*listenerv
 		if err != nil {
 			return nil, err
 		}
-		// The first chain keeps Envoy subscribed to egress_nosni, so adding a real one needs no warming
-		// and is live once Envoy ACKs it. Only the bare suffix reaches it, which no connection carries.
+		// The warm chain keeps egress_nosni subscribed, so a new chain needs no warming and is live at the ACK.
 		names := []string{noSNIWarmName}
 		for _, dst := range noSNI {
 			names = append(names, nosni.Name(dst))
@@ -305,16 +302,27 @@ func noSNIChainName(serverName string) string {
 	return NoSNIChain + "-" + label
 }
 
-// sniffConfig is the sniff filter's settings (modules/filters/src/sniff.rs): where to ask for a chain.
+// sniffConfig is the sniff filter's settings, checked against the bounds modules/filters/src/sniff.rs takes.
 func (c Config) sniffConfig() (*anypb.Any, error) {
 	type noSNI struct {
 		Cluster   string `json:"cluster"`
 		TimeoutMs int64  `json:"timeout_ms"`
 		CacheMs   int64  `json:"cache_ms"`
+		RefusedMs int64  `json:"refused_ms"`
+	}
+	n := noSNI{c.NodeControllerCluster, c.NoSNICalloutTimeout().Milliseconds(), c.NoSNICache.Milliseconds(), c.NoSNIRefusedCache.Milliseconds()}
+	if n.TimeoutMs < 1 || n.TimeoutMs > 60_000 {
+		return nil, fmt.Errorf("xds: no-SNI callout timeout %dms (3/4 of the listener filter timeout) is not 1ms to 60s", n.TimeoutMs)
+	}
+	if n.CacheMs > 3_600_000 {
+		return nil, fmt.Errorf("xds: no-SNI cache %v is over an hour", c.NoSNICache)
+	}
+	if n.RefusedMs > 60_000 {
+		return nil, fmt.Errorf("xds: no-SNI refused cache %v is over a minute", c.NoSNIRefusedCache)
 	}
 	js, err := json.Marshal(struct {
 		NoSNI noSNI `json:"nosni"`
-	}{noSNI{c.NodeControllerCluster, c.NoSNICalloutTimeout().Milliseconds(), c.NoSNICache.Milliseconds()}})
+	}{n})
 	if err != nil {
 		return nil, err
 	}
@@ -438,9 +446,7 @@ func chainAction(chain string) (*matcherv3.Matcher_OnMatch, error) {
 	}}, nil
 }
 
-// sourceMatcher builds the tree: the source must be one of sources, then
-// TLS goes to the TLS chain, HTTP to the HTTP chain and the rest to L4. A TLS
-// connection whose server name is in noSNI goes to that chain instead.
+// sourceMatcher builds the tree: source, then TLS (a server name in noSNI to its own chain), HTTP, and the rest to L4.
 func sourceMatcher(sources []netip.Addr, noSNI map[string]*matcherv3.Matcher_OnMatch) (*matcherv3.Matcher, error) {
 	source, err := input("source-ip", &networkinputsv3.SourceIPInput{})
 	if err != nil {

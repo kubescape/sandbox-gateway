@@ -131,16 +131,7 @@ func (c *hostCache) run(host string, f *flight) {
 	c.entries[host] = c.lru.PushFront(e)
 }
 
-// hostUnverified reports whether Host cannot be tied to the connection. On
-// the TLS chain Host must equal the SNI. On a no-SNI chain (a made-up
-// nosni name) Host must be the original destination's IP, or, with
-// noSNINamedHost, may be a name the upstream certificate is checked against.
-// On the plain HTTP chain the original destination must be among the
-// addresses Host resolves to; an IP Host must equal it. Toward a private
-// destination, a single label depends on the pod's namespace and stays
-// unverified; name.ns and name.ns.svc are also tried in their
-// cluster-qualified form. With neither an SNI nor a destination there is
-// nothing to check.
+// hostUnverified reports whether Host cannot be tied to the connection (rules in docs/features/processor.md, "Rule evaluator").
 func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destination string) bool {
 	host := hostOnly(authority)
 	if nosni.IsName(sni) {

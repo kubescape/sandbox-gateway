@@ -59,9 +59,7 @@ type MinterConfig struct {
 	// ReadmitWithin lets a name released as idle this long ago come back
 	// without a rate-limit token. Default 24h.
 	ReadmitWithin time.Duration
-	// NoSNIChain reports whether a made-up no-SNI name (nosni.Name) has a chain. Only such a
-	// name is minted under nosni.Suffix, with an IP SAN, and it takes no token or cap slot: its
-	// chain took those. Nil refuses every one.
+	// NoSNIChain reports whether a made-up no-SNI name has a chain; only then is it minted, outside the rate limit and Cap. Nil refuses all.
 	NoSNIChain func(name string) bool
 	Now        func() time.Time
 	// Sleep waits d or until ctx ends. Tests replace it.
@@ -141,6 +139,7 @@ type Minter struct {
 	lower    map[string][]string  // lower-cased name -> the cached spellings of it
 	pending  map[string]chan struct{}
 	inFlight int // new names holding a cap slot while they wait or mint
+	uncapped int // cached no-SNI names, which Cap does not count
 	// released holds names released as idle, oldest first, at most Cap.
 	released     map[string]time.Time
 	releaseOrder []string
@@ -270,7 +269,7 @@ func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, e
 				return ca.Leaf{}, ctx.Err()
 			}
 		}
-		if capped && len(m.names)+m.inFlight >= m.cfg.Cap {
+		if capped && len(m.names)-m.uncapped+m.inFlight >= m.cfg.Cap {
 			m.mu.Unlock()
 			m.refusedOverCap.Add(1)
 			return ca.Leaf{}, ErrOverCap
@@ -282,14 +281,15 @@ func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, e
 		}
 		done := make(chan struct{})
 		m.pending[name] = done
-		m.inFlight++
+		if capped {
+			m.inFlight++
+		}
 		m.mu.Unlock()
-		return m.mint(ctx, name, limited, done)
+		return m.mint(ctx, name, limited, capped, done)
 	}
 }
 
-// Admit takes a token from the mint rate limit for a new no-SNI chain, waiting as Get would,
-// but never past ctx's deadline.
+// Admit takes a token from the mint rate limit for a new no-SNI chain, waiting as Get would but never past ctx's deadline.
 func (m *Minter) Admit(ctx context.Context) error {
 	return m.take(ctx)
 }
@@ -318,12 +318,17 @@ func (m *Minter) take(ctx context.Context) error {
 	return nil
 }
 
-func (m *Minter) mint(ctx context.Context, name string, limited bool, done chan struct{}) (leaf ca.Leaf, err error) {
+func (m *Minter) mint(ctx context.Context, name string, limited, capped bool, done chan struct{}) (leaf ca.Leaf, err error) {
 	cached := false
 	defer func() {
 		m.mu.Lock()
-		m.inFlight--
+		if capped {
+			m.inFlight--
+		}
 		delete(m.pending, name)
+		if cached && !capped {
+			m.uncapped++
+		}
 		if cached {
 			m.names[name] = m.cfg.Now()
 			lc := strings.ToLower(name)
@@ -462,6 +467,9 @@ func (m *Minter) recentlyReleasedLocked(name string) bool {
 
 func (m *Minter) releaseLocked(name string) {
 	delete(m.names, name)
+	if nosni.IsName(name) {
+		m.uncapped--
+	}
 	m.releasedN.Add(1)
 	lc := strings.ToLower(name)
 	m.lower[lc] = slices.DeleteFunc(m.lower[lc], func(n string) bool { return n == name })

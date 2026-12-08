@@ -1,13 +1,4 @@
-// Command tlshold opens TLS connections through the gateway, keeps them open
-// and idle for a while, then sends a request on each. It prints one line per
-// connection: "alive <status> <leaf serial> <leaf names>" when the connection
-// still answered, "dead <error>" when it did not. The names are the leaf's
-// DNS SANs then its IP SANs. It sends -host as the SNI exactly as given:
-// net/http would lowercase it. An IP literal as -host sends no SNI, and the
-// leaf is checked against the IP.
-//
-// The integration test uses it to keep filter chains busy while the
-// listener is updated: a connection that Envoy drained answers nothing.
+// Command tlshold holds TLS connections open through the gateway, then requests on each: "alive <status> <serial> <DNS,IP SANs>" or "dead <error>".
 package main
 
 import (
