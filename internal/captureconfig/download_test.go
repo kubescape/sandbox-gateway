@@ -328,21 +328,44 @@ func TestErrorsHideTheQuery(t *testing.T) {
 }
 
 func TestPollerRetriesBeforeTheFirstSuccess(t *testing.T) {
-	e := newEndpoint(t)
-	p := newPoller(t, e)
-	p.Interval, p.Retry = time.Hour, 5*time.Millisecond
-	e.answer(500, ``, 0)
+	var calls atomic.Int64
+	idle := make(chan time.Duration)
+	p := &Poller{
+		Path:     filepath.Join(t.TempDir(), "capture-config.json"),
+		Log:      slog.New(slog.DiscardHandler),
+		Interval: time.Hour, Retry: time.Millisecond,
+		Fetch: func(context.Context) ([]byte, error) {
+			if calls.Add(1) <= 3 {
+				return nil, errors.New("down")
+			}
+			return []byte(goodDoc), nil
+		},
+		// Retry waits return at once; the first wait of a full interval means Run is idle.
+		sleep: func(ctx context.Context, d time.Duration) bool {
+			if d < time.Hour {
+				return true
+			}
+			select {
+			case idle <- d:
+			case <-ctx.Done():
+			}
+			<-ctx.Done()
+			return false
+		},
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go p.Run(ctx)
-	waitFor(t, func() bool { return p.Stats()["failures"].(int64) >= 3 })
-	e.answer(200, goodDoc, 0)
-	waitFor(t, func() bool { return p.Stats()["applied"].(int64) == 1 })
-	// After a success it waits the interval: no more fetches.
-	n := p.Stats()["fetches"].(int64)
-	time.Sleep(100 * time.Millisecond)
-	if got := p.Stats()["fetches"].(int64); got != n {
-		t.Fatalf("%d fetches after the first success, want none within the interval", got-n)
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	select {
+	case <-idle:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run never settled on the interval")
+	}
+	cancel()
+	<-done
+	// Three failures, one success, and no fetch after it.
+	if s := p.Stats(); s["fetches"].(int64) != 4 || s["failures"].(int64) != 3 || s["applied"].(int64) != 1 {
+		t.Fatalf("stats %v", s)
 	}
 }
 
