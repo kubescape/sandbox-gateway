@@ -247,3 +247,41 @@ func TestALeafCappedAtTheIntermediatesExpiryIsNotReminted(t *testing.T) {
 		t.Fatal("a leaf capped at the intermediate's expiry was minted again")
 	}
 }
+
+func TestANoSNINameGetsItsDestinationsIPSAN(t *testing.T) {
+	a := NewAuthority(time.Hour, nil)
+	issuer, err := NewSelfSigned(a, nil, nil, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := issuer.Issue(); err != nil {
+		t.Fatal(err)
+	}
+	for name, ip := range map[string]string{
+		"ip-172-30-0-30-p443.nosni.invalid":  "172.30.0.30",
+		"ip6-2001-db8--1-p443.nosni.invalid": "2001:db8::1",
+	} {
+		l, err := a.Leaf(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := pem.Decode(l.CertPEM)
+		c, err := x509.ParseCertificate(b.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c.IPAddresses) != 1 || c.IPAddresses[0].String() != ip || len(c.DNSNames) != 0 || c.Subject.CommonName != name {
+			t.Fatalf("%s: IP SANs %v, DNS SANs %v, CN %q", name, c.IPAddresses, c.DNSNames, c.Subject.CommonName)
+		}
+	}
+	// Negative control: a name in the namespace that is not a made-up one gets a DNS SAN, as any name would.
+	l, err := a.Leaf("x.nosni.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := pem.Decode(l.CertPEM)
+	c, _ := x509.ParseCertificate(b.Bytes)
+	if len(c.IPAddresses) != 0 || len(c.DNSNames) != 1 {
+		t.Fatalf("x.nosni.invalid: IP SANs %v, DNS SANs %v", c.IPAddresses, c.DNSNames)
+	}
+}

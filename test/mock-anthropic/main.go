@@ -22,8 +22,19 @@ func main() {
 	delay := flag.Duration("chunk-delay", 20*time.Millisecond, "delay between text deltas")
 	words := flag.Int("words", 40, "text deltas per response")
 	tlsAddr := flag.String("tls-listen", ":8443", "Q5: a TLS listener with its own self-signed leaf (CN mock-internal), standing in for an in-cluster :443 service")
+	tlsCert := flag.String("tls-cert", "", "serve -tls-listen with this certificate (PEM) instead of a self-signed one")
+	tlsKey := flag.String("tls-key", "", "the key of -tls-cert (PEM)")
+	writeCert := flag.String("write-upstream-cert", "", "write a CA and a leaf for mock-internal and -upstream-ip to this directory, then exit")
+	upstreamIP := flag.String("upstream-ip", "172.30.0.30", "with -write-upstream-cert: the IP SAN of the leaf")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if *writeCert != "" {
+		if err := writeUpstreamCert(*writeCert, *upstreamIP); err != nil {
+			log.Error("write upstream cert", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	http.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -98,7 +109,7 @@ func main() {
 			_ = websocket.Message.Send(c, "echo:"+msg)
 		}
 	}))
-	go serveTLS(*tlsAddr, log)
+	go serveTLS(*tlsAddr, *tlsCert, *tlsKey, log)
 	log.Info("mock-anthropic listening", "addr", *addr)
 	if err := http.ListenAndServe(*addr, nil); err != nil {
 		log.Error("serve", "error", err)

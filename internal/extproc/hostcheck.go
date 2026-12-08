@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 )
 
 // ResolveFunc returns the addresses a hostname resolves to.
@@ -45,10 +47,12 @@ type hostCache struct {
 	max     int
 	// clusterDomain qualifies name.ns and name.ns.svc hosts.
 	clusterDomain string
-	mu            sync.Mutex
-	entries       map[string]*list.Element // of *resolved
-	lru           *list.List               // most recently used at the front
-	inflight      map[string]*flight
+	// noSNINamedHost takes a named Host on a no-SNI TLS connection as verified.
+	noSNINamedHost bool
+	mu             sync.Mutex
+	entries        map[string]*list.Element // of *resolved
+	lru            *list.List               // most recently used at the front
+	inflight       map[string]*flight
 }
 
 func newHostCache(r ResolveFunc, now func() time.Time) *hostCache {
@@ -127,15 +131,16 @@ func (c *hostCache) run(host string, f *flight) {
 	c.entries[host] = c.lru.PushFront(e)
 }
 
-// hostUnverified reports whether Host cannot be tied to the connection. On
-// the TLS chain Host must equal the SNI. On the plain HTTP chain the original
-// destination must be among the addresses Host resolves to; an IP Host must
-// equal it. Toward a private destination, a single label depends on the pod's
-// namespace and stays unverified; name.ns and name.ns.svc are also tried in
-// their cluster-qualified form. With neither an SNI nor a destination there is
-// nothing to check.
+// hostUnverified reports whether Host cannot be tied to the connection (rules in docs/features/processor.md, "Rule evaluator").
 func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destination string) bool {
 	host := hostOnly(authority)
+	if nosni.IsName(sni) {
+		dst, err := netip.ParseAddrPort(destination)
+		if ip, perr := netip.ParseAddr(host); perr == nil {
+			return err != nil || ip.Unmap() != dst.Addr().Unmap()
+		}
+		return host == "" || !c.noSNINamedHost
+	}
 	if sni != "" {
 		return host != hostOnly(sni)
 	}

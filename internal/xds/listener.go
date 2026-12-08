@@ -15,9 +15,11 @@ package xds
 import (
 	"bytes"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"regexp"
+	"strings"
 	"text/template"
 	"time"
 
@@ -35,6 +37,7 @@ import (
 
 	"github.com/kubescape/sandbox-gateway/internal/accesslog"
 	"github.com/kubescape/sandbox-gateway/internal/ads"
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 
 	// The chain templates name these extensions by type URL.
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
@@ -50,6 +53,7 @@ import (
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/cert_mappers/sni/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/cert_mappers/static_name/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/cert_selectors/on_demand_secret/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 )
@@ -65,6 +69,8 @@ const (
 	TLSChain       = "tls"
 	HTTPChain      = "http"
 	L4Chain        = "l4"
+	// NoSNIChain names the no-SNI chains' stats and routes; each chain is NoSNIChain-<destination>.
+	NoSNIChain = "nosni"
 	// L4AuditChain and L4EnforceChain replace L4Chain with the module, one per pod mode.
 	L4AuditChain   = "l4-audit"
 	L4EnforceChain = "l4-enforce"
@@ -107,13 +113,24 @@ type Config struct {
 	// ListenerFilter detects the protocol: ListenerFilterStock (default) or
 	// ListenerFilterModule.
 	ListenerFilter string
+	// NoSNI gives a ClientHello with no SNI a chain per destination (package nosni); it needs ListenerFilterModule.
+	NoSNI bool
+	// NoSNICache is how long the sniff filter uses a confirmed chain without asking again; keep it under the idle release. Default 10s.
+	NoSNICache time.Duration
+	// NoSNIRefusedCache is how long the filter closes a pod's connections to a destination the cap refused it. Default 2s.
+	NoSNIRefusedCache time.Duration
 	// AccessLogFlushInterval is how often a long HTTP stream is logged before it ends; at least 1ms. Default 1m.
 	AccessLogFlushInterval time.Duration
-	// Clusters defined in Envoy's bootstrap.
-	ExtProcCluster, TLSCluster, PlainCluster      string
-	ProcessorHealthCluster, NodeControllerCluster string
+	// Clusters defined in Envoy's bootstrap; NoSNICluster stays the real TLS one in test stacks, since its certificate check verifies a named Host.
+	ExtProcCluster, TLSCluster, PlainCluster, NoSNICluster string
+	ProcessorHealthCluster, NodeControllerCluster          string
 	// AccessLogCluster is the node controller's access log service.
 	AccessLogCluster string
+}
+
+// NoSNICalloutTimeout is the sniff filter's budget from accept to the answer: under the listener filter timeout, so the filter decides.
+func (c Config) NoSNICalloutTimeout() time.Duration {
+	return c.withDefaults().ListenerFilterTimeout * 3 / 4
 }
 
 func (c Config) withDefaults() Config {
@@ -132,6 +149,12 @@ func (c Config) withDefaults() Config {
 	if c.ListenerFilter == "" {
 		c.ListenerFilter = ListenerFilterStock
 	}
+	if c.NoSNICache <= 0 {
+		c.NoSNICache = 10 * time.Second
+	}
+	if c.NoSNIRefusedCache <= 0 {
+		c.NoSNIRefusedCache = 2 * time.Second
+	}
 	if c.AccessLogFlushInterval <= 0 {
 		c.AccessLogFlushInterval = time.Minute
 	}
@@ -143,6 +166,7 @@ func (c Config) withDefaults() Config {
 	def(&c.ExtProcCluster, "ext_proc")
 	def(&c.TLSCluster, "orig_dst_tls")
 	def(&c.PlainCluster, "orig_dst")
+	def(&c.NoSNICluster, "orig_dst_tls")
 	def(&c.ProcessorHealthCluster, "processor_health")
 	def(&c.NodeControllerCluster, "node_controller")
 	def(&c.AccessLogCluster, "access_log")
@@ -162,14 +186,17 @@ func StatPrefix(chain string) string { return "egress_" + chain }
 // clusterName is what a cluster flag may hold.
 var clusterName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-// Egress builds the redirect listener. Only connections from sources reach a
-// chain; any other source is reset. The same sources always give an equal
-// listener, so an unchanged node pushes nothing. A pod changing mode changes
-// only the matcher.
-func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
+// Egress builds the redirect listener: only sources reach a chain, each of noSNI gets its own, equal input gives an equal listener, and a mode change touches only the matcher.
+func (c Config) Egress(sources []Source, noSNI []netip.AddrPort) (*listenerv3.Listener, error) {
 	c = c.withDefaults()
 	if err := c.checkClusters(); err != nil {
 		return nil, err
+	}
+	if c.NoSNI && c.ListenerFilter != ListenerFilterModule {
+		return nil, fmt.Errorf("xds: no-SNI chains need listener filter %q", ListenerFilterModule)
+	}
+	if len(noSNI) > 0 && !c.NoSNI {
+		return nil, fmt.Errorf("xds: %d no-SNI chains, but no-SNI chains are off", len(noSNI))
 	}
 	// Envoy refuses a flush interval under 1ms, and it would render as 0.000s.
 	if c.AccessLogFlushInterval < time.Millisecond {
@@ -191,11 +218,36 @@ func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
 	}
 	var chains []*listenerv3.FilterChain
 	for _, ch := range specs {
-		fc, err := c.chain(ch.file, ch.name, ch.cluster, ch.lateBytes)
+		fc, err := c.chain(ch.file, chainData{Name: ch.name, StatPrefix: StatPrefix(ch.name), Cluster: ch.cluster, LateBytes: ch.lateBytes})
 		if err != nil {
 			return nil, err
 		}
 		chains = append(chains, fc)
+	}
+	byName := map[string]*matcherv3.Matcher_OnMatch{}
+	if c.NoSNI {
+		// Rendered and checked once; each destination only fills in its names.
+		tmpl, _, err := c.render("nosni_chain.yaml", chainData{Name: noSNIChainSlot, StatPrefix: StatPrefix(NoSNIChain), ServerName: noSNINameSlot})
+		if err != nil {
+			return nil, err
+		}
+		// The warm chain keeps egress_nosni subscribed, so a new chain needs no warming and is live at the ACK.
+		names := []string{noSNIWarmName}
+		for _, dst := range noSNI {
+			names = append(names, nosni.Name(dst))
+		}
+		for _, name := range names {
+			chain := noSNIChainName(name)
+			fc := &listenerv3.FilterChain{}
+			js := strings.NewReplacer(noSNIChainSlot, chain, noSNINameSlot, name).Replace(string(tmpl))
+			if err := protojson.Unmarshal([]byte(js), fc); err != nil {
+				return nil, fmt.Errorf("xds: nosni_chain.yaml: %w", err)
+			}
+			chains = append(chains, fc)
+			if byName[name], err = chainAction(chain); err != nil {
+				return nil, err
+			}
+		}
 	}
 	type filter struct {
 		name string
@@ -208,10 +260,17 @@ func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
 	switch c.ListenerFilter {
 	case ListenerFilterModule:
 		// Closes TLS-looking first bytes that are not a ClientHello it accepts, instead of sending them to L4.
-		detect = append(detect, filter{moduleName + "." + sniffFilter, &dynamicmodulelistenerv3.DynamicModuleListenerFilter{
+		sniff := &dynamicmodulelistenerv3.DynamicModuleListenerFilter{
 			DynamicModuleConfig: &dynamicmodulesv3.DynamicModuleConfig{Name: moduleName, DoNotClose: true},
 			FilterName:          sniffFilter,
-		}})
+		}
+		if c.NoSNI {
+			var err error
+			if sniff.FilterConfig, err = c.sniffConfig(); err != nil {
+				return nil, err
+			}
+		}
+		detect = append(detect, filter{moduleName + "." + sniffFilter, sniff})
 	case ListenerFilterStock:
 		detect = append(detect,
 			filter{"envoy.filters.listener.tls_inspector", &tlsinspectorv3.TlsInspector{}},
@@ -227,7 +286,7 @@ func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
 		}
 		filters = append(filters, &listenerv3.ListenerFilter{Name: f.name, ConfigType: &listenerv3.ListenerFilter_TypedConfig{TypedConfig: a}})
 	}
-	m, err := sourceMatcher(sources, l4)
+	m, err := sourceMatcher(sources, l4, byName)
 	if err != nil {
 		return nil, err
 	}
@@ -248,11 +307,56 @@ func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
 	}, nil
 }
 
+// Stand-ins for a no-SNI chain's names in its rendered template; neither can occur in a real name.
+const (
+	noSNIChainSlot = "NOSNI_CHAIN_SLOT"
+	noSNINameSlot  = "NOSNI_NAME_SLOT"
+)
+
+// noSNIWarmName is the server name of the chain that is always there: the bare suffix, never a made-up name.
+var noSNIWarmName = strings.TrimPrefix(nosni.Suffix, ".")
+
+// noSNIChainName is a no-SNI chain's name: its made-up server name's first label, or NoSNIChain for the warm chain.
+func noSNIChainName(serverName string) string {
+	if serverName == noSNIWarmName {
+		return NoSNIChain
+	}
+	label, _, _ := strings.Cut(serverName, ".")
+	return NoSNIChain + "-" + label
+}
+
+// sniffConfig is the sniff filter's settings, checked against the bounds modules/filters/src/sniff.rs takes.
+func (c Config) sniffConfig() (*anypb.Any, error) {
+	type noSNI struct {
+		Cluster   string `json:"cluster"`
+		TimeoutMs int64  `json:"timeout_ms"`
+		CacheMs   int64  `json:"cache_ms"`
+		RefusedMs int64  `json:"refused_ms"`
+	}
+	n := noSNI{c.NodeControllerCluster, c.NoSNICalloutTimeout().Milliseconds(), c.NoSNICache.Milliseconds(), c.NoSNIRefusedCache.Milliseconds()}
+	if n.TimeoutMs < 1 || n.TimeoutMs > 60_000 {
+		return nil, fmt.Errorf("xds: no-SNI callout timeout %dms (3/4 of the listener filter timeout) is not 1ms to 60s", n.TimeoutMs)
+	}
+	if n.CacheMs > 3_600_000 {
+		return nil, fmt.Errorf("xds: no-SNI cache %v is over an hour", c.NoSNICache)
+	}
+	if n.RefusedMs > 60_000 {
+		return nil, fmt.Errorf("xds: no-SNI refused cache %v is over a minute", c.NoSNIRefusedCache)
+	}
+	js, err := json.Marshal(struct {
+		NoSNI noSNI `json:"nosni"`
+	}{n})
+	if err != nil {
+		return nil, err
+	}
+	return anypb.New(wrapperspb.String(string(js)))
+}
+
 // HTTPLog is the log name of the HTTP chains' access log.
 const HTTPLog = "egress_http"
 
 func (c Config) checkClusters() error {
-	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster} {
+	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.NoSNICluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster} {
 		if !clusterName.MatchString(cl) {
 			return fmt.Errorf("xds: %q is not a cluster name", cl)
 		}
@@ -271,7 +375,7 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 	if err := c.checkClusters(); err != nil {
 		return nil, err
 	}
-	fc, err := c.chain("health_chain.yaml", HealthChain, "", "")
+	fc, err := c.chain("health_chain.yaml", chainData{Name: HealthChain, StatPrefix: StatPrefix(HealthChain)})
 	if err != nil {
 		return nil, err
 	}
@@ -306,33 +410,46 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 	}, nil
 }
 
-// chain renders a chain template; lateBytes is the late_bytes mode of an L4 chain, or empty.
-func (c Config) chain(file, name, cluster, lateBytes string) (*listenerv3.FilterChain, error) {
+// chainData is what differs between the chains a template renders.
+type chainData struct {
+	Name, StatPrefix, Cluster string
+	ServerName                string // no-SNI chains: the made-up name, also the leaf's
+	LateBytes                 string // the late_bytes mode of an L4 chain, or empty
+}
+
+func (c Config) chain(file string, d chainData) (*listenerv3.FilterChain, error) {
+	_, fc, err := c.render(file, d)
+	return fc, err
+}
+
+// render executes a chain template and returns its JSON and the chain, checked against the schema.
+func (c Config) render(file string, d chainData) ([]byte, *listenerv3.FilterChain, error) {
 	var buf bytes.Buffer
 	err := chainTemplates.ExecuteTemplate(&buf, file, struct {
-		Name, StatPrefix, Cluster, DefaultSecret, TLSConnectTimeout   string
+		chainData
+		DefaultSecret, TLSConnectTimeout                              string
 		ExtProcCluster, ProcessorHealthCluster, NodeControllerCluster string
 		AccessLogCluster, AccessLogFlushInterval, HTTPLog, ChainTag   string
-		Module, LateBytesFilter, LateBytes                            string
-	}{name, StatPrefix(name), cluster, ads.DefaultName, seconds(c.TLSConnectTimeout),
+		Module, LateBytesFilter                                       string
+	}{d, ads.DefaultName, seconds(c.TLSConnectTimeout),
 		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster,
 		c.AccessLogCluster, seconds(c.AccessLogFlushInterval), HTTPLog, accesslog.ChainTag,
-		moduleName, lateBytesFilter, lateBytes})
+		moduleName, lateBytesFilter})
 	if err != nil {
-		return nil, fmt.Errorf("xds: %s: %w", file, err)
+		return nil, nil, fmt.Errorf("xds: %s: %w", file, err)
 	}
 	js, err := yaml.YAMLToJSON(buf.Bytes())
 	if err != nil {
-		return nil, fmt.Errorf("xds: %s: %w", file, err)
+		return nil, nil, fmt.Errorf("xds: %s: %w", file, err)
 	}
 	fc := &listenerv3.FilterChain{}
 	if err := protojson.Unmarshal(js, fc); err != nil {
-		return nil, fmt.Errorf("xds: %s: %w", file, err)
+		return nil, nil, fmt.Errorf("xds: %s: %w", file, err)
 	}
 	if err := fc.ValidateAll(); err != nil {
-		return nil, fmt.Errorf("xds: %s: %w", file, err)
+		return nil, nil, fmt.Errorf("xds: %s: %w", file, err)
 	}
-	return fc, nil
+	return js, fc, nil
 }
 
 func seconds(d time.Duration) string { return fmt.Sprintf("%.3fs", d.Seconds()) }
@@ -365,9 +482,8 @@ func (l l4Chains) of(enforce bool) string {
 	return l.audit
 }
 
-// sourceMatcher builds the tree: the source must be one of sources, then
-// TLS goes to the TLS chain, HTTP to the HTTP chain and the rest to the L4 chain of its mode.
-func sourceMatcher(sources []Source, l4 l4Chains) (*matcherv3.Matcher, error) {
+// sourceMatcher builds the tree: source, then TLS (a server name in noSNI to its own chain), HTTP, and the rest to the L4 chain of the pod's mode.
+func sourceMatcher(sources []Source, l4 l4Chains, noSNI map[string]*matcherv3.Matcher_OnMatch) (*matcherv3.Matcher, error) {
 	source, err := input("source-ip", &networkinputsv3.SourceIPInput{})
 	if err != nil {
 		return nil, err
@@ -391,6 +507,20 @@ func sourceMatcher(sources []Source, l4 l4Chains) (*matcherv3.Matcher, error) {
 	byApp := map[string]*matcherv3.Matcher_OnMatch{}
 	for _, p := range httpProtocols {
 		byApp[p] = httpAction
+	}
+	if len(noSNI) > 0 {
+		serverName, err := input("server-name", &networkinputsv3.ServerNameInput{})
+		if err != nil {
+			return nil, err
+		}
+		// Only the sniff filter sets these names; it closes a ClientHello that sends one.
+		tlsAction = &matcherv3.Matcher_OnMatch{OnMatch: &matcherv3.Matcher_OnMatch_Matcher{Matcher: &matcherv3.Matcher{
+			MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
+				Input:    serverName,
+				TreeType: &matcherv3.Matcher_MatcherTree_ExactMatchMap{ExactMatchMap: &matcherv3.Matcher_MatcherTree_MatchMap{Map: noSNI}},
+			}},
+			OnNoMatch: tlsAction,
+		}}}
 	}
 	// The protocol subtree, one per mode; they differ only in the L4 chain.
 	byProtocol := map[bool]*matcherv3.Matcher_OnMatch{}

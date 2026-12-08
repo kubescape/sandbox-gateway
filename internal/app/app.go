@@ -54,6 +54,8 @@ type Config struct {
 	HealthSocket string
 	// PerRouteBodies declares the evaluator needs only the bodies the policies show; the node controller then streams per route.
 	PerRouteBodies bool
+	// NoSNINamedHost is extproc.Config's.
+	NoSNINamedHost bool
 	ChunkBudget    time.Duration
 	Faults         extproc.Faults
 	// Remove is extproc.Config.Remove; only test programs set it.
@@ -92,6 +94,7 @@ func Flags(fs *flag.FlagSet) *Config {
 	fs.IntVar(&c.MaxPodRequests, "max-pod-requests", extproc.DefaultMaxPodRequests, "inference requests in flight per pod; past it the pod's new ones are shed with the provider's overload error; 0 is no limit")
 	fs.IntVar(&c.MaxNodeRequests, "max-node-requests", extproc.DefaultMaxNodeRequests, "inference requests in flight on the node; past it new ones are shed with the provider's overload error; 0 is no limit")
 	fs.DurationVar(&c.StaleAfter, "stale-after", extproc.DefaultStaleAfter, "a workload's policy this long without a source makes its decisions degraded")
+	fs.BoolVar(&c.NoSNINamedHost, "nosni-named-host", false, "on a TLS connection with no SNI, take a named Host as verified (Envoy sends it upstream as the SNI and checks the certificate against it); off, Host must be the destination IP")
 	fs.StringVar(&c.HealthSocket, "health-socket", DefaultHealthSocket, "where to serve GET /healthz/processor: unix:///path or host:port; empty disables")
 	fs.StringVar(&c.OTLPEndpoint, "otlp-endpoint", "", "OTLP/HTTP endpoint for transaction records (e.g. http://otel-collector:4318)")
 	fs.StringVar(&c.RecordsFile, "records", "", "also append transaction records as JSON lines to this file")
@@ -163,6 +166,7 @@ func Run(ctx context.Context, c Config) error {
 		Capture:           c.Capture,
 		Exporter:          c.Exporter,
 		ChunkBudget:       c.ChunkBudget,
+		NoSNINamedHost:    c.NoSNINamedHost,
 		Log:               log,
 		Emit: func(r extproc.Record) {
 			log.Info("transaction", "record", r)

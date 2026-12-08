@@ -23,6 +23,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "nosni"
+path = "fuzz_targets/nosni.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "late"
 path = "fuzz_targets/late.rs"
 test = false
