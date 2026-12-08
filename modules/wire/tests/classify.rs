@@ -731,13 +731,7 @@ fn proxy_headers_are_bounded() {
     assert_eq!(proxy_prefix(&over[..16]), Proxy::OverLimit);
     // A v2 length of 65535 is refused at the length bytes.
     assert_eq!(
-        classify(
-            &v2(&[])[..14]
-                .iter()
-                .chain(&[0xff, 0xff])
-                .copied()
-                .collect::<Vec<_>>()
-        ),
+        classify(&[&v2(&[])[..14], &[0xff, 0xff]].concat()),
         Class::ProxyOverLimit
     );
     // Stacked headers share the cap.

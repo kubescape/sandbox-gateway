@@ -57,7 +57,7 @@ pub enum Verdict {
     Wait { tls: bool },
     /// TLS-looking bytes that are not an acceptable ClientHello: close.
     Deny,
-    /// Anything else: the L4 chain.
+    /// Anything else, or a PROXY header: the L4 chain.
     L4,
 }
 

@@ -479,22 +479,20 @@ const PROXY_V1: &[u8] = b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n";
 #[test]
 fn enforce_resets_tls_or_http_behind_a_proxy_header() {
     let lenient: &[u8] = b"GET  /x HTTP/1.1\r\nHost: a\r\n\r\n";
-    for (bytes, counter, proto) in [
-        ([PROXY_V1, GO_PQ_H2].concat(), TLS, "tls"),
-        ([PROXY_V1, lenient].concat(), HTTP, "http"),
-        (lenient.to_vec(), HTTP, "http"),
+    for (bytes, counter, proto, details) in [
+        ([PROXY_V1, GO_PQ_H2].concat(), TLS, "tls", "late_bytes_tls"),
+        (
+            [PROXY_V1, lenient].concat(),
+            HTTP,
+            "http",
+            "late_bytes_http",
+        ),
+        (lenient.to_vec(), HTTP, "http", "late_bytes_http"),
     ] {
         let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
         counted(&mut f, counter);
         flagged(&mut f, proto);
-        reset(
-            &mut f,
-            if proto == "tls" {
-                "late_bytes_tls"
-            } else {
-                "late_bytes_http"
-            },
-        );
+        reset(&mut f, details);
         let mut l = filter(Mode::Enforce);
         l.on_new_connection(&mut f);
         buf.set(&[&bytes]);

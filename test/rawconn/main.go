@@ -1,7 +1,8 @@
 // Command rawconn writes raw bytes to the gateway and reports how it answered.
 // With -hello it sends a hand-built TLS ClientHello carrying any SNI, an IP
 // literal included, which Go's TLS client never sends; -pad and -split make it
-// large and spread it over several records and writes. With -send or -hex it
+// large and spread it over several records and writes; -prefix puts bytes (a
+// PROXY header) in front of it. With -send or -hex it
 // writes other bytes, after -delay. -starttls reads a greeting, asks for
 // STARTTLS and sends the ClientHello after the answer. -hold keeps an echo
 // connection open, checking each ping comes back.

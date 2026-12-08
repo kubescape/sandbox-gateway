@@ -29,11 +29,7 @@ fuzz_target!(|data: &[u8]| {
 fn check(data: &[u8]) {
     let full = classify(data);
     let decided = !matches!(full, Class::Need(_));
-    let header = match proxy_prefix(data) {
-        Proxy::Header(n) => n,
-        _ => 0,
-    };
-    let payload = &data[header..];
+    let payload = &data[proxy_prefix(data).header_len()..];
     // Over the HTTP limits only once a limit's worth of bytes is in.
     if full == Class::HttpOverLimit {
         assert!(

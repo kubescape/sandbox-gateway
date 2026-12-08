@@ -66,33 +66,27 @@ impl FirstBytes {
         if self.need > 0 && self.buf.len() < MAX_FIRST_BYTES {
             return None;
         }
+        #[cfg(test)]
+        {
+            let n = if self.line.is_some() {
+                take.len()
+            } else {
+                self.buf.len()
+            };
+            self.work = self.work.saturating_add(n);
+        }
         let class = match &mut self.line {
             // Parsing on from where the line stopped keeps a request line sent a byte at a time linear.
-            Some((start, line)) => {
-                #[cfg(test)]
-                {
-                    self.work = self.work.saturating_add(take.len());
-                }
-                let rest = self.buf.get(*start..).unwrap_or_default();
-                line.resume(rest).unwrap_or(Class::Need(1))
-            }
-            None => {
-                #[cfg(test)]
-                {
-                    self.work = self.work.saturating_add(self.buf.len());
-                }
-                classify(&self.buf)
-            }
+            Some((start, line)) => line
+                .resume(self.buf.get(*start..).unwrap_or_default())
+                .unwrap_or(Class::Need(1)),
+            None => classify(&self.buf),
         };
         match class {
             Class::Need(n) if self.buf.len() < MAX_FIRST_BYTES => {
                 self.need = n;
                 if self.line.is_none() {
-                    self.line = line_start(&self.buf).map(|start| {
-                        let mut line = http::Line::default();
-                        let _ = line.resume(self.buf.get(start..).unwrap_or_default());
-                        (start, line)
-                    });
+                    self.line = line_start(&self.buf).map(|start| (start, http::Line::default()));
                 }
                 None
             }

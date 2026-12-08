@@ -89,11 +89,12 @@ impl Line {
             State::Target | State::Gap2 if eol && self.simple => State::Tail,
             State::Gap2 if b == b'H' => State::Version(1),
             State::Version(k) if VERSION.get(k) == Some(&b) => State::Version(k.saturating_add(1)),
-            State::Version(k) if k == VERSION.len() && (b == b'0' || b == b'1') => {
-                self.version = Some(match b {
-                    b'0' => Version::Http10,
-                    _ => Version::Http11,
-                });
+            State::Version(k) if k == VERSION.len() && b == b'0' => {
+                self.version = Some(Version::Http10);
+                State::Tail
+            }
+            State::Version(k) if k == VERSION.len() && b == b'1' => {
+                self.version = Some(Version::Http11);
                 State::Tail
             }
             State::Tail if blank || eol => State::Tail,

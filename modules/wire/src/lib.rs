@@ -71,12 +71,20 @@ pub fn proxy_prefix(buf: &[u8]) -> Proxy {
     proxy::prefix(buf)
 }
 
+impl Proxy {
+    /// Bytes of whole headers; 0 unless `Header`.
+    pub fn header_len(self) -> usize {
+        match self {
+            Proxy::Header(n) => n,
+            _ => 0,
+        }
+    }
+}
+
 /// The bytes after any whole PROXY headers.
 fn payload(buf: &[u8]) -> &[u8] {
-    match proxy::prefix(buf) {
-        Proxy::Header(n) => buf.get(n..).unwrap_or_default(),
-        _ => buf,
-    }
+    buf.get(proxy::prefix(buf).header_len()..)
+        .unwrap_or_default()
 }
 
 /// Number of leading CR and LF bytes (counted up to one past the cap); drain them before an HTTP verdict.
@@ -127,8 +135,9 @@ fn sslv2_hello(b: &[u8]) -> Option<bool> {
 /// Classifies the client's first bytes in linear time; after `Need(n)`, wait for `n` more bytes.
 pub fn classify(buf: &[u8]) -> Class {
     match proxy::prefix(buf) {
-        Proxy::Absent => classify_payload(buf),
-        Proxy::Header(n) => classify_payload(buf.get(n..).unwrap_or_default()),
+        p @ (Proxy::Absent | Proxy::Header(_)) => {
+            classify_payload(buf.get(p.header_len()..).unwrap_or_default())
+        }
         Proxy::Need(n) => Class::Need(n),
         Proxy::OverLimit => Class::ProxyOverLimit,
     }
@@ -137,8 +146,7 @@ pub fn classify(buf: &[u8]) -> Class {
 /// Where the request line starts once only it can decide `buf` and any bytes added to it; None before that.
 pub(crate) fn line_start(buf: &[u8]) -> Option<usize> {
     let header = match proxy::prefix(buf) {
-        Proxy::Absent => 0,
-        Proxy::Header(n) => n,
+        p @ (Proxy::Absent | Proxy::Header(_)) => p.header_len(),
         Proxy::Need(_) | Proxy::OverLimit => return None,
     };
     let payload = buf.get(header..)?;
