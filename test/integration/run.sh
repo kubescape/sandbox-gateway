@@ -251,7 +251,8 @@ if module_only; then
   before=$(l4count 172.30.0.22)
   out=$(raw client-other --send 'GET  /v1/lenient-check  HTTP/1.1\r\nHost: mock-anthropic:8080\r\n\r\n')
   echo "$out"
-  envoylog access '"chain":"http"' lenient-access.json
+  envoylog access '"path":"/v1/lenient-check"' lenient-access.json
+  grep -q '"chain":"http"' generated/lenient-access.json
   sleep 2
   [ "$(l4count 172.30.0.22)" = "$before" ]
 fi
