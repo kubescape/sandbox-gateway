@@ -1,0 +1,8 @@
+# The MCP client for the MCP job (test/integration/run.sh with MCP=1).
+FROM python:3.13-slim
+# Newer cryptography wheels for arm64 use CPU instructions some VMs (colima) lack.
+RUN pip install --no-cache-dir mcp==2.3.0 cryptography==44.0.3
+WORKDIR /mcp
+COPY test/mcp/mcp_client.py ./
+ENV GATEWAY_CA=/certs/ca.crt
+ENTRYPOINT ["python", "mcp_client.py"]

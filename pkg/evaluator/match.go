@@ -9,11 +9,16 @@ import (
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 
 	"github.com/kubescape/sandbox-gateway/internal/hostname"
+	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
-// DestClassModelProvider is the destination class of hosted model inference
-// endpoints.
-const DestClassModelProvider = "modelProvider"
+// Destination classes a target can name.
+const (
+	// DestClassModelProvider is the class of hosted model inference endpoints.
+	DestClassModelProvider = "modelProvider"
+	// DestClassMCP is the class of MCP requests over streamable HTTP.
+	DestClassMCP = "mcp"
+)
 
 // Traffic classes, as the section default names them.
 const (
@@ -29,14 +34,15 @@ type request struct {
 	path     string
 	headers  http.Header
 	endpoint Endpoint
-	provider bool // the host is a model provider endpoint
+	provider bool // the host is a model provider endpoint and the request is not MCP
 	hasModel bool
 	// unknownModel: the request carries a model that could not be read.
 	unknownModel bool
 	models       []string // the spellings a model entry may match
 	account      string   // from a model ARN; empty is unknown
-	// hostUnverified: host, destClass and llm parts satisfy a deny only.
+	// hostUnverified: host, destClass, llm and mcp server parts satisfy a deny only.
 	hostUnverified bool
+	mcp            *plugin.MCPRequest // set for an MCP request, which is never a model request
 }
 
 func (e *Evaluator) newRequest(host, method, path string, headers http.Header, model string, hasModel bool) request {
@@ -56,10 +62,12 @@ func (e *Evaluator) newRequest(host, method, path string, headers http.Header, m
 }
 
 // trafficClasses picks the defaults a request falls to; the most limiting of
-// them applies. An unverified provider host could be anything, so it gets the
-// stricter of llm and other. MCP is not classified yet.
+// them applies. An MCP request is mcp, even on a provider host. An unverified
+// provider host could be anything, so it gets the stricter of llm and other.
 func (r request) trafficClasses() []string {
 	switch {
+	case r.mcp != nil:
+		return []string{ClassMCP}
 	case r.provider && r.hostUnverified:
 		return []string{ClassLLM, ClassOther}
 	case r.provider:
@@ -70,7 +78,7 @@ func (r request) trafficClasses() []string {
 
 // matches reports whether every predicate of t holds. A target with no
 // predicate this gateway knows matches nothing, so it never widens a rule.
-// An unknown model or account satisfies a deny's target and nothing else.
+// An unknown model, account or MCP method satisfies a deny's target and nothing else.
 func (r request) matches(t *v1alpha1.HTTPTarget, deny bool) bool {
 	if t == nil {
 		return false
@@ -86,7 +94,8 @@ func (r request) matches(t *v1alpha1.HTTPTarget, deny bool) bool {
 	applied := false
 	for _, p := range []func(*v1alpha1.HTTPTarget) (applies, ok bool){
 		fromHost(r.matchDestClass), fromHost(r.matchHost), fromHost(matchLLM),
-		// method, path and header predicates go here.
+		fromHost(r.matchMCPServer), func(t *v1alpha1.HTTPTarget) (bool, bool) { return r.matchMCPMethod(t, deny) },
+		// path and header predicates go here.
 	} {
 		applies, ok := p(t)
 		if applies && !ok {
@@ -101,7 +110,8 @@ func (r request) matchDestClass(t *v1alpha1.HTTPTarget) (bool, bool) {
 	if len(t.DestClass) == 0 {
 		return false, false
 	}
-	return true, r.provider && slices.Contains(t.DestClass, DestClassModelProvider)
+	return true, (r.provider && slices.Contains(t.DestClass, DestClassModelProvider)) ||
+		(r.mcp != nil && slices.Contains(t.DestClass, DestClassMCP))
 }
 
 func (r request) matchHost(t *v1alpha1.HTTPTarget) (bool, bool) {
@@ -141,6 +151,46 @@ func (r request) matchLLM(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
 		check(l.Model, r.hasModel, r.unknownModel, r.matchModel)
 	return true, ok && applied
 }
+
+// matchMCPServer matches an MCP request's host against mcp.server.
+func (r request) matchMCPServer(t *v1alpha1.HTTPTarget) (bool, bool) {
+	if t.MCP == nil || len(t.MCP.Server) == 0 {
+		return false, false
+	}
+	return true, r.mcp != nil && slices.ContainsFunc(t.MCP.Server, func(p string) bool { return matchHost(p, r.host) })
+}
+
+// matchMCPMethod: a deny matches when any call's method is listed, an allow or
+// an exception only when every call's is. A method that is not known satisfies
+// a deny only; a request with no body has no method, so the list does not apply.
+func (r request) matchMCPMethod(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
+	if t.MCP == nil || len(t.MCP.Method) == 0 {
+		return false, false
+	}
+	m := r.mcp
+	switch {
+	case m == nil:
+		return true, false
+	case m.Unreadable || m.Truncated:
+		return true, deny
+	case len(m.Calls) == 0:
+		return false, false
+	}
+	listed, unlisted := false, false
+	for _, c := range m.Calls {
+		switch {
+		case c.Unreadable:
+			return true, deny
+		case c.Method == "": // a response to the server runs no method
+		case slices.Contains(t.MCP.Method, c.Method):
+			listed = true
+		default:
+			unlisted = true
+		}
+	}
+	return true, listed && (deny || !unlisted)
+}
+
 func (r request) matchModel(pattern string) bool {
 	return slices.ContainsFunc(r.models, func(m string) bool { return m != "" && glob(pattern, m) })
 }

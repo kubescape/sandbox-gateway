@@ -8,7 +8,8 @@
 // With -policies the policy objects come from a YAML file instead of an API
 // server, and the stub pod is covered by all of them.
 // With -evaluator a test evaluator is registered that denies requests for
-// the model "denied-model", in the mode -mode gives. With -remove-first-tool
+// the model "denied-model", in the mode -mode gives; -open-evaluator runs the
+// rule evaluator of pkg/evaluator on the -policies instead. With -remove-first-tool
 // the first tool or function call of each streamed response is removed and
 // the items after it renumbered, for the SDK job.
 package main
@@ -29,6 +30,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/policysource"
 	"github.com/kubescape/sandbox-gateway/internal/renumber"
 	"github.com/kubescape/sandbox-gateway/internal/streamfmt"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
@@ -86,6 +88,7 @@ func main() {
 	posture := flag.String("posture", conntable.PostureAllow, "fail posture of the stub pod: allow or deny")
 	rejectAll := flag.Bool("reject-all", false, "no connection is in the table, so every request is refused")
 	withEvaluator := flag.Bool("evaluator", false, "register a test evaluator that denies the model "+deniedModel)
+	openEvaluator := flag.Bool("open-evaluator", false, "run the rule evaluator of pkg/evaluator on the policies")
 	mode := flag.String("mode", plugin.ModeEnforce, "mode of the test evaluator's verdicts: audit or enforce")
 	removeFirstTool := flag.Bool("remove-first-tool", false, "remove the first tool or function call item of each streamed response")
 	perRoute := flag.Bool("per-route-bodies", false, "declare that the test evaluator needs only the bodies the policies show")
@@ -110,12 +113,15 @@ func main() {
 	if *removeFirstTool {
 		cfg.Remove = firstTool
 	}
-	if *withEvaluator {
+	switch {
+	case *openEvaluator:
+		cfg.Evaluator = evaluator.New(providers.Registry{})
+	case *withEvaluator:
 		plugin.Register(testEvaluator{mode: *mode})
 		cfg.Evaluator = plugin.Registered()
 	}
 	log.Warn("integration test build: stub connection table and lookup",
-		"reject_all", *rejectAll, "posture", *posture, "evaluator", *withEvaluator, "mode", *mode,
+		"reject_all", *rejectAll, "posture", *posture, "evaluator", *withEvaluator, "open_evaluator", *openEvaluator, "mode", *mode,
 		"remove_first_tool", *removeFirstTool)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)

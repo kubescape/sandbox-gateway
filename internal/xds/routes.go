@@ -5,6 +5,7 @@ import (
 	"net"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,6 +71,8 @@ func plan(in RouteInput) []route {
 	}
 	// IPv6 literals and odd authorities always stream, so the host regexes see only names and IPv4.
 	out := []route{{headers: []*routev3.HeaderMatcher{authority(unusualAuthority)}, streamed: true}}
+	// MCP-shaped requests always stream, so a deny can answer the call and a method rule can read it.
+	out = append(out, mcpRoutes...)
 	for _, h := range hosts {
 		// One route per host keeps each regex under Envoy's program size limit.
 		out = append(out, route{headers: []*routev3.HeaderMatcher{authority(authorityRegex(h))}, streamed: true})
@@ -96,13 +99,39 @@ func plan(in RouteInput) []route {
 	return append(out, last)
 }
 
+// mcpRoutes match the MCP headers, and a POST that accepts an event stream as every MCP client POST does.
+var mcpRoutes = []route{
+	{headers: []*routev3.HeaderMatcher{present("mcp-protocol-version")}, streamed: true},
+	{headers: []*routev3.HeaderMatcher{present("mcp-session-id")}, streamed: true},
+	{headers: []*routev3.HeaderMatcher{exact(":method", "POST"), regex("accept", `(?i).*text/event-stream.*`)}, streamed: true},
+}
+
+func present(name string) *routev3.HeaderMatcher {
+	return &routev3.HeaderMatcher{Name: name, HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true}}
+}
+
+func exact(name, value string) *routev3.HeaderMatcher {
+	return &routev3.HeaderMatcher{Name: name, HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
+		StringMatch: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_Exact{Exact: value}}}}
+}
+
+func regex(name, re string) *routev3.HeaderMatcher {
+	return &routev3.HeaderMatcher{Name: name, HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
+		StringMatch: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{
+			SafeRegex: &matcherv3.RegexMatcher{Regex: re}}}}}
+}
+
 // unusualAuthority has a bracket or two colons: an IPv6 literal, or a host not cut at one colon.
 const unusualAuthority = `.*[\[\]].*|[^:]*:[^:]*:.*`
 
-// bodyHosts returns the hosts of rules reading an llm model or account; all when one names no host or one not translated.
+// bodyHosts returns the hosts of rules reading an llm model or account or an mcp method; all when one names no host or one not translated.
 func bodyHosts(sections []v1alpha1.HTTPSection) (hosts []hostPattern, all bool) {
 	readsBody := func(t *v1alpha1.HTTPTarget) bool {
-		return t != nil && t.LLM != nil && (len(t.LLM.Model) > 0 || len(t.LLM.Account) > 0)
+		if t == nil {
+			return false
+		}
+		llm := t.LLM != nil && (len(t.LLM.Model) > 0 || len(t.LLM.Account) > 0)
+		return llm || (t.MCP != nil && len(t.MCP.Method) > 0)
 	}
 	seen := map[hostPattern]bool{}
 	for _, s := range sections {
@@ -114,10 +143,14 @@ func bodyHosts(sections []v1alpha1.HTTPSection) (hosts []hostPattern, all bool) 
 			if !needs {
 				continue
 			}
-			if len(r.Target.Host) == 0 {
+			var servers []string
+			if r.Target.MCP != nil {
+				servers = r.Target.MCP.Server
+			}
+			if len(r.Target.Host)+len(servers) == 0 {
 				return nil, true
 			}
-			for _, h := range r.Target.Host {
+			for _, h := range slices.Concat(r.Target.Host, servers) {
 				p, ok := policyHost(h)
 				if !ok {
 					return nil, true
@@ -159,11 +192,7 @@ func authorityRegex(p hostPattern) string {
 	return `(?i)(?:` + strings.Join(alts, "|") + `)(?::[^:]*)?`
 }
 
-func authority(re string) *routev3.HeaderMatcher {
-	return &routev3.HeaderMatcher{Name: ":authority", HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
-		StringMatch: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{
-			SafeRegex: &matcherv3.RegexMatcher{Regex: re}}}}}
-}
+func authority(re string) *routev3.HeaderMatcher { return regex(":authority", re) }
 
 // maxHost is the DNS limit.
 const maxHost = 253

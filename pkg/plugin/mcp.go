@@ -19,6 +19,8 @@ type MCPRequest struct {
 	Truncated bool
 	// Unreadable: the body or a call was not read in full, or Mcp-Method contradicts it; a cut batch sets Truncated instead.
 	Unreadable bool
+	// EventStream: the client accepts an event stream and not JSON, so an answer must be one.
+	EventStream bool
 }
 
 // MCPCall is one JSON-RPC message of an MCP request.

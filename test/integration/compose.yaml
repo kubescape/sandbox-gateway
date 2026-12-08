@@ -69,8 +69,9 @@ services:
     # PROCESSOR_LIMIT=--max-pod-requests=1 makes run.sh's second request in flight shed.
     # PROCESSOR_DELAY slows the answer to request headers, for the headers-only timeout check.
     # --per-route-bodies: the test evaluator reads only the model, so routes may be headers-only.
+    # The MCP run sets PROCESSOR_EVALUATOR=--open-evaluator, the rule evaluator of pkg/evaluator.
     command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock", "--per-route-bodies",
-              "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
+              "${PROCESSOR_EVALUATOR:---evaluator}", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
               "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}",
               "${PROCESSOR_LIMIT:---max-pod-requests=64}", "${PROCESSOR_DELAY:---fault-delay-request-headers=0s}"]
     volumes:
@@ -345,6 +346,20 @@ services:
     build: { context: ../.., dockerfile: test/sdk/Dockerfile.node }
     image: sandbox-gateway/sdk-node:${IT_TAG:-it}
     profiles: [sdk]
+    depends_on: [envoy]
+    environment: { GATEWAY_ADDR: "envoy:18443" }
+    volumes:
+    - certs:/certs:ro
+    networks:
+      default:
+        ipv4_address: 172.30.0.21
+
+  # The MCP run (run.sh with MCP=1): the official Python MCP SDK as it-pod, trusting only the
+  # gateway CA. It sends *.example.com on port 443 to GATEWAY_ADDR itself (test/mcp).
+  mcp-client:
+    build: { context: ../.., dockerfile: test/mcp/Dockerfile.python }
+    image: sandbox-gateway/mcp-client:${IT_TAG:-it}
+    profiles: [mcp]
     depends_on: [envoy]
     environment: { GATEWAY_ADDR: "envoy:18443" }
     volumes:

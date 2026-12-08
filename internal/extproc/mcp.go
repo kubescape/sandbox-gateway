@@ -19,6 +19,7 @@ type MCPRecord struct {
 	Tools            []string `json:"tools,omitempty"`
 	Batch            bool     `json:"batch,omitempty"`
 	Truncated        bool     `json:"truncated,omitempty"`
+	Unreadable       bool     `json:"unreadable,omitempty"`
 	ResponseMessages int      `json:"response_messages,omitempty"` // JSON-RPC messages in an event-stream response
 	ServerRequests   []string `json:"server_requests,omitempty"`   // methods of the requests among them
 }
@@ -29,6 +30,7 @@ type mcpState struct {
 	hasSession bool
 	methods    []string // the non-empty Mcp-Method headers
 	streamable bool     // a POST that accepts both JSON and an event stream, as MCP clients send
+	sseOnly    bool     // the client accepts an event stream and not JSON
 	encoded    bool     // the body has a content encoding or charset the scanner cannot read
 	sawBody    bool
 	body       jsonrpc.Scanner
@@ -45,7 +47,9 @@ func (m *mcpState) headersSeen(method string, h http.Header) {
 			m.methods = append(m.methods, v)
 		}
 	}
-	m.streamable = method == http.MethodPost && accepts(h, "application/json") && accepts(h, "text/event-stream")
+	jsonType, sse := accepts(h, "application/json"), accepts(h, "text/event-stream")
+	m.streamable = method == http.MethodPost && jsonType && sse
+	m.sseOnly = sse && !jsonType && !accepts(h, "application/*") && !accepts(h, "*/*")
 	m.encoded = encodedBody(h)
 }
 
@@ -75,7 +79,7 @@ func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
 	if m.version == "" && !m.hasSession && len(m.methods) == 0 && !m.streamable && !rpc {
 		return nil
 	}
-	r := &plugin.MCPRequest{ProtocolVersion: m.version, HasSession: m.hasSession}
+	r := &plugin.MCPRequest{ProtocolVersion: m.version, HasSession: m.hasSession, EventStream: m.sseOnly}
 	if rpc {
 		r.Batch, r.Truncated = msg.Batch, msg.Truncated
 		r.Calls = make([]plugin.MCPCall, 0, len(msg.Calls))
@@ -138,7 +142,7 @@ func (m *mcpState) record() *MCPRecord {
 	if r == nil {
 		return nil
 	}
-	m.rec = &MCPRecord{ProtocolVersion: r.ProtocolVersion, Batch: r.Batch, Truncated: r.Truncated}
+	m.rec = &MCPRecord{ProtocolVersion: r.ProtocolVersion, Batch: r.Batch, Truncated: r.Truncated, Unreadable: r.Unreadable}
 	for _, c := range r.Calls {
 		if c.Method != "" {
 			m.rec.Methods = append(m.rec.Methods, c.Method)
@@ -184,6 +188,12 @@ func (r *MCPRecord) gatewayAttrs(g map[string]any, server string) {
 	}
 	if r.Batch {
 		g["mcp_batch"] = true
+	}
+	if r.Truncated {
+		g["mcp_truncated"] = true
+	}
+	if r.Unreadable {
+		g["mcp_unreadable"] = true
 	}
 	if r.ResponseMessages > 0 {
 		g["mcp_response_messages"] = r.ResponseMessages

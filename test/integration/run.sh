@@ -41,6 +41,14 @@
 # function call of each response (-remove-first-tool), and the Python and Node
 # provider SDKs stream three scenarios through Envoy, trusting only the gateway
 # CA. test/sdk/check.py checks what they saw.
+#
+# MCP=1 runs the MCP job instead: the processor runs the rule evaluator of
+# pkg/evaluator, and the official Python MCP SDK opens sessions through Envoy.
+# In audit an unapproved server works and its records say would_deny; in enforce
+# it fails with the JSON-RPC error -32003, which the SDK raises without
+# retrying, while the approved server works; a server no rule names gets the
+# mcp default; and with a headers-only capture config the deny still answers
+# the call by its id, because MCP-shaped requests stream. Needs jq.
 set -euo pipefail
 cd "$(dirname "$0")"
 export ENVOY_VERSION="${ENVOY_VERSION:-v1.40.2}"
@@ -94,6 +102,89 @@ if [ "${SDK:-}" = 1 ]; then
 
   "${COMPOSE[@]}" --profile sdk run --rm -T -v "$PWD/generated:/out:ro" sdk-python \
     python check.py /out/sdk-python.jsonl /out/sdk-node.jsonl
+  echo "PASS"
+  exit 0
+fi
+
+if [ "${MCP:-}" = 1 ]; then
+  export PROCESSOR_EVALUATOR=--open-evaluator IT_POLICIES=./policies-mcp.yaml
+  sed 's/mode: audit/mode: enforce/' policies-mcp.yaml > generated/policies-mcp-enforce.yaml
+  grep -q 'mode: enforce' generated/policies-mcp-enforce.yaml
+  ! grep -q 'mode: audit' generated/policies-mcp-enforce.yaml
+  "${COMPOSE[@]}" --profile mcp build mcp-client
+  "${COMPOSE[@]}" up -d
+  for _ in $(seq 1 60); do
+    "${COMPOSE[@]}" logs --no-color origdst 2>/dev/null | grep -q 'attached: SO_ORIGINAL_DST' && break
+    sleep 1
+  done
+  fail() { echo "FAIL: $*"; exit 1; }
+  # policies FILE HOST: restarts the processor on FILE, then waits until HOST answers through the gateway.
+  policies() {
+    IT_POLICIES=$1 "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
+    "${COMPOSE[@]}" --profile mcp run --rm -T mcp-client wait "$2"
+  }
+  # mcp HOST JQ: the SDK's outcome for a session to HOST passes JQ.
+  mcp() {
+    local out
+    out="$("${COMPOSE[@]}" --profile mcp run --rm -T mcp-client "$1")"
+    echo "$out"
+    jq -e "$2" <<<"$out" >/dev/null || fail "$1: $2"
+  }
+  records() { sleep 1; "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | jq -c .record > generated/mcp-records.jsonl; }
+  # rec HOST JQ: some MCP record for HOST passes JQ.
+  rec() { jq -es --arg h "$1" "any(.[]; .authority == \$h and .mcp != null and ($2))" generated/mcp-records.jsonl >/dev/null || fail "record for $1: $2"; }
+  # once HOST: no method was sent to HOST twice, so the SDK did not retry a blocked one.
+  once() {
+    jq -es --arg h "$1" '[.[] | select(.authority == $h and .mcp != null) | .mcp.methods[]?] | group_by(.) | all(length == 1)' \
+      generated/mcp-records.jsonl >/dev/null || fail "a method was sent to $1 more than once"
+  }
+  # served HOST: how many MCP requests for HOST the mock server logged.
+  served() { "${COMPOSE[@]}" logs --no-color --no-log-prefix mock-anthropic | grep '"msg":"mcp request"' | grep -c "\"host\":\"$1\"" || true; }
+
+  echo "--- MCP, audit: an unapproved server works, and its records say would_deny"
+  policies ./policies-mcp.yaml mcp.approved.example.com
+  mcp mcp.approved.example.com '.outcome == "ok" and .tools == ["echo"] and (.text | startswith("echo from"))'
+  mcp mcp.other.example.com '.outcome == "ok"'
+  records
+  rec mcp.other.example.com '.would_deny == true and .verdict.mode == "audit" and .verdict.rule == "approvedMcpServers/http-confine" and .verdict.origin == "http/T1" and .mcp.methods == ["tools/call"]'
+  rec mcp.approved.example.com '.verdict.rule == "approvedMcpServers/http-servers" and .mcp.methods == ["tools/call"] and .mcp.response_messages == 1'
+  # Negative control: no would_deny for the approved server.
+  jq -es 'all(.[]; .authority != "mcp.approved.example.com" or .would_deny != true)' generated/mcp-records.jsonl >/dev/null \
+    || fail "a would_deny record for the approved server"
+
+  echo "--- MCP, enforce: the unapproved server fails with -32003 at once and is not retried"
+  policies ./generated/policies-mcp-enforce.yaml mcp.approved.example.com
+  mcp mcp.approved.example.com '.outcome == "ok" and (.text | startswith("echo from"))'
+  before=$(served mcp.other.example.com)
+  mcp mcp.other.example.com '.outcome == "MCPError" and .code == -32003 and (.message | contains("approvedMcpServers/http-confine")) and .seconds < 10'
+  records
+  rec mcp.other.example.com '.ended == "denied" and .verdict.action == "deny" and .verdict.mode == "enforce" and .verdict.origin == "http/T1"'
+  once mcp.other.example.com
+  [ "$(served mcp.other.example.com)" = "$before" ] || fail "a blocked request reached the server"
+
+  echo "--- MCP, the mcp default: a server no rule names"
+  policies ./policies-mcp-default.yaml mcp.unlisted.example.com
+  mcp mcp.unlisted.example.com '.outcome == "MCPError" and .code == -32003 and (.message | contains("default/mcp"))'
+  records
+  rec mcp.unlisted.example.com '.ended == "denied" and .verdict.rule == "default/mcp"'
+
+  echo "--- MCP, headers-only capture config: MCP requests still stream, so the deny answers the call"
+  printf '{"defaultLevel":"headers"}\n' > generated/capture/.config.json
+  mv generated/capture/.config.json generated/capture/config.json
+  policies ./generated/policies-mcp-enforce.yaml mcp.approved.example.com
+  # Wait for the routes to reach Envoy; the negative control: a request with no MCP shape is headers-only.
+  for _ in $(seq 1 30); do
+    "${COMPOSE[@]}" --profile mcp run --rm -T mcp-client wait mcp.approved.example.com
+    records
+    jq -es 'any(.[]; .headers_only == true)' generated/mcp-records.jsonl >/dev/null && break
+    sleep 1
+  done
+  jq -es 'any(.[]; .headers_only == true and .mcp == null)' generated/mcp-records.jsonl >/dev/null || fail "the capture config made no route headers-only"
+  mcp mcp.approved.example.com '.outcome == "ok" and (.text | startswith("echo from"))'
+  mcp mcp.other.example.com '.outcome == "MCPError" and .code == -32003 and (.message | contains("approvedMcpServers/http-confine"))'
+  records
+  rec mcp.other.example.com '.ended == "denied" and .headers_only != true'
+  rec mcp.approved.example.com '.headers_only != true and .mcp.methods == ["tools/call"]'
   echo "PASS"
   exit 0
 fi

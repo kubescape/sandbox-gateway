@@ -115,6 +115,276 @@
           },
           {
             "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/"
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "responseHeadersToRemove": [
+      "alt-svc"
+    ],
+    "requestHeadersToRemove": [
+      "x-envoy-external-address"
+    ]
+  },
+  "policy-mcp-method-rule": {
+    "name": "egress_tls",
+    "virtualHosts": [
+      {
+        "name": "all",
+        "domains": [
+          "*"
+        ],
+        "routes": [
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:mcp\\.example\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
               "prefix": "/"
             },
             "route": {
@@ -164,6 +434,91 @@
                   "stringMatch": {
                     "safeRegex": {
                       "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
                     }
                   }
                 }
@@ -356,6 +711,91 @@
               "prefix": "/",
               "headers": [
                 {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
                   "name": ":authority",
                   "stringMatch": {
                     "safeRegex": {
@@ -431,6 +871,91 @@
                   "stringMatch": {
                     "safeRegex": {
                       "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
                     }
                   }
                 }

@@ -36,7 +36,7 @@ type Evaluator struct {
 var _ plugin.Evaluator = (*Evaluator)(nil)
 
 // New returns an evaluator. With a nil registry no host is a model provider,
-// so destClass and llm targets match nothing and every request is class other.
+// so destClass modelProvider and llm targets match nothing and no request is class llm.
 // A registry that implements ErrorShapes gives the deny and stream answers.
 func New(r Registry) *Evaluator {
 	if r == nil {
@@ -96,7 +96,8 @@ type hit struct {
 // Evaluate merges the sections and decides.
 func (e *Evaluator) Evaluate(_ context.Context, r plugin.Request) plugin.Verdict {
 	req := e.newRequest(r.Host, r.Method, r.Path, r.Headers, r.Model, r.HasModel)
-	req.hostUnverified = r.HostUnverified
+	req.hostUnverified, req.mcp = r.HostUnverified, r.MCP
+	req.provider = req.provider && r.MCP == nil // an MCP request is never a model request
 	base := plugin.Verdict{Provider: req.endpoint.Provider, Model: r.Model}
 	active := activeSections(r.Sections)
 	if len(active) == 0 {

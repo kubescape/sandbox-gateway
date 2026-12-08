@@ -56,6 +56,15 @@ var routeCases = []struct {
 	)}},
 	{"policy-model-rule-with-hosts", RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{modelRule("api.openai.com", "*.openai.azure.com")}}},
 	{"policy-model-rule-without-host", RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{modelRule()}}},
+	{"policy-mcp-method-rule", RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{mcpMethodRule(nil, "mcp.example.com")}}},
+}
+
+// mcpMethodRule is a policy rule that reads the JSON-RPC method from the body.
+func mcpMethodRule(hosts []string, servers ...string) v1alpha1.HTTPSection {
+	return v1alpha1.HTTPSection{Rules: []v1alpha1.HTTPRule{{
+		Name: "mcp", Action: v1alpha1.ActionAllow,
+		Target: v1alpha1.HTTPTarget{Host: hosts, MCP: &v1alpha1.HTTPMCPTarget{Server: servers, Method: []string{"tools/list"}}},
+	}}}
 }
 
 func TestRoutesGolden(t *testing.T) {
@@ -178,15 +187,26 @@ type request struct{ scheme, authority, path string }
 // pickRoute picks the first matching route as Envoy does; safe_regex is a full RE2 match.
 func pickRoute(t *testing.T, routes []*routev3.Route, r request) (bool, int) {
 	t.Helper()
+	return pickRouteWith(t, routes, r, nil)
+}
+
+// pickRouteWith is pickRoute for a request with more headers, :method among them.
+func pickRouteWith(t *testing.T, routes []*routev3.Route, r request, more map[string]string) (bool, int) {
+	t.Helper()
 	for i, rt := range routes {
 		if rt.GetMatch().GetPrefix() != "/" {
 			t.Fatalf("route %d: match %v", i, rt.GetMatch())
 		}
 		ok := true
 		for _, h := range rt.GetMatch().GetHeaders() {
-			value := map[string]string{":scheme": r.scheme, ":authority": r.authority, ":path": r.path}[h.GetName()]
+			value, present := more[h.GetName()]
+			if v, ok := map[string]string{":scheme": r.scheme, ":authority": r.authority, ":path": r.path}[h.GetName()]; ok {
+				value, present = v, true
+			}
 			sm := h.GetStringMatch()
 			switch {
+			case h.GetPresentMatch():
+				ok = ok && present
 			case sm.GetSafeRegex() != nil:
 				ok = ok && regexp.MustCompile(`^(?:`+sm.GetSafeRegex().GetRegex()+`)$`).MatchString(value)
 			case sm.GetExact() != "":
@@ -496,5 +516,60 @@ func TestHostsThatDoNotFitAreNeverRendered(t *testing.T) {
 	}
 	if fits(authorityRegex(hostPattern{nodot: strings.Repeat(`[^:.]*a`, 400)})) {
 		t.Fatal("fits accepts a 400-wildcard regex")
+	}
+}
+
+// MCP-shaped requests stream on any host, whatever the capture level.
+func TestMCPRequestsAlwaysStream(t *testing.T) {
+	sse := "application/json, text/event-stream"
+	for _, level := range []capture.Level{capture.LevelNone, capture.LevelHeaders} {
+		routes := tlsRoutes(t, RouteInput{Capture: cfg(level)})
+		for _, c := range []struct {
+			name    string
+			headers map[string]string
+			want    bool
+		}{
+			{"protocol version header", map[string]string{":method": "GET", "mcp-protocol-version": "2025-06-18"}, true},
+			{"session header", map[string]string{":method": "DELETE", "mcp-session-id": "s-1"}, true},
+			{"POST accepting an event stream", map[string]string{":method": "POST", "accept": sse}, true},
+			{"accept in any case", map[string]string{":method": "POST", "accept": "Application/JSON, Text/Event-Stream"}, true},
+			// Negative controls: a POST that accepts only JSON, and a GET that accepts an event stream, are not the MCP shape.
+			{"POST accepting JSON", map[string]string{":method": "POST", "accept": "application/json"}, false},
+			{"GET accepting an event stream", map[string]string{":method": "GET", "accept": sse}, false},
+			{"no headers", nil, false},
+		} {
+			if got, _ := pickRouteWith(t, routes, request{"https", "mcp.unlisted.example.com", "/mcp"}, c.headers); got != c.want {
+				t.Errorf("level %s, %s: streams %v, want %v", level, c.name, got, c.want)
+			}
+		}
+	}
+}
+
+// A rule that reads the MCP method streams its hosts and servers; one with neither streams every route.
+func TestMCPMethodRulesStreamTheirHosts(t *testing.T) {
+	server := request{"https", "mcp.example.com", "/mcp"}
+	other := request{"https", "example.org", "/"}
+	confine := v1alpha1.HTTPSection{Rules: []v1alpha1.HTTPRule{{Name: "c", Action: v1alpha1.ActionDeny,
+		Target: v1alpha1.HTTPTarget{DestClass: []string{"mcp"}},
+		Except: []v1alpha1.HTTPException{{Target: &v1alpha1.HTTPTarget{MCP: &v1alpha1.HTTPMCPTarget{Server: []string{"mcp.example.com"}}}}}}}}
+	for _, c := range []struct {
+		name          string
+		section       v1alpha1.HTTPSection
+		server, other bool
+	}{
+		{"method on a server", mcpMethodRule(nil, "mcp.example.com"), true, false},
+		{"method on a server pattern", mcpMethodRule(nil, "*.example.com"), true, false},
+		{"method on a host", mcpMethodRule([]string{"mcp.example.com"}), true, false},
+		{"method with neither streams every route", mcpMethodRule(nil), true, true},
+		// Negative control: the compiled confinement names servers only, and reads no body.
+		{"servers only", confine, false, false},
+	} {
+		routes := tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelHeaders), Sections: []v1alpha1.HTTPSection{c.section}})
+		if got, _ := pickRoute(t, routes, server); got != c.server {
+			t.Errorf("%s: mcp.example.com streams %v, want %v", c.name, got, c.server)
+		}
+		if got, _ := pickRoute(t, routes, other); got != c.other {
+			t.Errorf("%s: example.org streams %v, want %v", c.name, got, c.other)
+		}
 	}
 }
