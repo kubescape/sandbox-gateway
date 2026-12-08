@@ -3,11 +3,12 @@ package evaluator
 import (
 	"net"
 	"net/http"
-	"net/netip"
 	"slices"
 	"strings"
 
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+
+	"github.com/kubescape/sandbox-gateway/internal/hostname"
 )
 
 // DestClassModelProvider is the destination class of hosted model inference
@@ -184,8 +185,8 @@ func normalizeHost(h string) string {
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}
-	if a, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil && a.Zone() == "" {
-		return a.Unmap().String()
+	if ip, ok := hostname.CanonicalIP(h); ok {
+		return ip
 	}
 	return strings.ToLower(strings.TrimSuffix(h, "."))
 }

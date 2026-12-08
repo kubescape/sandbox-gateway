@@ -325,17 +325,6 @@ services:
       v6:
         ipv6_address: fd30::27
 
-  # curl as it-pod's IPv6 address: no SNI to [fd30::30]:443.
-  curl6:
-    image: curlimages/curl:8.11.1
-    profiles: [tools]
-    depends_on: [envoy]
-    volumes:
-    - certs:/certs:ro
-    networks:
-      v6:
-        ipv6_address: fd30::21
-
   # The SDK run (run.sh with SDK=1): the provider SDKs as it-pod, trusting only the gateway
   # CA. They call the real host names on port 443; with no redirect here, each client
   # sends those connections to GATEWAY_ADDR itself (test/sdk), so the URL, SNI and Host

@@ -42,7 +42,7 @@ func writeUpstreamCert(dir, ips string) error {
 		return nil
 	}
 	var sans []net.IP
-	for _, ip := range strings.Split(ips, ",") {
+	for ip := range strings.SplitSeq(ips, ",") {
 		a := net.ParseIP(strings.TrimSpace(ip))
 		if a == nil {
 			return fmt.Errorf("upstream ip %q", ip)
