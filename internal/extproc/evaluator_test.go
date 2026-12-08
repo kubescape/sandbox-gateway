@@ -549,11 +549,14 @@ func TestRepeatedEvaluatorTimeoutsCapCalls(t *testing.T) {
 	if r := run(st); immediateBody(r) != fakeDenyBody(RuleEvaluatorTimeout) {
 		t.Fatalf("first: %v", r)
 	}
+	// Records are emitted after the response is sent; wait so they stay in order.
+	h.waitRecords(t, 1)
 	// 2: Evaluate stalls in the last slot; DenyResponse finds none, so the
 	// framework answers.
 	if r := run(h.stream(t)); immediateBody(r) != frameworkBody {
 		t.Fatalf("second: %v", r)
 	}
+	h.waitRecords(t, 2)
 	if n := h.srv.StuckEvaluatorCalls(); n != 2 {
 		t.Fatalf("stuck = %d", n)
 	}
