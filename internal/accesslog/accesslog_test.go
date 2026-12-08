@@ -110,7 +110,7 @@ func TestEveryEntryWithAServerNameIsTouched(t *testing.T) {
 	go s.Run(ctx)
 	c := serve(t, s)
 
-	// The listener's own log: a failed handshake, and a connection with no server name.
+	// TCP entries, as a listener log sends them: a failed handshake, and a connection with no server name.
 	failed := tlsCommon("pinned.example.com")
 	failed.DownstreamTransportFailureReason = "TLS_error:|268435574:SSL routines:OPENSSL_internal:TLSV1_ALERT_UNKNOWN_CA:TLS_error_end"
 	failed.UpstreamTransportFailureReason = "up"

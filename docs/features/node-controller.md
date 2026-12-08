@@ -19,7 +19,7 @@ Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds the clusters, the ADS config
 |---|---|---|---|
 | `/run/kubescape-sandbox/xds.sock` | node controller (gRPC) | Envoy | delta ADS: listeners, routes and leaf certificates on one stream |
 | `/run/kubescape-sandbox/gateway.sock` | node controller (HTTP) | Envoy | `GET /healthz/certs` for the health listener |
-| `/run/kubescape-sandbox/access-log.sock` | node controller (gRPC) | Envoy | the access log service: the egress listener's and the HTTP chains' logs |
+| `/run/kubescape-sandbox/access-log.sock` | node controller (gRPC) | Envoy | the access log service: the HTTP chains' logs |
 | `/run/kubescape-sandbox/processor-health.sock` | processor (HTTP) | Envoy | `GET /healthz/processor` for the health listener |
 | `/run/kubescape-sandbox/extproc.sock` | processor | Envoy | `ext_proc` |
 | `/run/sandbox-gateway/envoy-admin.sock` | Envoy | node controller | server info and overload gauges for the node status |
@@ -76,20 +76,17 @@ The listener never parses PROXY protocol: the pod writes the first bytes of the 
 
 ### The access log
 
-Envoy sends two access logs to the node controller over its gRPC access log service (`access_log` cluster, `-access-log-listen`):
+Envoy sends the access log of both HTTP chains' connection manager (`http_grpc`, log name `egress_http`) to the node controller over its gRPC access log service (`access_log` cluster, `-access-log-listen`). A request is logged when it ends, and every minute while it streams (`access_log_options.access_log_flush_interval`, `-access-log-flush-interval`, at least 1ms: Envoy refuses less, so the node controller refuses it at start).
 
-| Log name | Where | Logged |
-|---|---|---|
-| `egress_listener` | the egress listener (`tcp_grpc`) | every connection when it closes, and every connection refused before a chain (no pod source). Handshakes that fail are only seen here |
-| `egress_http` | the connection manager of both HTTP chains (`http_grpc`) | every request when it ends, and every minute while it streams (`access_log_options.access_log_flush_interval`, `-access-log-flush-interval`) |
+Each entry carries the source, the requested server name (`tls_properties.tls_sni_hostname`, which Envoy fills from the requested server name), the filter chain (custom tag `chain`, `%FILTER_CHAIN_NAME%`), the upstream TLS failure reason, the bytes received and the response flags. `internal/accesslog` reads them into an `Entry`. When the SNI-less path adds its synthetic `*.nosni.invalid` names, they will arrive the same way and be touched like any other name.
 
-Each entry carries the source, the requested server name (`tls_properties.tls_sni_hostname`, which Envoy fills from the requested server name, so the listener filter's synthetic `*.nosni.invalid` names arrive too), the filter chain (custom tag `chain`, `%FILTER_CHAIN_NAME%`), the downstream and upstream TLS failure reasons, the bytes received and the response flags. `internal/accesslog` reads them into an `Entry`.
+The listener itself logs nothing yet. A listener-level `tcp_grpc` log would also see failed handshakes and their downstream failure reason, which the failure reports need. But Envoy has no drop path for TCP entries: with a bootstrap that lacks the `access_log` cluster (an older chart), Envoy still accepts the listener and its buffer of TCP entries grows with every closed connection. It comes back with the failure reports, together with a guard against that skew. The receiver already reads TCP entries.
 
 Today the node controller uses one field: every entry with a server name calls `Minter.Touch`, so a name in use is not released as idle (see "Minting"). Touch matches any spelling: the module lowercases the requested server name, while Envoy asks for the leaf as the client sent it. `Server.OnEntry` is where per-pod failure reports will read the other fields.
 
-Envoy must never wait on the node controller: a gRPC access log stream that stops reading backs up in Envoy (TCP entries have no drop path there). So the receiver only parses and queues. One worker drains a queue of 4096 entries and touches each name once per batch it drains, so a busy name costs one minter lock per batch, not per request; an entry that finds the queue full is dropped and counted. A message over 1 MiB ends its stream; Envoy opens a new one on its next flush (it flushes at 16 KiB or every second). The counters are on the debug server's `/stats` under `access_log`: `streams` (open now), `messages`, `entries`, `touched`, `dropped`, `queued`.
+Envoy must never wait on the node controller: a gRPC access log stream that stops reading backs up in Envoy. So the receiver only parses and queues. One worker drains a queue of 4096 entries and touches each name once per batch it drains, so a busy name costs one minter lock per batch, not per request; an entry that finds the queue full is dropped and counted. A message over 1 MiB ends its stream; Envoy opens a new one on its next flush (it flushes at 16 KiB or every second). The counters are on the debug server's `/stats` under `access_log`: `streams` (open now), `messages`, `entries`, `touched`, `dropped`, `queued`.
 
-Why the periodic flush: a connection manager logs a request only when it ends, and the listener a connection only when it closes, so without it a stream open for longer than the idle time would never touch its name. The listener has no periodic option; `access_log_flush_interval` is the connection manager's, checked against the 1.40.2 source (`conn_manager_impl.cc` logs `DownstreamPeriodic` on a timer while the request is incomplete). The stdout log filters out `DownstreamPeriodic`, so it stays one line per request. `flush_access_log_on_new_request` is not set: a request's end entry already touches, and the start entry would double the traffic. A connection held open with no request in flight logs nothing until it closes; its name can be released meanwhile, which only costs a fresh mint on the next handshake (open connections keep their TLS context). The node controller warns at start when `-access-log-flush-interval` is not under half of `-idle-after`.
+Why the periodic flush: a connection manager logs a request only when it ends, so without it a stream open for longer than the idle time would never touch its name. `access_log_flush_interval` is the connection manager's (a listener log has no periodic option), checked against the 1.40.2 source (`conn_manager_impl.cc` logs `DownstreamPeriodic` on a timer while the request is incomplete). The stdout log filters out `DownstreamPeriodic`, so it stays one line per request. `flush_access_log_on_new_request` is not set: a request's end entry already touches, and the start entry would double the traffic. A connection held open with no request in flight logs nothing until it closes; its name can be released meanwhile, which only costs a fresh mint on the next handshake (open connections keep their TLS context). The node controller warns at start when `-access-log-flush-interval` is not under half of `-idle-after`.
 
 ### The original destination
 
@@ -269,7 +266,7 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-mint-rate`, `-mint-burst`, `-mint-max-delay` | 100, 50, 1.5s | the global mint rate limit; a negative rate turns it off |
 | `-idle-after` | 20m | idle release; negative never releases |
 | `-access-log-listen` | `unix:///run/kubescape-sandbox/access-log.sock` | the access log service |
-| `-access-log-flush-interval` | 1m | how often a long HTTP stream is logged before it ends; keep it under half of `-idle-after` |
+| `-access-log-flush-interval` | 1m | how often a long HTTP stream is logged before it ends; at least 1ms, and keep it under half of `-idle-after` |
 | `-leaf-ttl`, `-renew-every` | 1h, 1m | leaves |
 | `-issuer-url` | | base URL of the operator's signing endpoint (https); see "The intermediate from the operator" |
 | `-issuer-token` | `/var/run/secrets/sandbox-gateway/token` | projected token, audience `sandbox-gateway.kubescape.io` |
@@ -381,12 +378,12 @@ Pods the view leaves out:
 
 | Rule | Check |
 |---|---|
-| Touch | HTTP and TCP entries over two messages (the second with no identifier): each server name is touched, the synthetic `*.nosni.invalid` one included, an entry with none is not, and source, chain, failure reasons, bytes and flags are read |
+| Touch | HTTP and TCP entries over two messages (the second with no identifier): each server name is touched, a `.invalid` one included, an entry with none is not, and source, chain, failure reasons, bytes and flags are read |
 | Bounds | with no worker and a queue of 3, 100 entries: the stream is answered at once (Recv never waits), 97 are dropped and counted, and the 3 queued are touched once the worker runs |
 | Message bound | a message over 1 MiB fails its stream; the next stream works |
 | Busy vs idle | a real `ads.Minter`: one entry a minute for an hour keeps a name past the 20-minute idle time, and the name next to it with none is released |
 
-`internal/xds` checks that the egress listener logs to `access_log` as `egress_listener`, that both connection managers log as `egress_http` with the chain tag and the configured flush interval, that stdout excludes periodic entries, and that the health listener logs nothing to the node controller.
+`internal/xds` checks that both connection managers log to `access_log` as `egress_http` with the chain tag and the configured flush interval, that stdout excludes periodic entries, that neither listener has a listener-level log (negative control: the listener `tcp_grpc` log put back fails it), and that a flush interval under 1ms is refused while 1ms renders as 1ms (negative control: without the check, 1ns and 999µs are accepted).
 
 `internal/intermediate` runs the client against an `httptest` issuer that signs the way the operator does and serves TLS from a root-signed leaf. Each security check has a negative control: the test case that must fail when that check is removed was run with the check removed, and failed.
 

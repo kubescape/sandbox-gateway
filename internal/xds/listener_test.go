@@ -423,8 +423,7 @@ func TestHealthListener(t *testing.T) {
 	}
 }
 
-// Every connection and every HTTP stream on the redirect listener is logged to the node
-// controller with its chain, and a long stream is logged before it ends.
+// Every HTTP stream is logged to the node controller with its chain, and a long one before it ends.
 func TestTheRedirectListenerLogsToTheAccessLogService(t *testing.T) {
 	c := Config{AccessLogFlushInterval: 90 * time.Second}
 	l, err := c.Egress(pods())
@@ -454,7 +453,10 @@ func TestTheRedirectListenerLogsToTheAccessLogService(t *testing.T) {
 		}
 		t.Errorf("%s: no %T access log", where, cfg)
 	}
-	grpcLog("listener", l.GetAccessLog(), &grpcaccesslogv3.TcpGrpcAccessLogConfig{}, ListenerLog)
+	// No listener TCP log yet: Envoy never drops TCP entries, so an old bootstrap without the cluster would grow memory.
+	if len(l.GetAccessLog()) != 0 {
+		t.Errorf("the listener has access logs %v", l.GetAccessLog())
+	}
 	n := 0
 	for _, fc := range l.GetFilterChains() {
 		for _, f := range fc.GetFilters() {
@@ -483,5 +485,26 @@ func TestTheRedirectListenerLogsToTheAccessLogService(t *testing.T) {
 	}
 	if h, err := c.Health(nil); err != nil || len(h.GetAccessLog()) != 0 {
 		t.Errorf("the health listener logs nothing to the node controller: %v, %v", h.GetAccessLog(), err)
+	}
+}
+
+// Envoy refuses a flush interval under 1ms, which would NACK every listener update.
+func TestAFlushIntervalUnderAMillisecondIsRefused(t *testing.T) {
+	for _, d := range []time.Duration{time.Nanosecond, 999 * time.Microsecond} {
+		if _, err := (Config{AccessLogFlushInterval: d}).Egress(pods()); err == nil {
+			t.Errorf("%v: accepted", d)
+		}
+	}
+	// Negative control: 1ms is Envoy's floor and renders as 0.001s.
+	l, err := Config{AccessLogFlushInterval: time.Millisecond}.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hcm hcmv3.HttpConnectionManager
+	if err := l.GetFilterChains()[0].GetFilters()[0].GetTypedConfig().UnmarshalTo(&hcm); err != nil {
+		t.Fatal(err)
+	}
+	if got := hcm.GetAccessLogOptions().GetAccessLogFlushInterval().AsDuration(); got != time.Millisecond {
+		t.Fatalf("flush interval %v, want 1ms", got)
 	}
 }

@@ -632,28 +632,5 @@
     }
   ],
   "listenerFiltersTimeout": "1s",
-  "continueOnListenerFiltersTimeout": true,
-  "accessLog": [
-    {
-      "name": "envoy.access_loggers.tcp_grpc",
-      "typedConfig": {
-        "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.TcpGrpcAccessLogConfig",
-        "commonConfig": {
-          "logName": "egress_listener",
-          "grpcService": {
-            "envoyGrpc": {
-              "clusterName": "access_log"
-            }
-          },
-          "transportApiVersion": "V3",
-          "customTags": [
-            {
-              "tag": "chain",
-              "value": "%FILTER_CHAIN_NAME%"
-            }
-          ]
-        }
-      }
-    }
-  ]
+  "continueOnListenerFiltersTimeout": true
 }

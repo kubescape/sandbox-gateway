@@ -16,7 +16,7 @@ import (
 // DefaultQueue is how many entries wait for the worker before new ones are dropped.
 const DefaultQueue = 4096
 
-// ChainTag is the custom tag the listener and HCM loggers put the filter chain name in.
+// ChainTag is the custom tag the loggers put the filter chain name in.
 const ChainTag = "chain"
 
 // MaxMessageBytes bounds one message from Envoy; Envoy flushes at 16 KiB.

@@ -45,8 +45,8 @@ import (
 
 func main() {
 	listen := flag.String("listen", "unix:///run/kubescape-sandbox/xds.sock", "gRPC address of the ADS server Envoy fetches listeners and certificates from: unix:///path or host:port")
-	accessLogListen := flag.String("access-log-listen", "unix:///run/kubescape-sandbox/access-log.sock", "gRPC address of the access log service Envoy sends the egress listener's and HTTP chains' logs to; each SNI logged keeps its leaf from idle release")
-	accessLogFlush := flag.Duration("access-log-flush-interval", time.Minute, "how often a long HTTP stream is logged before it ends; keep it under half of -idle-after")
+	accessLogListen := flag.String("access-log-listen", "unix:///run/kubescape-sandbox/access-log.sock", "gRPC address of the access log service Envoy sends the HTTP chains' log to; each SNI logged keeps its leaf from idle release")
+	accessLogFlush := flag.Duration("access-log-flush-interval", time.Minute, "how often a long HTTP stream is logged before it ends; at least 1ms, and keep it under half of -idle-after")
 	gatewaySock := flag.String("gateway-socket", "unix:///run/kubescape-sandbox/gateway.sock", "HTTP address of the health listener's certificate path (GET /healthz/certs)")
 	adminSock := flag.String("envoy-admin", "/run/sandbox-gateway/envoy-admin.sock", "Envoy's admin unix socket; read for the node status")
 	processorHealth := flag.String("processor-health-socket", "/run/kubescape-sandbox/processor-health.sock", "the processor's health unix socket; read for the node status")
