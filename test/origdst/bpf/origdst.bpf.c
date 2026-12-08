@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR Apache-2.0)
 //
 // Answers SO_ORIGINAL_DST on the gateway listener's accepted sockets from the conns table,
-// the way node-agent's redirect does: at SOL_IP a sockaddr_in for an IPv4 destination, at
-// SOL_IPV6 (IP6T_SO_ORIGINAL_DST) a sockaddr_in6, an IPv4 destination in its mapped form.
+// following node-agent's rules: at SOL_IP a sockaddr_in for an IPv4 destination, at
+// SOL_IPV6 (IP6T_SO_ORIGINAL_DST) a sockaddr_in6, an IPv4 destination in its mapped form;
+// EPERM with no entry, for an entry that points back at the listener, and for an IPv6
+// destination asked at SOL_IP. It does not check that the socket's local address is the
+// gateway's: it answers on any address on the listener's port.
 //
 // The redirect rewrites the destination at connect time, in a cgroup hook, so netfilter
 // has no NAT entry and the kernel has no answer to SO_ORIGINAL_DST. Envoy's stock
@@ -60,6 +63,14 @@ static __always_inline int is_mapped(const __u8 *a)
 	return a[10] == 0xff && a[11] == 0xff;
 }
 
+static __always_inline int same16(const __u8 *a, const __u8 *b)
+{
+	for (int i = 0; i < 16; i++)
+		if (a[i] != b[i])
+			return 0;
+	return 1;
+}
+
 SEC("cgroup/getsockopt")
 int origdst(struct bpf_sockopt *ctx)
 {
@@ -71,24 +82,32 @@ int origdst(struct bpf_sockopt *ctx)
 		return 1;
 
 	// The key is the client side of the connection: for an accepted socket, the peer. A
-	// dual-stack socket holds an IPv4 peer in its mapped form already.
+	// dual-stack socket holds an IPv4 peer in its mapped form already. local is the
+	// socket's own address, in the same form.
 	struct conn_key k = {};
+	__u8 local[16] = {};
 	if (sk->family == AF_INET) {
-		__u32 peer = sk->dst_ip4;
-		k.addr[10] = 0xff;
-		k.addr[11] = 0xff;
+		__u32 peer = sk->dst_ip4, self = sk->src_ip4;
+		k.addr[10] = k.addr[11] = local[10] = local[11] = 0xff;
 		__builtin_memcpy(&k.addr[12], &peer, 4);
+		__builtin_memcpy(&local[12], &self, 4);
 	} else if (sk->family == AF_INET6) {
 		__u32 peer[4] = {sk->dst_ip6[0], sk->dst_ip6[1], sk->dst_ip6[2], sk->dst_ip6[3]};
+		__u32 self[4] = {sk->src_ip6[0], sk->src_ip6[1], sk->src_ip6[2], sk->src_ip6[3]};
 		__builtin_memcpy(k.addr, peer, 16);
+		__builtin_memcpy(local, self, 16);
 	} else {
 		return 1;
 	}
 	k.port = bpf_ntohs(sk->dst_port);
 
+	// No entry: refused (EPERM), also over an answer the kernel had, as node-agent does.
 	struct conn_val *v = bpf_map_lookup_elem(&conns, &k);
 	if (!v)
-		return 1; // not a redirected connection: leave the kernel's error in place
+		return 0;
+	// A destination that is this listener itself would loop: refused too.
+	if (v->port == listen_port && same16(v->addr, local))
+		return 0;
 
 	if (v6) {
 		struct sockaddr_in6 *sa6 = ctx->optval;

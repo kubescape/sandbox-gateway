@@ -1087,6 +1087,15 @@ l4next6 fd30::24 "$n6" v6-l4-noentry.json
 if grep -qF '"upstream_host":"[fd30::' generated/v6-l4-noentry.json; then
   echo "FAIL: an IPv6 connection with no entry in the connection table was forwarded"; exit 1
 fi
+# Negative control: a recorded destination that is the listener itself is refused, not looped.
+n6=$(l4count6 fd30::27)
+out=$(raw6 client6-loop --send 'PING\r\n')
+echo "loop: $out"
+l4next6 fd30::27 "$n6" v6-l4-loop.json
+grep -qF '"orig_dst":"[fd30::10]:18443"' generated/v6-l4-loop.json
+if grep -qF '"upstream_host":"[fd30::' generated/v6-l4-loop.json; then
+  echo "FAIL: a connection whose destination is the listener was forwarded"; exit 1
+fi
 
 # Before the no-SNI check: a node controller restart drops its chains, which would drain.
 echo "--- IPv6: a dual-stack pod moving to enforce is a matcher update; its held IPv6 connection keeps working"

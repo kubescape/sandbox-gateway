@@ -100,8 +100,12 @@ func main() {
 		ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
 		TLSCluster: *tlsCluster, ListenerFilter: *listenerFilter, AccessLogFlushInterval: *accessLogFlush,
 		NoSNI: *listenerFilter == xds.ListenerFilterModule && *noSNICap > 0, NoSNICache: *noSNICache,
-		IPv4Only: !ipv6Available(),
 	}
+	hasIPv6, probeErr := ipv6Support(openIPv6Socket, 5, time.Second)
+	if probeErr != nil {
+		fatal(log, "probe for IPv6", probeErr)
+	}
+	listeners.IPv4Only = !hasIPv6
 	if listeners.NoSNI {
 		warning, err := nosni.CheckIdle(*noSNIIdle, *noSNICache, *accessLogFlush)
 		if err != nil {
@@ -114,7 +118,7 @@ func main() {
 	if _, err := listeners.Egress(nil, nil); err != nil {
 		fatal(log, "listener config", err)
 	}
-	log.Info("redirect listener", "listenerFilter", *listenerFilter, "nosni_chains", listeners.NoSNI, "ipv4Only", listeners.IPv4Only)
+	log.Info("redirect listener", "listenerFilter", *listenerFilter, "nosni_chains", listeners.NoSNI, "ipv4_only", listeners.IPv4Only)
 
 	// The intermediate: from the operator, or from a stand-in root in test stacks.
 	authority := ca.NewAuthority(*leafTTL, nil)
@@ -347,16 +351,6 @@ func main() {
 func routeVars(s *ads.Server) map[string]any {
 	current, acked, rejected, reason := s.RouteVersion()
 	return map[string]any{"version": current, "acked": acked, "rejected": rejected, "reject_reason": reason, "pushes": s.Stats.RoutePush.Load()}
-}
-
-// ipv6Available reports whether the kernel has IPv6 sockets; Envoy, on the same node, could not bind [::] without them.
-func ipv6Available() bool {
-	l, err := net.Listen("tcp6", "[::]:0")
-	if err != nil {
-		return false
-	}
-	_ = l.Close()
-	return true
 }
 
 // localAddrs returns the addresses of this network namespace's interfaces. The

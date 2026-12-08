@@ -84,6 +84,14 @@ type Policy struct {
 // NewPolicy prepares cfg. A nil mask replaces the value of each credential
 // header with "[masked]".
 func NewPolicy(cfg Config, mask MaskFunc) *Policy {
+	// An IP-literal rule host is compared in the form request hosts take.
+	rules := slices.Clone(cfg.Rules)
+	for i := range rules {
+		if ip, ok := canonicalIP(rules[i].Host); ok {
+			rules[i].Host = ip
+		}
+	}
+	cfg.Rules = rules
 	p := &Policy{cfg: cfg, mask: mask, maxFrag: DefaultMaxFragmentBytes, maxTx: DefaultMaxTransactionBytes}
 	if cfg.MaxFragmentBytes > 0 {
 		p.maxFrag = int(cfg.MaxFragmentBytes)
@@ -160,10 +168,19 @@ func normalizeHost(h string) string {
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}
-	if a, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil && a.Zone() == "" {
-		return a.Unmap().String()
+	if ip, ok := canonicalIP(h); ok {
+		return ip
 	}
 	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+// canonicalIP is an IP literal, bracketed or not, in canonical form, IPv4-mapped as IPv4.
+func canonicalIP(h string) (string, bool) {
+	a, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(h), "[]"))
+	if err != nil || a.Zone() != "" {
+		return "", false
+	}
+	return a.Unmap().String(), true
 }
 
 // ParseConfig reads a capture config and refuses unknown fields and levels.

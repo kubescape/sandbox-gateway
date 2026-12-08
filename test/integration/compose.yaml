@@ -135,7 +135,7 @@ services:
     network_mode: none
     # Each filled client takes 32768 conns entries; 16 fill the map, so a seventeenth needs a bigger max_entries in origdst.bpf.c.
     command: ["--pin", "/sys/fs/bpf/${IT_PROJECT:-sandbox-gateway-it}",
-              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25,172.30.0.41=172.30.0.30:8443,172.30.0.42=172.30.0.30:9443,fd30::21=[fd30::30]:443,fd30::22=[fd30::30]:8080,fd30::26=[fd30::31]:6379"]
+              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25,172.30.0.41=172.30.0.30:8443,172.30.0.42=172.30.0.30:9443,fd30::21=[fd30::30]:443,fd30::22=[fd30::30]:8080,fd30::26=[fd30::31]:6379,fd30::27=[fd30::10]:18443"]
     volumes:
     - /sys/fs/cgroup:/sys/fs/cgroup
     - /sys/fs/bpf:/sys/fs/bpf
@@ -287,7 +287,7 @@ services:
         ipv4_address: 172.30.0.21
 
   # IPv6 pods on the "v6" network: the IPv6 addresses node.yaml gives it-pod, other-pod,
-  # unredirected-pod and l4-audit-pod, and one that is no pod's. They dial [fd30::10].
+  # unredirected-pod, l4-audit-pod and l4-enforce-pod, and one that is no pod's. They dial [fd30::10].
   client6: &client6
     <<: *client
     networks:
@@ -317,6 +317,13 @@ services:
     networks:
       v6:
         ipv6_address: fd30::26
+
+  # l4-enforce-pod's IPv6 address, whose recorded destination is the listener itself.
+  client6-loop:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::27
 
   # curl as it-pod's IPv6 address: no SNI to [fd30::30]:443.
   curl6:
