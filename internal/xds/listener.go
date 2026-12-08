@@ -22,9 +22,11 @@ import (
 
 	xdscorev3 "github.com/cncf/xds/go/xds/core/v3"
 	matcherv3 "github.com/cncf/xds/go/xds/type/matcher/v3"
+	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	networkinputsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/matching/common_inputs/network/v3"
+	tracingv3 "github.com/envoyproxy/go-control-plane/envoy/type/tracing/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -32,9 +34,11 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"sigs.k8s.io/yaml"
 
+	"github.com/kubescape/sandbox-gateway/internal/accesslog"
 	"github.com/kubescape/sandbox-gateway/internal/ads"
 
 	// The chain templates name these extensions by type URL.
+	grpcaccesslogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
 	dynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/dynamic_modules/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
@@ -99,9 +103,13 @@ type Config struct {
 	// ListenerFilter detects the protocol: ListenerFilterStock (default) or
 	// ListenerFilterModule.
 	ListenerFilter string
+	// AccessLogFlushInterval is how often a long HTTP stream is logged before it ends. Default 1m.
+	AccessLogFlushInterval time.Duration
 	// Clusters defined in Envoy's bootstrap.
 	ExtProcCluster, TLSCluster, PlainCluster      string
 	ProcessorHealthCluster, NodeControllerCluster string
+	// AccessLogCluster is the node controller's access log service.
+	AccessLogCluster string
 }
 
 func (c Config) withDefaults() Config {
@@ -120,6 +128,9 @@ func (c Config) withDefaults() Config {
 	if c.ListenerFilter == "" {
 		c.ListenerFilter = ListenerFilterStock
 	}
+	if c.AccessLogFlushInterval <= 0 {
+		c.AccessLogFlushInterval = time.Minute
+	}
 	def := func(v *string, d string) {
 		if *v == "" {
 			*v = d
@@ -130,6 +141,7 @@ func (c Config) withDefaults() Config {
 	def(&c.PlainCluster, "orig_dst")
 	def(&c.ProcessorHealthCluster, "processor_health")
 	def(&c.NodeControllerCluster, "node_controller")
+	def(&c.AccessLogCluster, "access_log")
 	return c
 }
 
@@ -193,6 +205,10 @@ func (c Config) Egress(sources []netip.Addr) (*listenerv3.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	accessLog, err := c.listenerAccessLog()
+	if err != nil {
+		return nil, err
+	}
 	return &listenerv3.Listener{
 		Name: EgressListener,
 		Address: &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
@@ -207,11 +223,34 @@ func (c Config) Egress(sources []netip.Addr) (*listenerv3.Listener, error) {
 		ContinueOnListenerFiltersTimeout: true,
 		FilterChains:                     chains,
 		FilterChainMatcher:               m,
+		AccessLog:                        accessLog,
 	}, nil
 }
 
+// Log names of the egress listener's two access logs.
+const (
+	ListenerLog = "egress_listener"
+	HTTPLog     = "egress_http"
+)
+
+// listenerAccessLog logs every connection when it closes, failed handshakes and refused sources included.
+func (c Config) listenerAccessLog() ([]*accesslogv3.AccessLog, error) {
+	a, err := anypb.New(&grpcaccesslogv3.TcpGrpcAccessLogConfig{CommonConfig: &grpcaccesslogv3.CommonGrpcAccessLogConfig{
+		LogName:             ListenerLog,
+		TransportApiVersion: corev3.ApiVersion_V3,
+		GrpcService: &corev3.GrpcService{TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{
+			EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{ClusterName: c.AccessLogCluster},
+		}},
+		CustomTags: []*tracingv3.CustomTag{{Tag: accesslog.ChainTag, Type: &tracingv3.CustomTag_Value{Value: "%FILTER_CHAIN_NAME%"}}},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	return []*accesslogv3.AccessLog{{Name: "envoy.access_loggers.tcp_grpc", ConfigType: &accesslogv3.AccessLog_TypedConfig{TypedConfig: a}}}, nil
+}
+
 func (c Config) checkClusters() error {
-	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster} {
+	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster} {
 		if !clusterName.MatchString(cl) {
 			return fmt.Errorf("xds: %q is not a cluster name", cl)
 		}
@@ -270,8 +309,10 @@ func (c Config) chain(file, name, cluster string) (*listenerv3.FilterChain, erro
 	err := chainTemplates.ExecuteTemplate(&buf, file, struct {
 		Name, StatPrefix, Cluster, DefaultSecret, TLSConnectTimeout   string
 		ExtProcCluster, ProcessorHealthCluster, NodeControllerCluster string
-	}{name, StatPrefix(name), cluster, ads.DefaultName, fmt.Sprintf("%.3fs", c.TLSConnectTimeout.Seconds()),
-		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster})
+		AccessLogCluster, AccessLogFlushInterval, HTTPLog, ChainTag   string
+	}{name, StatPrefix(name), cluster, ads.DefaultName, seconds(c.TLSConnectTimeout),
+		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster,
+		c.AccessLogCluster, seconds(c.AccessLogFlushInterval), HTTPLog, accesslog.ChainTag})
 	if err != nil {
 		return nil, fmt.Errorf("xds: %s: %w", file, err)
 	}
@@ -288,6 +329,8 @@ func (c Config) chain(file, name, cluster string) (*listenerv3.FilterChain, erro
 	}
 	return fc, nil
 }
+
+func seconds(d time.Duration) string { return fmt.Sprintf("%.3fs", d.Seconds()) }
 
 func input(name string, msg proto.Message) (*xdscorev3.TypedExtensionConfig, error) {
 	a, err := anypb.New(msg)

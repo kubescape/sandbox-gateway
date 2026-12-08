@@ -468,3 +468,25 @@ func TestTheReleasedSetIsBoundedByTheCap(t *testing.T) {
 		t.Fatalf("released set holds %d (%d ordered), cap 3", len(m.released), len(m.releaseOrder))
 	}
 }
+
+// The access log reports the SNI lowercased by the listener filter, while Envoy asked for it as sent.
+func TestTouchInAnyCaseKeepsEverySpelling(t *testing.T) {
+	clk := newClock()
+	m, _ := newTestMinter(t, clk, MinterConfig{IdleAfter: 10 * time.Minute, IdleJitter: -1})
+	ctx := context.Background()
+	for _, n := range []string{"API.Example.com", "api.example.COM", "idle.example.com"} {
+		if _, err := m.Get(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clk.add(9 * time.Minute)
+	m.Touch("api.example.com")
+	m.Touch("never.example.com") // not cached: nothing to do
+	clk.add(2 * time.Minute)
+	if gone := m.Sweep(); !slices.Equal(gone, []string{"idle.example.com"}) {
+		t.Fatalf("swept %v, want only the idle name", gone)
+	}
+	if names := m.Names(); !slices.Equal(names, []string{"API.Example.com", "api.example.COM"}) {
+		t.Fatalf("names %v", names)
+	}
+}

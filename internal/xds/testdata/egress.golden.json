@@ -72,6 +72,14 @@
             "accessLog": [
               {
                 "name": "envoy.access_loggers.stdout",
+                "filter": {
+                  "logTypeFilter": {
+                    "types": [
+                      "DownstreamPeriodic"
+                    ],
+                    "exclude": true
+                  }
+                },
                 "typedConfig": {
                   "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
                   "logFormat": {
@@ -106,8 +114,32 @@
                     }
                   }
                 }
+              },
+              {
+                "name": "envoy.access_loggers.http_grpc",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+                  "commonConfig": {
+                    "logName": "egress_http",
+                    "grpcService": {
+                      "envoyGrpc": {
+                        "clusterName": "access_log"
+                      }
+                    },
+                    "transportApiVersion": "V3",
+                    "customTags": [
+                      {
+                        "tag": "chain",
+                        "value": "%FILTER_CHAIN_NAME%"
+                      }
+                    ]
+                  }
+                }
               }
             ],
+            "accessLogOptions": {
+              "accessLogFlushInterval": "60s"
+            },
             "useRemoteAddress": true,
             "skipXffAppend": true,
             "upgradeConfigs": [
@@ -218,6 +250,14 @@
             "accessLog": [
               {
                 "name": "envoy.access_loggers.stdout",
+                "filter": {
+                  "logTypeFilter": {
+                    "types": [
+                      "DownstreamPeriodic"
+                    ],
+                    "exclude": true
+                  }
+                },
                 "typedConfig": {
                   "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
                   "logFormat": {
@@ -252,8 +292,32 @@
                     }
                   }
                 }
+              },
+              {
+                "name": "envoy.access_loggers.http_grpc",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+                  "commonConfig": {
+                    "logName": "egress_http",
+                    "grpcService": {
+                      "envoyGrpc": {
+                        "clusterName": "access_log"
+                      }
+                    },
+                    "transportApiVersion": "V3",
+                    "customTags": [
+                      {
+                        "tag": "chain",
+                        "value": "%FILTER_CHAIN_NAME%"
+                      }
+                    ]
+                  }
+                }
               }
             ],
+            "accessLogOptions": {
+              "accessLogFlushInterval": "60s"
+            },
             "useRemoteAddress": true,
             "skipXffAppend": true,
             "upgradeConfigs": [
@@ -568,5 +632,28 @@
     }
   ],
   "listenerFiltersTimeout": "1s",
-  "continueOnListenerFiltersTimeout": true
+  "continueOnListenerFiltersTimeout": true,
+  "accessLog": [
+    {
+      "name": "envoy.access_loggers.tcp_grpc",
+      "typedConfig": {
+        "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.TcpGrpcAccessLogConfig",
+        "commonConfig": {
+          "logName": "egress_listener",
+          "grpcService": {
+            "envoyGrpc": {
+              "clusterName": "access_log"
+            }
+          },
+          "transportApiVersion": "V3",
+          "customTags": [
+            {
+              "tag": "chain",
+              "value": "%FILTER_CHAIN_NAME%"
+            }
+          ]
+        }
+      }
+    }
+  ]
 }

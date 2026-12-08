@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -132,7 +133,7 @@ type Minter struct {
 
 	mu       sync.Mutex
 	names    map[string]time.Time // cached name -> last asked for or touched
-	lower    map[string]int       // lower-cased name -> cached names that map to it
+	lower    map[string][]string  // lower-cased name -> the cached spellings of it
 	pending  map[string]chan struct{}
 	inFlight int // new names holding a cap slot while they wait or mint
 	// released holds names released as idle, oldest first, at most Cap.
@@ -149,7 +150,7 @@ func NewMinter(leaves Leaves, cfg MinterConfig) *Minter {
 		leaves: leaves, cfg: cfg,
 		lim:      newLimiter(cfg.Rate, cfg.Burst, cfg.MaxDelay, cfg.Now()),
 		names:    map[string]time.Time{},
-		lower:    map[string]int{},
+		lower:    map[string][]string{},
 		pending:  map[string]chan struct{}{},
 		released: map[string]time.Time{},
 	}
@@ -283,7 +284,8 @@ func (m *Minter) mint(ctx context.Context, name string, limited bool, done chan 
 		delete(m.pending, name)
 		if cached {
 			m.names[name] = m.cfg.Now()
-			m.lower[strings.ToLower(name)]++
+			lc := strings.ToLower(name)
+			m.lower[lc] = append(m.lower[lc], name)
 		}
 		close(done)
 		m.mu.Unlock()
@@ -338,7 +340,7 @@ func (m *Minter) stillCached(name string) bool {
 		return true
 	}
 	lc := strings.ToLower(name)
-	if m.lower[lc] == 0 && !m.pendingSpellingLocked(lc) {
+	if len(m.lower[lc]) == 0 && !m.pendingSpellingLocked(lc) {
 		m.leaves.Forget(name)
 	}
 	return false
@@ -353,11 +355,13 @@ func (m *Minter) pendingSpellingLocked(lc string) bool {
 	return false
 }
 
-// Touch marks a cached name as in use, so it is not released as idle.
+// Touch marks a cached name as in use, in any spelling, so it is not released as idle.
 func (m *Minter) Touch(name string) {
+	lc := strings.ToLower(name)
 	m.mu.Lock()
-	if _, ok := m.names[name]; ok {
-		m.names[name] = m.cfg.Now()
+	now := m.cfg.Now()
+	for _, n := range m.lower[lc] {
+		m.names[n] = now
 	}
 	m.mu.Unlock()
 }
@@ -428,7 +432,8 @@ func (m *Minter) releaseLocked(name string) {
 	delete(m.names, name)
 	m.releasedN.Add(1)
 	lc := strings.ToLower(name)
-	if m.lower[lc]--; m.lower[lc] <= 0 {
+	m.lower[lc] = slices.DeleteFunc(m.lower[lc], func(n string) bool { return n == name })
+	if len(m.lower[lc]) == 0 {
 		delete(m.lower, lc)
 		m.leaves.Forget(name)
 	}
