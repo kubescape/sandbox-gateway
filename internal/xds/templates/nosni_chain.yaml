@@ -1,0 +1,6 @@
+# One destination's chain for ClientHellos with no SNI, picked by its made-up name; its leaf has the destination's IP SAN.
+name: {{.Name}}
+transport_socket_connect_timeout: {{.TLSConnectTimeout}}
+{{template "downstream_tls" .}}
+filters:
+{{template "hcm" .}}

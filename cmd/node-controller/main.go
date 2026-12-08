@@ -38,6 +38,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/intermediate"
 	"github.com/kubescape/sandbox-gateway/internal/nodestatus"
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 	"github.com/kubescape/sandbox-gateway/internal/runutil"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
 	"github.com/kubescape/sandbox-gateway/pkg/capture"
@@ -64,6 +65,10 @@ func main() {
 	filterTimeout := flag.Duration("listener-filter-timeout", time.Second, "how long the redirect listener waits for a client's first bytes before it goes to the L4 chain")
 	tlsTimeout := flag.Duration("tls-connect-timeout", 5*time.Second, "bound on a downstream TLS handshake, the wait for its leaf included")
 	listenerFilter := flag.String("listener-filter", xds.ListenerFilterStock, "protocol detection on the redirect listener: stock (Envoy's tls_inspector and http_inspector, any Envoy image) or module (the gateway's sniff filter, and late_bytes on an L4 chain per mode; needs the gateway's Envoy image)")
+	noSNICap := flag.Int("nosni-chain-cap", 64, "with -listener-filter=module: most destinations with a chain for ClientHellos with no SNI; 0 turns them off, so such a handshake fails")
+	noSNIIdle := flag.Duration("nosni-idle-after", 10*time.Minute, "release a no-SNI chain not asked for in this long; must be over -nosni-cache; negative never releases")
+	noSNIPerSource := flag.Int("nosni-chains-per-source", 0, "most no-SNI chains one pod address may add; 0 is a quarter of -nosni-chain-cap, at least 1")
+	noSNICache := flag.Duration("nosni-cache", 10*time.Second, "how long the sniff filter uses a confirmed no-SNI chain before asking again")
 	tlsCluster := flag.String("tls-cluster", "orig_dst_tls", "bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock")
 	issuerURL := flag.String("issuer-url", "", "base URL of the operator's intermediate signing endpoint, e.g. https://operator.kubescape.svc:8446")
 	issuerToken := flag.String("issuer-token", "/var/run/secrets/sandbox-gateway/token", "projected service-account token sent to the issuer; read on every request")
@@ -94,12 +99,22 @@ func main() {
 		Port: uint32(*port), HealthPort: uint32(*healthPort),
 		ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
 		TLSCluster: *tlsCluster, ListenerFilter: *listenerFilter, AccessLogFlushInterval: *accessLogFlush,
+		NoSNI: *listenerFilter == xds.ListenerFilterModule && *noSNICap > 0, NoSNICache: *noSNICache,
 		IPv4Only: !ipv6Available(),
 	}
-	if _, err := listeners.Egress(nil); err != nil {
+	if listeners.NoSNI {
+		warning, err := nosni.CheckIdle(*noSNIIdle, *noSNICache, *accessLogFlush)
+		if err != nil {
+			fatal(log, "-nosni-idle-after", err)
+		}
+		if warning != "" {
+			log.Warn("-nosni-idle-after: "+warning, "nosni_idle_after", *noSNIIdle, "access_log_flush_interval", *accessLogFlush)
+		}
+	}
+	if _, err := listeners.Egress(nil, nil); err != nil {
 		fatal(log, "listener config", err)
 	}
-	log.Info("redirect listener", "listenerFilter", *listenerFilter, "ipv4Only", listeners.IPv4Only)
+	log.Info("redirect listener", "listenerFilter", *listenerFilter, "nosni_chains", listeners.NoSNI, "ipv4Only", listeners.IPv4Only)
 
 	// The intermediate: from the operator, or from a stand-in root in test stacks.
 	authority := ca.NewAuthority(*leafTTL, nil)
@@ -152,15 +167,20 @@ func main() {
 	go view.Run(ctx)
 
 	admin := envoyadmin.New(*adminSock)
+	var chains *nosni.Chains // nil while no-SNI chains are off
 	minter := ads.NewMinter(authority, ads.MinterConfig{
 		Cap: *nameCap, Rate: *mintRate, Burst: *mintBurst, MaxDelay: *mintMaxDelay, IdleAfter: *idleAfter,
+		NoSNIChain: func(name string) bool { return chains != nil && chains.Has(name) },
 	})
 	server := ads.New(minter, log)
 	server.RenewEvery = *renew
-	go server.Run(ctx, authority.Replaced)
-	// Envoy's access log: every server name in it is in use.
-	accessLog := accesslog.New(minter.Touch, 0)
-	go accessLog.Run(ctx)
+	// Envoy's access log: every server name in it is in use, a no-SNI chain's made-up name included.
+	accessLog := accesslog.New(func(name string) {
+		minter.Touch(name)
+		if chains != nil {
+			chains.Touch(name)
+		}
+	}, 0)
 	// The capture config the processor reads decides which routes stream bodies.
 	var captureCfg atomic.Pointer[capture.Config]
 	ctrl := &controller.Controller{
@@ -186,6 +206,24 @@ func main() {
 			ctrl.Kick()
 		}
 	}
+	if listeners.NoSNI {
+		chains = nosni.New(nosni.Config{Cap: *noSNICap, PerSource: *noSNIPerSource, IdleAfter: *noSNIIdle, CalloutTimeout: listeners.NoSNICalloutTimeout()}, nosni.Hooks{
+			Push: func(ctx context.Context) (uint64, error) {
+				if err := ctrl.Reconcile(ctx); err != nil {
+					return 0, err
+				}
+				return server.ListenerSeq(), nil
+			},
+			WaitAcked: server.WaitListenersAcked,
+			Admit:     minter.Admit,
+			Changed:   ctrl.Kick,
+		})
+		ctrl.NoSNI = chains.Destinations
+		go chains.Run(ctx)
+	}
+	// Started once chains is set: the minter and the access log read it.
+	go server.Run(ctx, authority.Replaced)
+	go accessLog.Run(ctx)
 	go ctrl.Run(ctx)
 
 	// The node's status object, for the backend. The debug server shows it too.
@@ -223,6 +261,9 @@ func main() {
 		}
 		return c
 	}}
+	if chains != nil {
+		sock.NoSNIChains = chains
+	}
 	gl, err := runutil.Listen(*gatewaySock)
 	if err != nil {
 		fatal(log, "listen "+*gatewaySock, err)
@@ -261,6 +302,9 @@ func main() {
 		if poller != nil {
 			vars["capture_config"] = poller.Stats()
 		}
+		if chains != nil {
+			vars["nosni"] = chains.Counts()
+		}
 		sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		vars["status"] = status.Build(sctx)
@@ -293,7 +337,8 @@ func main() {
 		ag.Stop()
 	}()
 	log.Info("node controller listening", "ads", *listen, "access_log", *accessLogListen, "gateway_socket", *gatewaySock, "node", *node,
-		"name_cap", *nameCap, "mint_rate", *mintRate, "mint_max_delay", *mintMaxDelay, "idle_after", *idleAfter)
+		"name_cap", *nameCap, "mint_rate", *mintRate, "mint_max_delay", *mintMaxDelay, "idle_after", *idleAfter,
+		"nosni_chain_cap", *noSNICap, "nosni_idle_after", *noSNIIdle)
 	if err := g.Serve(lis); err != nil {
 		fatal(log, "serve", err)
 	}

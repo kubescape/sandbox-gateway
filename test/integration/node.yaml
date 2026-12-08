@@ -7,7 +7,9 @@
 # plain HTTP port. unredirected-pod is selected too, but has no entry: a connection from it
 # has no destination. The l4 pods go to l4upstream: sf-pod to its server-first port 25,
 # l4-audit-pod (audit) and l4-enforce-pod (enforce) to its echo port 6379, sf-enforce-pod (enforce) to 25. run.sh flips
-# l4-audit-pod to enforce in generated/node-flipped.yaml.
+# l4-audit-pod to enforce in generated/node-flipped.yaml. nosni-pod-a and nosni-pod-b go to two more mock ports, as no-SNI destinations.
+# it-pod, other-pod, unredirected-pod and l4-audit-pod are dual-stack: their fd30:: addresses
+# are the client6* containers', with the same destinations over IPv6 (unredirected-pod has none).
 apiVersion: v1
 kind: Namespace
 metadata: {name: it}
@@ -16,19 +18,19 @@ apiVersion: v1
 kind: Pod
 metadata: {namespace: it, name: it-pod, labels: {app: agent}}
 spec: {nodeName: it-node}
-status: {phase: Running, podIPs: [{ip: 172.30.0.21}]}
+status: {phase: Running, podIPs: [{ip: 172.30.0.21}, {ip: "fd30::21"}]}
 ---
 apiVersion: v1
 kind: Pod
 metadata: {namespace: it, name: other-pod, labels: {app: other}}
 spec: {nodeName: it-node}
-status: {phase: Running, podIPs: [{ip: 172.30.0.22}]}
+status: {phase: Running, podIPs: [{ip: 172.30.0.22}, {ip: "fd30::22"}]}
 ---
 apiVersion: v1
 kind: Pod
 metadata: {namespace: it, name: unredirected-pod, labels: {app: other}}
 spec: {nodeName: it-node}
-status: {phase: Running, podIPs: [{ip: 172.30.0.24}]}
+status: {phase: Running, podIPs: [{ip: 172.30.0.24}, {ip: "fd30::24"}]}
 ---
 apiVersion: v1
 kind: Pod
@@ -40,7 +42,7 @@ apiVersion: v1
 kind: Pod
 metadata: {namespace: it, name: l4-audit-pod, labels: {app: l4-flip}}
 spec: {nodeName: it-node}
-status: {phase: Running, podIPs: [{ip: 172.30.0.26}]}
+status: {phase: Running, podIPs: [{ip: 172.30.0.26}, {ip: "fd30::26"}]}
 ---
 apiVersion: v1
 kind: Pod
@@ -73,6 +75,18 @@ spec:
   mode: audit # run.sh flips this
   http:
     default: {llm: allow, mcp: allow, other: allow}
+---
+apiVersion: v1
+kind: Pod
+metadata: {namespace: it, name: nosni-pod-a, labels: {app: other}}
+spec: {nodeName: it-node}
+status: {phase: Running, podIPs: [{ip: 172.30.0.41}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {namespace: it, name: nosni-pod-b, labels: {app: other}}
+spec: {nodeName: it-node}
+status: {phase: Running, podIPs: [{ip: 172.30.0.42}]}
 ---
 apiVersion: kubescape.io/v1alpha1
 kind: SandboxPolicy

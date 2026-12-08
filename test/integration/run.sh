@@ -32,6 +32,11 @@
 # Late bytes on the L4 chains, module only: server-first learning, STARTTLS, late TLS and HTTP
 # in audit and in enforce, echo untouched, a panic, and a mode change that drains nothing.
 #
+# IPv6, in both modes: both listeners bind [::] and IPv4 pods still match; an IPv6 pod's TLS, plain
+# HTTP and L4 reach its IPv6 original destination (SOL_IPV6), an unknown IPv6 source is refused on
+# both listeners, and (module only) no SNI to an IPv6 destination gets its ip6- chain, and a
+# dual-stack pod's mode change moves both its addresses in place.
+#
 # SDK=1 runs the SDK job instead: the processor removes the first tool or
 # function call of each response (-remove-first-tool), and the Python and Node
 # provider SDKs stream three scenarios through Envoy, trusting only the gateway
@@ -102,7 +107,6 @@ for _ in $(seq 1 60); do
 done
 "${COMPOSE[@]}" logs --no-color --no-log-prefix origdst | tail -3
 "${COMPOSE[@]}" logs --no-color origdst | grep -q 'attached: SO_ORIGINAL_DST'
-started=$(date +%s)
 
 # Helpers for the checks below. Each prints httpget's result line: "<status> <body>".
 result() { grep -E '^[0-9]{3} ' | tail -1 || true; }
@@ -183,9 +187,12 @@ ncstats | grep -Eo '"access_log":\{[^}]*\}' | tee generated/access-log-stats.txt
 grep -q '"dropped":0' generated/access-log-stats.txt
 
 echo "--- refused names fail the handshake at once"
-# A name under .invalid, an IP literal as SNI, and a ClientHello with no SNI (the sni
-# mapper's default). The node controller answers each with a refusal.
-for sni in "x.refused.invalid" "203.0.113.7" ""; do
+# A name under .invalid and an IP literal as SNI; with the stock inspectors also a ClientHello
+# with no SNI (the sni mapper's default). The node controller answers each with a refusal. The
+# module gives a ClientHello with no SNI a chain of its own (checked below).
+refused=("x.refused.invalid" "203.0.113.7")
+[ "${LISTENER_FILTER:-module}" = module ] || refused+=("")
+for sni in "${refused[@]}"; do
   out=$(raw client --hello --sni "$sni")
   echo "sni=${sni:-<none>}: $out"
   echo "$out" | grep -Eq '^(alert:[0-9]+|closed) '
@@ -196,7 +203,7 @@ out=$(raw client --hello --sni "ok-$RANDOM.example.org")
 echo "sni=ok: $out"
 echo "$out" | grep -q '^serverhello '
 ncstats | grep -Eo '"RefusedName":[0-9]+' | tee generated/refused-name.txt
-grep -Eq '"RefusedName":([3-9]|[1-9][0-9]+)' generated/refused-name.txt
+grep -Eq "\"RefusedName\":([${#refused[@]}-9]|[1-9][0-9]+)" generated/refused-name.txt
 
 echo "--- a handshake whose leaf never comes ends at transport_socket_connect_timeout (3s)"
 "${COMPOSE[@]}" pause node-controller >/dev/null
@@ -390,12 +397,16 @@ echo "$out" | tail -1
 echo "$out" | grep -q 'open the connection tables'
 
 echo "--- a renewed leaf is served without a restart, and decryptValidUntil moves with it"
-# Leaves live 40 seconds here. Past that, the first leaf of every name has expired.
-elapsed=$(( $(date +%s) - started ))
-[ "$elapsed" -ge 45 ] || sleep $((45 - elapsed))
-health client /healthz/certs | tee generated/health-certs-later.txt
+# A 40 s leaf is renewed within 25 s of any reading (half-life plus a 5 s sweep), so poll up to 30 s.
 first=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs.txt)
-later=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs-later.txt)
+later=$first
+for _ in $(seq 1 30); do
+  health client /healthz/certs > generated/health-certs-later.txt
+  later=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs-later.txt || true)
+  [ -n "$later" ] && [ "$later" != "$first" ] && break
+  sleep 1
+done
+cat generated/health-certs-later.txt
 echo "$first -> $later"
 [ -n "$later" ]
 [ "$first" != "$later" ]
@@ -596,6 +607,116 @@ if module_only; then
   grep -q '"late_proto":"http"' generated/late-flipped.json
   "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
   until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+fi
+
+# A module counter's value, 0 when Envoy has not created it yet.
+modstat() { local v; v=$(envoystat "$1" | grep -Eo "$1: [0-9]+" | awk '{print $2}' | tail -1); echo "${v:-0}"; }
+# curl as it-pod to the mock's TLS address, through the gateway: "<status> <ssl_verify_result>".
+curlnosni() { "${COMPOSE[@]}" run --rm -T --no-deps curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' \
+  --cacert /certs/ca.crt --connect-to 172.30.0.30:443:envoy:18443 -X POST \
+  -d '{"model":"nosni","stream":true,"max_tokens":8,"messages":[]}' "$@" https://172.30.0.30/v1/messages 2>&1 | tail -1; }
+echo "--- no SNI: the first connection to a destination waits for its chain, later ones do not"
+if module_only; then
+  callouts=$(modstat sniff_nosni_callout)
+  first=$(raw client --hello --sni "" --micros)
+  echo "first: $first"
+  echo "$first" | grep -q '^serverhello '
+  [ "$(modstat sniff_nosni_callout)" = $((callouts + 1)) ]
+  raw client --hello --sni "" --micros --count 20 > generated/nosni-later.txt
+  [ "$(grep -c '^serverhello ' generated/nosni-later.txt)" = 20 ]
+  later=$(awk '{print $2}' generated/nosni-later.txt | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
+  echo "first ServerHello after $(ms "$first") us, the next 20: median $later us"
+  # Negative control for the cache: the 20 later connections asked nothing.
+  [ "$(modstat sniff_nosni_callout)" = $((callouts + 1)) ]
+  [ "$later" -lt "$(ms "$first")" ]
+  [ "$later" -lt 5000 ]
+  envoystat sniff_nosni_callout_ms | grep -Eo 'sniff_nosni_callout_ms: .*' | head -1 || true
+  ncstats | grep -Eo '"nosni":\{[^}]*\}' | tee generated/nosni-stats.txt
+  grep -q '"Chains":1' generated/nosni-stats.txt
+  grep -q '"Added":1' generated/nosni-stats.txt
+fi
+
+echo "--- no SNI: curl verifies the leaf's IP SAN, and the request goes to the original destination"
+if module_only; then
+  out=$(curlnosni)
+  echo "$out"
+  [ "$out" = "200 0" ]
+  envoylog access '"authority":"172.30.0.30"' nosni-access.json
+  grep -q '"chain":"nosni-ip-172-30-0-30-p443"' generated/nosni-access.json
+  grep -q '"sni":"ip-172-30-0-30-p443.nosni.invalid"' generated/nosni-access.json
+  grep -q '"upstream_host":"172.30.0.30:443"' generated/nosni-access.json
+  sleep 1
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"172.30.0.30"' | tail -1 | tee generated/nosni-record.json
+  grep -q '"no_sni":true' generated/nosni-record.json
+  if grep -q '"host_unverified":true' generated/nosni-record.json; then
+    echo "FAIL: Host is the destination IP, yet unverified"; exit 1
+  fi
+fi
+
+echo "--- no SNI: a Host naming another IP fails the upstream certificate check (503)"
+if module_only; then
+  out=$(curlnosni -H 'Host: 198.51.100.7')
+  echo "$out"
+  [ "$out" = "503 0" ]
+  envoylog access '"authority":"198.51.100.7"' nosni-wrong-ip.json
+  grep -q 'CERTIFICATE_VERIFY_FAILED' generated/nosni-wrong-ip.json
+  sleep 1
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"198.51.100.7"' | tail -1 | grep -q '"host_unverified":true'
+  # A named Host is sent upstream as the SNI and checked: it passes there, and stays
+  # unverified for policy, since -nosni-named-host is off.
+  out=$(curlnosni -H 'Host: mock-internal')
+  echo "named Host: $out"
+  [ "$out" = "200 0" ]
+  sleep 1
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"mock-internal"' | tail -1 | grep -q '"host_unverified":true'
+fi
+
+echo "--- no SNI: SNI traffic to the same destination stays on the TLS chain"
+if module_only; then
+  n=$RANDOM
+  "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
+    --host "same-ip-$n.example.org" --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
+  envoylog access "\"sni\":\"same-ip-$n.example.org\"" same-ip-access.json
+  grep -q '"chain":"tls"' generated/same-ip-access.json
+  grep -q '"orig_dst":"172.30.0.30:443"' generated/same-ip-access.json
+  # A ClientHello that sends a made-up name itself is closed, never put on that chain.
+  denied=$(modstat sniff_tls_denied)
+  out=$(raw client --hello --sni "ip-172-30-0-30-p443.nosni.invalid")
+  echo "made-up SNI: $out"
+  echo "$out" | grep -q '^closed '
+  [ "$(modstat sniff_tls_denied)" -gt "$denied" ]
+fi
+
+echo "--- no SNI: 20 open connections survive another destination's chain being added"
+if module_only; then
+  in_place=$(modstat listener_manager.listener_in_place_updated)
+  "${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt \
+    --host 172.30.0.30 --count 20 --hold 8s > generated/hold-nosni.txt 2>/dev/null &
+  hold=$!
+  sleep 4
+  out=$(raw client-nosni-a --hello --sni "")
+  echo "new destination 172.30.0.30:8443: $out"
+  echo "$out" | grep -q '^serverhello '
+  wait "$hold" || true
+  sort generated/hold-nosni.txt | uniq -c | head -3
+  [ "$(grep -c '^alive .* 172.30.0.30$' generated/hold-nosni.txt)" = 20 ]
+  echo "in_place_updated: $in_place -> $(modstat listener_manager.listener_in_place_updated)"
+  [ "$(modstat listener_manager.listener_in_place_updated)" -gt "$in_place" ]
+  ncstats | grep -Eo '"nosni":\{[^}]*\}' | grep -q '"Chains":2'
+fi
+
+echo "--- no SNI: past the chain cap a new destination is closed at once; the others keep working"
+if module_only; then
+  refused_before=$(modstat sniff_nosni_refused)
+  out=$(raw client-nosni-b --hello --sni "")
+  echo "third destination: $out"
+  echo "$out" | grep -q '^closed '
+  [ "$(ms "$out")" -lt 900 ] # the filter closed it, not the listener filter timeout
+  [ "$(modstat sniff_nosni_refused)" = $((refused_before + 1)) ]
+  ncstats | grep -Eo '"nosni":\{[^}]*\}' | tee generated/nosni-cap.txt
+  grep -q '"RefusedOverCap":1' generated/nosni-cap.txt
+  grep -q '"Chains":2' generated/nosni-cap.txt
+  raw client --hello --sni "" | grep -q '^serverhello '
 fi
 
 echo "--- a node controller restart keeps the connections Envoy holds, and adopts its names"
@@ -843,6 +964,195 @@ busy_name 1s
 echo "--- negative control: with no periodic log the same stream's name is released mid-stream"
 busy_name 1h
 [ "$busy" = released ]
+
+echo "--- a no-SNI chain with a long stream is not released as idle; an idle one is"
+# Sets busy to kept or released for 172.30.0.30:443's chain while a 10s stream runs on it, with 3s idle release and NC_ACCESS_LOG_FLUSH=$1.
+nosnichain() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget -unix /run/sandbox-gateway/envoy-admin.sock "http://admin/config_dump?resource=dynamic_listeners" 2>&1 | grep -c "\"name\": \"nosni-ip-172-30-0-30-p$1\"" || true; }
+busy_chain() {
+  NC_NOSNI_IDLE=3s NC_NOSNI_CACHE=1s NC_ACCESS_LOG_FLUSH=$1 "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+  until_stats '"listeners":\{"acked":"[0-9a-f]+"' >/dev/null
+  sleep 11 # the sniff filter's confirmations from before the restart (10s) run out
+  local seen=0 stream
+  busy=kept
+  raw client-nosni-a --hello --sni "" | grep -q '^serverhello ' # an idle chain for :8443
+  "${COMPOSE[@]}" run --rm -T --no-deps curl -sS -o /dev/null -w '%{http_code}\n' --cacert /certs/ca.crt \
+    --connect-to 172.30.0.30:443:envoy:18443 -X POST -d '{"model":"slow","stream":true,"max_tokens":8,"messages":[]}' \
+    https://172.30.0.30/v1/messages > "generated/busy-chain-$1.txt" 2>&1 &
+  stream=$!
+  while kill -0 "$stream" 2>/dev/null; do
+    if [ "$(nosnichain 443)" -gt 0 ]; then seen=1; elif [ "$seen" = 1 ]; then busy=released; fi
+    sleep 1
+  done
+  wait "$stream" || true
+  cat "generated/busy-chain-$1.txt"
+  if [ "$seen" != 1 ]; then
+    sleep 2 # Envoy flushes its stdout access log every second
+    "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | tail -8 || true
+    "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | tail -1 || true
+    envoystat 'cluster.orig_dst_tls' | grep -Ev ': 0$|No recorded' | head -30 || true
+    ncstats | grep -Eo '"nosni":\{[^}]*\}' || true
+    echo "FAIL: the busy chain was never seen"; return 1
+  fi
+  [ "$(nosnichain 8443)" = 0 ] || { echo "FAIL: the idle chain was not released"; return 1; }
+  echo "access log flushed every $1: the busy chain was $busy, the idle one released"
+}
+if module_only; then
+  busy_chain 1s
+  [ "$busy" = kept ]
+  grep -q '^200$' generated/busy-chain-1s.txt
+  echo "--- negative control: with no periodic log the same stream's chain is released mid-stream"
+  busy_chain 1h
+  [ "$busy" = released ]
+fi
+
+# IPv6: the client6* pods are the dual-stack pods' IPv6 addresses, dialling Envoy at [fd30::10].
+gw6='[fd30::10]'
+raw6() { local svc=$1; shift; raw "$svc" --addr "$gw6:18443" "$@"; }
+health6() { "${COMPOSE[@]}" run --rm -T --no-deps "$1" httpget "http://$gw6:18444$2" 2>&1 | grep -E '^[0-9]{3} ' | tail -1 || true; }
+# Like envoylog, with fixed strings: IPv6 addresses carry brackets.
+envoylog6() { for _ in $(seq 1 20); do "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -F "\"kind\":\"$1\"" | grep -F "$2" | tail -1 > "generated/$3" || true; [ -s "generated/$3" ] && break; sleep 1; done; cat "generated/$3"; }
+l4count6() { "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"l4"' | grep -cF "\"downstream\":\"[$1]:" || true; }
+l4next6() {
+  for _ in $(seq 1 20); do [ "$(l4count6 "$1")" -gt "$2" ] && break; sleep 0.5; done
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"l4"' | grep -F "\"downstream\":\"[$1]:" | tail -1 > "generated/$3" || true
+  cat "generated/$3"; [ "$(l4count6 "$1")" -gt "$2" ]
+}
+record6() { sleep 1; "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep -F "$1" | tail -1 | tee "generated/$2"; }
+# The node controller as the stack starts it; the checks above left it with short idle times.
+"${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+
+echo "--- IPv6: both listeners bind [::] with ipv4_compat; IPv4 pods were matched in their plain form"
+"${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget -unix /run/sandbox-gateway/envoy-admin.sock \
+  "http://admin/config_dump?resource=dynamic_listeners" > generated/listeners-v6.json 2>&1
+[ "$(grep -c '"address": "::",' generated/listeners-v6.json)" -ge 2 ]
+[ "$(grep -c '"ipv4_compat": true' generated/listeners-v6.json)" -ge 2 ]
+if grep -q '"address": "0.0.0.0"' generated/listeners-v6.json; then echo "FAIL: a listener binds 0.0.0.0"; exit 1; fi
+# Every IPv4 check above went through the [::] socket. Envoy logged those pods unmapped, the form the matcher keys.
+"${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -c '"downstream":"172\.30\.0\.21:' | grep -qv '^0$'
+if "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -F '"downstream":"[::ffff:'; then
+  echo "FAIL: Envoy reported an IPv4 pod in the mapped form"; exit 1
+fi
+
+echo "--- IPv6: TLS from an IPv6 pod is decrypted, and Envoy learned its IPv6 original destination (SOL_IPV6)"
+"${COMPOSE[@]}" run --rm -T --no-deps client6 streamcheck --addr "$gw6:18443" --ca /certs/ca.crt --wait 30s | tee generated/v6-tls.json
+grep -q '"stop_reason":"end_turn"' generated/v6-tls.json
+envoylog6 access '"downstream":"[fd30::21]:' v6-tls-access.json
+grep -q '"chain":"tls"' generated/v6-tls-access.json
+grep -qF '"orig_dst":"[fd30::30]:443"' generated/v6-tls-access.json
+record6 '"downstream":"[fd30::21]:' v6-tls-record.json
+grep -q '"pod":"it-pod"' generated/v6-tls-record.json
+grep -q '"stop_reason":"end_turn"' generated/v6-tls-record.json
+
+echo "--- IPv6: an IPv6 address that is no pod's gets no chain, on either listener"
+if out=$("${COMPOSE[@]}" run --rm -T --no-deps client6-unknown streamcheck --addr "$gw6:18443" --ca /certs/ca.crt --wait 0 2>&1); then
+  echo "FAIL: an unknown IPv6 source was served"; exit 1
+fi
+echo "$out" | tail -1
+echo "$out" | grep -Eq 'connection reset|EOF'
+health6 client6 /healthz/envoy | tee generated/v6-health.txt
+grep -q '^200 ok' generated/v6-health.txt
+health6 client6 /healthz/certs | grep -q '^200 '
+out=$(health6 client6-unknown /healthz/envoy)
+echo "unknown: $out"
+echo "$out" | grep -Eq '^000 .*(connection reset|EOF)'
+
+echo "--- IPv6: plain HTTP goes to the IPv6 original destination; a Host naming it verifies, another does not"
+"${COMPOSE[@]}" run --rm -T --no-deps client6-other httpget -host '[fd30::30]:8080' "http://$gw6:18443/v1/plain6-check" 2>&1 | result | tee generated/v6-plain.txt
+grep -Eq '^[0-9]{3} ' generated/v6-plain.txt
+envoylog6 access '"path":"/v1/plain6-check"' v6-plain-access.json
+grep -q '"chain":"http"' generated/v6-plain-access.json
+grep -qF '"upstream_host":"[fd30::30]:8080"' generated/v6-plain-access.json
+grep -qF '"downstream":"[fd30::22]:' generated/v6-plain-access.json
+record6 'plain6-check' v6-plain-record.json
+grep -qF '"downstream":"[fd30::22]:' generated/v6-plain-record.json
+if grep -q '"host_unverified":true' generated/v6-plain-record.json; then echo "FAIL: the IPv6 Host is the destination, yet unverified"; exit 1; fi
+# Negative control: a Host naming another IPv6 address.
+"${COMPOSE[@]}" run --rm -T --no-deps client6-other httpget -host '[fd30::99]:8080' "http://$gw6:18443/v1/plain6-other" 2>&1 | result
+record6 'plain6-other' v6-plain-other.json
+grep -q '"host_unverified":true' generated/v6-plain-other.json
+
+echo "--- IPv6: other bytes go through the L4 chain to the IPv6 original destination"
+n6=$(l4count6 fd30::26)
+out=$(raw6 client6-audit --send 'PING\r\n')
+echo "$out"
+echo "$out" | grep -q '^closed [0-9]* 6$' # echoed by l4upstream
+l4next6 fd30::26 "$n6" v6-l4.json
+grep -Eq '"chain":"l4(-audit)?"' generated/v6-l4.json
+grep -qF '"upstream_host":"[fd30::31]:6379"' generated/v6-l4.json
+# Negative control: an IPv6 pod with no entry in the connection table is not forwarded.
+n6=$(l4count6 fd30::24)
+out=$(raw6 client6-noentry --send 'PING\r\n')
+echo "no entry: $out"
+l4next6 fd30::24 "$n6" v6-l4-noentry.json
+if grep -qF '"upstream_host":"[fd30::' generated/v6-l4-noentry.json; then
+  echo "FAIL: an IPv6 connection with no entry in the connection table was forwarded"; exit 1
+fi
+
+echo "--- IPv6, no SNI: the destination gets its ip6- chain, a leaf with its IPv6 SAN, and Envoy verifies the upstream's"
+if module_only; then
+  "${COMPOSE[@]}" run --rm -T --no-deps client6 tlshold --addr "$gw6:18443" --ca /certs/ca.crt \
+    --host fd30::30 --host-header '[fd30::30]' --hold 0s 2>/dev/null | tee generated/v6-nosni.txt
+  # The mock answers 404 for /held: reached, past Envoy's check of its IPv6 SAN.
+  grep -q '^alive 404 .* fd30::30$' generated/v6-nosni.txt
+  envoylog6 access '"authority":"[fd30::30]"' v6-nosni-access.json
+  grep -q '"chain":"nosni-ip6-fd30--30-p443"' generated/v6-nosni-access.json
+  grep -q '"sni":"ip6-fd30--30-p443.nosni.invalid"' generated/v6-nosni-access.json
+  grep -qF '"upstream_host":"[fd30::30]:443"' generated/v6-nosni-access.json
+  record6 '"authority":"[fd30::30]"' v6-nosni-record.json
+  grep -q '"no_sni":true' generated/v6-nosni-record.json
+  if grep -q '"host_unverified":true' generated/v6-nosni-record.json; then echo "FAIL: Host is the IPv6 destination, yet unverified"; exit 1; fi
+  ncstats | grep -Eo '"nosni":\{[^}]*\}' | grep -q '"Chains":1'
+  # Negative control: a Host naming another IPv6 address fails the upstream certificate check.
+  "${COMPOSE[@]}" run --rm -T --no-deps client6 tlshold --addr "$gw6:18443" --ca /certs/ca.crt \
+    --host fd30::30 --host-header '[fd30::99]' --hold 0s 2>/dev/null | tee generated/v6-nosni-wrong.txt
+  grep -q '^alive 503 ' generated/v6-nosni-wrong.txt
+  record6 '"authority":"[fd30::99]"' v6-nosni-wrong-record.json
+  grep -q '"host_unverified":true' generated/v6-nosni-wrong-record.json
+fi
+
+echo "--- IPv6: a dual-stack pod moving to enforce is a matcher update; its held IPv6 connection keeps working"
+if module_only; then
+  # Negative control first: in audit, a late request line from the pod's IPv6 address passes, flagged.
+  n6=$(l4count6 fd30::26)
+  out=$(raw6 client6-audit --delay 1500ms --send "$late_get")
+  echo "before: $out"
+  echo "$out" | grep -Eq '^closed [0-9]+ [1-9]'
+  l4next6 fd30::26 "$n6" v6-late-audit.json
+  grep -q '"late_proto":"http"' generated/v6-late-audit.json
+  grep -q '"chain":"l4-audit"' generated/v6-late-audit.json
+  in_place=$(counter listener_manager.listener_in_place_updated)
+  "${COMPOSE[@]}" run --rm -T --no-deps client6-audit rawconn --addr "$gw6:18443" --hold 30s > generated/v6-hold-mode.txt 2>&1 &
+  hold=$!
+  sleep 2
+  IT_VIEW=node-flipped.yaml "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+  for _ in $(seq 1 40); do [ "$(counter listener_manager.listener_in_place_updated)" -gt "$in_place" ] && break; sleep 0.5; done
+  echo "in_place_updated: $in_place -> $(counter listener_manager.listener_in_place_updated)"
+  [ "$(counter listener_manager.listener_in_place_updated)" -gt "$in_place" ]
+  kill -0 "$hold" 2>/dev/null || { cat generated/v6-hold-mode.txt; echo "FAIL: the held IPv6 connection ended before the update landed"; exit 1; }
+  draining=$(counter listener_manager.total_filter_chains_draining)
+  echo "filter chains draining: $draining"
+  [ "$draining" = 0 ]
+  wait "$hold" || true
+  cat generated/v6-hold-mode.txt
+  grep -q '^alive ' generated/v6-hold-mode.txt
+  # Both of the pod's addresses moved: a late request line is now reset, over IPv6 and IPv4.
+  n6=$(l4count6 fd30::26)
+  out=$(raw6 client6-audit --delay 1500ms --send "$late_get")
+  echo "after, IPv6: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next6 fd30::26 "$n6" v6-late-enforce.json
+  grep -q '"chain":"l4-enforce"' generated/v6-late-enforce.json
+  grep -q '"late_proto":"http"' generated/v6-late-enforce.json
+  n=$(l4count 172.30.0.26)
+  out=$(raw client-audit --delay 1500ms --send "$late_get")
+  echo "after, IPv4: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next 172.30.0.26 "$n" v6-late-enforce-v4.json
+  grep -q '"chain":"l4-enforce"' generated/v6-late-enforce-v4.json
+  "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+  until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+fi
 
 echo "--- envoy access log"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"access"' | tail -1

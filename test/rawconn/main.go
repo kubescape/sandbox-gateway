@@ -8,7 +8,7 @@
 //
 // It prints one line: "<outcome> <elapsed ms> <bytes read>", where outcome is
 // serverhello, alert:<code> or closed; with -starttls, starttls; with -hold,
-// alive or broken, and the pings echoed in place of the bytes.
+// alive or broken, and the pings echoed in place of the bytes. With -micros the times are in µs.
 package main
 
 import (
@@ -39,6 +39,7 @@ func main() {
 	then := flag.String("then", "", "with -send, bytes to send in a second write after -gap (\\r\\n escapes allowed)")
 	delay := flag.Duration("delay", 0, "wait this long after connecting before sending")
 	timeout := flag.Duration("timeout", 15*time.Second, "give up reading after this long")
+	flag.BoolVar(&micros, "micros", false, "print the elapsed time in microseconds, not milliseconds")
 	starttls := flag.Bool("starttls", false, "read a greeting, send STARTTLS, read the answer, then send a ClientHello")
 	hold := flag.Duration("hold", 0, "keep the connection this long, sending a ping every -ping-every that must be echoed")
 	pingEvery := flag.Duration("ping-every", 500*time.Millisecond, "with -hold, how often to ping")
@@ -77,6 +78,16 @@ func main() {
 	fmt.Println(probe(*addr, writes, *delay, *gap, *timeout))
 }
 
+// micros prints elapsed times in µs.
+var micros bool
+
+func elapsed(start time.Time) int64 {
+	if micros {
+		return time.Since(start).Microseconds()
+	}
+	return time.Since(start).Milliseconds()
+}
+
 func probe(addr string, writes [][]byte, delay, gap, timeout time.Duration) string {
 	start := time.Now()
 	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
@@ -94,13 +105,13 @@ func probe(addr string, writes [][]byte, delay, gap, timeout time.Duration) stri
 			continue
 		}
 		if _, err := c.Write(w); err != nil {
-			return fmt.Sprintf("closed %d 0", time.Since(start).Milliseconds())
+			return fmt.Sprintf("closed %d 0", elapsed(start))
 		}
 	}
 	_ = c.SetReadDeadline(time.Now().Add(timeout))
 	buf := make([]byte, 4096)
 	n, err := io.ReadAtLeast(c, buf, 6)
-	ms := time.Since(start).Milliseconds()
+	ms := elapsed(start)
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
 		return fmt.Sprintf("timeout %d %d", ms, n)
@@ -137,19 +148,19 @@ func startTLS(addr string, hello [][]byte, timeout time.Duration) string {
 		return err == nil
 	}
 	if !readLine() {
-		return fmt.Sprintf("closed %d %d", time.Since(start).Milliseconds(), n)
+		return fmt.Sprintf("closed %d %d", elapsed(start), n)
 	}
 	if _, err := io.WriteString(c, "STARTTLS\r\n"); err != nil || !readLine() {
-		return fmt.Sprintf("closed %d %d", time.Since(start).Milliseconds(), n)
+		return fmt.Sprintf("closed %d %d", elapsed(start), n)
 	}
 	for _, w := range hello {
 		if _, err := c.Write(w); err != nil {
-			return fmt.Sprintf("closed %d %d", time.Since(start).Milliseconds(), n)
+			return fmt.Sprintf("closed %d %d", elapsed(start), n)
 		}
 	}
 	// The stand-in server does no TLS: it only counts the bytes. Give them time to land.
 	time.Sleep(300 * time.Millisecond)
-	return fmt.Sprintf("starttls %d %d", time.Since(start).Milliseconds(), n)
+	return fmt.Sprintf("starttls %d %d", elapsed(start), n)
 }
 
 // holdEcho keeps one connection for d, pinging every interval; every ping must come back.
@@ -163,15 +174,15 @@ func holdEcho(addr string, d, interval time.Duration) string {
 	for time.Since(start) < d {
 		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 		if _, err := c.Write(ping); err != nil {
-			return fmt.Sprintf("broken %d %d", time.Since(start).Milliseconds(), pings)
+			return fmt.Sprintf("broken %d %d", elapsed(start), pings)
 		}
 		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != string(ping) {
-			return fmt.Sprintf("broken %d %d", time.Since(start).Milliseconds(), pings)
+			return fmt.Sprintf("broken %d %d", elapsed(start), pings)
 		}
 		pings++
 		time.Sleep(interval)
 	}
-	return fmt.Sprintf("alive %d %d", time.Since(start).Milliseconds(), pings)
+	return fmt.Sprintf("alive %d %d", elapsed(start), pings)
 }
 
 // clientHello builds a TLS 1.2 ClientHello handshake message with ECDHE-ECDSA

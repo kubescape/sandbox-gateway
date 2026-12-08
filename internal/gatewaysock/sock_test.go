@@ -44,3 +44,35 @@ func TestCerts(t *testing.T) {
 		t.Fatalf("POST: status %d", resp.StatusCode)
 	}
 }
+
+func TestNoSNIChainsAreRoutedOnlyWhenSet(t *testing.T) {
+	posted := 0
+	h := &Handler{NoSNIChains: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { posted++ })}
+	srv := httptest.NewServer(h.Mux())
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/nosni-chains", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || posted != 1 {
+		t.Fatalf("status %d, handler called %d times", resp.StatusCode, posted)
+	}
+	if resp, err = http.Get(srv.URL + "/v1/nosni-chains"); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET: status %d", resp.StatusCode)
+	}
+	// Negative control: with no handler there is no route.
+	off := httptest.NewServer((&Handler{}).Mux())
+	defer off.Close()
+	if resp, err = http.Post(off.URL+"/v1/nosni-chains", "application/json", strings.NewReader("{}")); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("without a handler: status %d", resp.StatusCode)
+	}
+}

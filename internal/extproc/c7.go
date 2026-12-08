@@ -73,6 +73,9 @@ func (r Record) C7() record.Record {
 	if r.HostUnverified {
 		g["host_unverified"] = true
 	}
+	if r.NoSNI {
+		g["no_sni"] = true
+	}
 	if r.HeadersOnly {
 		g["headers_only"] = true
 	}

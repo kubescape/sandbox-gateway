@@ -119,12 +119,12 @@ func TestSelectedPodsReachTheRedirectListenerAndOnNodeSourcesTheHealthOne(t *tes
 		t.Fatalf("redirect sources = %v", got)
 	}
 	got := sources(out.health.GetFilterChainMatcher())
-	for _, want := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.9", "192.168.1.10", "127.0.0.1"} {
+	for _, want := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.9", "192.168.1.10", "127.0.0.1", "::1"} {
 		if !got[want] {
 			t.Errorf("%s is on the node and must reach the health listener", want)
 		}
 	}
-	if len(got) != 5 {
+	if len(got) != 6 {
 		t.Fatalf("health sources = %v", got)
 	}
 }
@@ -351,5 +351,31 @@ func TestBodiesFollowTheProcessor(t *testing.T) {
 	<-changed
 	if b.PerRoute() {
 		t.Fatal("still per route after the processor said all")
+	}
+}
+
+func TestNoSNIDestinationsReachTheRedirectListener(t *testing.T) {
+	c, v, out := newController()
+	c.Config = xds.Config{ListenerFilter: xds.ListenerFilterModule, NoSNI: true}
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1")}
+	dsts := []netip.AddrPort{netip.MustParseAddrPort("172.30.0.30:443")}
+	c.NoSNI = func() []netip.AddrPort { return dsts }
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, fc := range out.egress.GetFilterChains() {
+		names = append(names, fc.GetName())
+	}
+	if len(names) != 6 || names[5] != "nosni-ip-172-30-0-30-p443" {
+		t.Fatalf("chains = %v", names)
+	}
+	// A released destination leaves with the next reconcile.
+	dsts = nil
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(out.egress.GetFilterChains()); n != 5 {
+		t.Fatalf("%d chains after the release", n)
 	}
 }

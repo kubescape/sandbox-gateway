@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 )
 
 // ErrNoIntermediate is returned while the node has no intermediate to sign
@@ -154,9 +156,11 @@ func (a *Authority) mint(name string, now time.Time) (Leaf, error) {
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	// Clients check an IP literal against an IP SAN, never a DNS one.
+	// Clients check an IP literal against an IP SAN, never a DNS one; a no-SNI name stands for its destination's IP.
 	if ip := net.ParseIP(name); ip != nil {
 		tmpl.IPAddresses = []net.IP{ip}
+	} else if dst, ok := nosni.Parse(name); ok {
+		tmpl.IPAddresses = []net.IP{dst.Addr().AsSlice()}
 	} else {
 		tmpl.DNSNames = []string{name}
 	}
