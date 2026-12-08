@@ -392,9 +392,7 @@ echo "$out" | tail -1
 echo "$out" | grep -q 'open the connection tables'
 
 echo "--- a renewed leaf is served without a restart, and decryptValidUntil moves with it"
-# Leaves live 40 seconds and are renewed past half of that, by a sweep every 5 seconds, so the
-# leaf behind the first reading is renewed within 25 seconds of it, however young it was then.
-# Poll for that, up to 30 seconds; a leaf left unrenewed past its renewal point fails here.
+# A 40 s leaf is renewed within 25 s of any reading (half-life plus a 5 s sweep), so poll up to 30 s.
 first=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs.txt)
 later=$first
 for _ in $(seq 1 30); do
