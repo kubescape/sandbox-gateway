@@ -513,7 +513,8 @@ if module_only; then
   sni="learned-$RANDOM.example.org"
   out=$(raw client-sf-enforce --hello --sni "$sni")
   echo "tls on the learned pair: $out"
-  echo "$out" | grep -q '^closed [0-9]* 0$'
+  # Reset; the server's greeting may reach the client first.
+  echo "$out" | grep -q '^closed '
   l4next 172.30.0.28 "$n" learned-reset.json
   grep -q '"chain":"l4-enforce"' generated/learned-reset.json
   grep -q '"late_proto":"tls"' generated/learned-reset.json
@@ -537,6 +538,16 @@ if module_only; then
   echo "$out" | grep -q '^closed [0-9]* 0$'
   [ "$(ms "$out")" -ge 4000 ]
   [ "$(ms "$out")" -lt 8000 ]
+  # A method, a pause past the hold, then the rest of the line: still reset; the upstream gets only "GET".
+  echoes=$(upstreamlog echo | wc -l)
+  n=$(l4count 172.30.0.27)
+  out=$(raw client-enforce --delay 1500ms --send 'GET' --then ' / HTTP/1.1\r\nHost: late.example.org\r\n\r\n' --gap 3500ms --timeout 10s)
+  echo "method, pause, rest of the line: $out"
+  echo "$out" | grep -Eq '^closed [0-9]+ [0-3]$'
+  l4next 172.30.0.27 "$n" split-line.json
+  grep -q '"late_proto":"http"' generated/split-line.json
+  upstreamnew echo "$echoes" 1 | tee generated/split-line-upstream.jsonl
+  grep -q '"received":3,' generated/split-line-upstream.jsonl
 fi
 
 echo "--- late bytes: 0x16 that is not a TLS record (a MongoDB message) is neither closed nor flagged"

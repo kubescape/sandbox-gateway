@@ -66,18 +66,23 @@ impl FirstBytes {
         }
     }
 
-    /// The verdict when no more bytes will come: an undecided start counts as what it looks like.
-    pub fn finish(&mut self) -> Late {
+    /// The verdict if no more bytes came, without deciding: later bytes can still change it.
+    pub fn peek(&self) -> Late {
         if let Some(v) = self.verdict {
             return v;
         }
         let line = self.buf.get(crlf_prefix(&self.buf)..).unwrap_or_default();
         // A request line cut after its method and space is HTTP: no other protocol starts that way and stops.
-        let v = if http::past_method(line) {
+        if http::past_method(line) {
             Late::Http
         } else {
             verdict(&Class::Other, &self.buf)
-        };
+        }
+    }
+
+    /// The verdict when no more bytes will come: an undecided start counts as what it looks like.
+    pub fn finish(&mut self) -> Late {
+        let v = self.peek();
         self.decide(v)
     }
 

@@ -347,7 +347,7 @@ Pods the view leaves out:
 - a pod on another node, a pod with no address yet, and a pod that has finished (its address may already belong to another pod);
 - a pod on the host network. Its connections carry the node's address, which every host process shares, so it never reaches the redirect listener.
 
-A pod is in enforce mode (`Pod.Enforce`) when any policy object that applies to it has `spec.mode: enforce`, or an `http` rule with `mode: enforce` (a rule's own mode overrides the policy's, as in the evaluator); otherwise it is audited. With the module, the mode picks the pod's L4 chain.
+A pod is in enforce mode (`Pod.Enforce`) when any policy object that applies to it has `spec.mode: enforce`, or an `http` deny rule with `mode: enforce` (a rule's own mode overrides the policy's, as in the evaluator; an enforce allow rule blocks nothing); otherwise it is audited. With the module, the mode picks the pod's L4 chain.
 
 `Snapshot.HTTP` holds the `http` sections of the policy objects that select at least one pod on the node, in namespace and name order. The routes read them (see "Body mode per route").
 
@@ -443,7 +443,7 @@ A pod is in enforce mode (`Pod.Enforce`) when any policy object that applies to 
 | The processor's bodies | `per-route` from the processor makes routes per route, no answer keeps it, `all` streams everything again; the health body says `per-route` or `all` (negative control: `all` is the default) |
 | The loop | routes follow the capture config and the node's policies; a burst of changes in one settle window is built once. Negative control: changes further apart are built apart |
 | The processor | a request whose `protocol_config` says `NONE` is decided at its headers, and `Classify` reads the unsent-body error (negative control: with no body it reads a plain end). Negative control: one that says `FULL_DUPLEX_STREAMED` waits for its body (and with the fix removed the first case is not decided at the headers) |
-| The node view | the http sections of the policies on the node, in name order. Negative controls: a policy for a pod on another node and one in mode `off` are left out. A pod is enforced when any applying policy, or one of its `http` rules, is in enforce mode; an enforce policy with no `http` section, or an enforce rule in a policy in mode `off`, does not count |
+| The node view | the http sections of the policies on the node, in name order. Negative controls: a policy for a pod on another node and one in mode `off` are left out. A pod is enforced when any applying policy is in enforce mode or has an enforce-mode deny rule; an enforce policy with no `http` section, an enforce rule in a policy in mode `off`, or an enforce allow rule, does not count |
 | Modes in the listener | with the module, each pod's L4 traffic goes to the chain of its mode, an address listed in both modes is enforced, and a mode change leaves every chain equal (only the matcher changes) |
 
 `internal/extproc` checks that a policy swapped between a transaction's headers and its body leaves that transaction recorded in full, and that the next transaction uses the new policy.

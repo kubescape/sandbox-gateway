@@ -307,9 +307,74 @@ fn the_hold_deadline_passes_other_bytes_on() {
     );
     // No counter, metadata or close: the mock fails on any of them.
     l.on_scheduled(&mut f, HOLD_DEADLINE);
-    // Decided: later reads go straight on.
-    buf.set(&[b"ruok", b"\n"]);
-    assert_eq!(l.on_read(&mut f, 5, false), Status::Continue);
+    // Passed on: the buffer now holds only new bytes, and a line end decides other for good.
+    buf.set(&[b"\n"]);
+    assert_eq!(l.on_read(&mut f, 1, false), Status::Continue);
+    buf.set(&[GO_PQ_H2]);
+    assert_eq!(l.on_read(&mut f, GO_PQ_H2.len(), false), Status::Continue);
+}
+
+#[test]
+fn bytes_passed_on_at_the_deadline_are_still_judged() {
+    for (first, rest, proto, details) in [
+        // A method with no space yet, then the rest of the request line.
+        (
+            &b"GET"[..],
+            &b" / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+            "http",
+            "late_bytes_http",
+        ),
+        // Empty lines, which HTTP servers skip, then a request line.
+        (b"\r\n", b"GET / HTTP/1.1\r\n", "http", "late_bytes_http"),
+        // One high-bit byte, then the rest of an SSLv2 ClientHello header.
+        (
+            &[0x80][..],
+            &[0x2e, 1, 3, 1, 0, 0x15][..],
+            "tls",
+            "late_bytes_tls",
+        ),
+    ] {
+        let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+        let deadline = allow_scheduler(&mut f);
+        f.expect_continue_reading().times(1).return_const(());
+        counted(&mut f, if proto == "tls" { TLS } else { HTTP });
+        flagged(&mut f, proto);
+        reset(&mut f, details);
+        let mut l = filter(Mode::Enforce);
+        buf.set(&[first]);
+        assert_eq!(l.on_read(&mut f, first.len(), false), Status::StopIteration);
+        assert_eq!(
+            deadline.recv_timeout(Duration::from_secs(5)),
+            Ok(HOLD_DEADLINE)
+        );
+        l.on_scheduled(&mut f, HOLD_DEADLINE);
+        // The rest is reset before it reaches tcp_proxy.
+        buf.set(&[rest]);
+        assert_eq!(
+            l.on_read(&mut f, rest.len(), false),
+            Status::StopIteration,
+            "{first:?}"
+        );
+    }
+}
+
+#[test]
+fn passed_on_bytes_still_undecided_are_not_held_again() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    let deadline = allow_scheduler(&mut f);
+    f.expect_continue_reading().times(1).return_const(());
+    let mut l = filter(Mode::Enforce);
+    buf.set(&[b"GE"]);
+    assert_eq!(l.on_read(&mut f, 2, false), Status::StopIteration);
+    assert_eq!(
+        deadline.recv_timeout(Duration::from_secs(5)),
+        Ok(HOLD_DEADLINE)
+    );
+    l.on_scheduled(&mut f, HOLD_DEADLINE);
+    // Still a valid method prefix: passed through, and a second deadline does nothing.
+    buf.set(&[b"T"]);
+    assert_eq!(l.on_read(&mut f, 1, false), Status::Continue);
+    l.on_scheduled(&mut f, HOLD_DEADLINE);
 }
 
 #[test]

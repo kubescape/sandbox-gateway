@@ -4,6 +4,7 @@ use crate::server_first::{self, Key};
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_network_connection_close_type as CloseType;
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_on_network_filter_data_status as Status;
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use wire::late::{FirstBytes, Late};
 
@@ -18,6 +19,9 @@ pub const HOLD: Duration = Duration::from_secs(3);
 
 /// A server write counts as speaking first only this soon after the connection reaches the chain; a greeting comes within an RTT, an idle timeout's 408 seconds later.
 pub const SERVER_FIRST_WINDOW: Duration = Duration::from_secs(1);
+
+/// Set once the missing timer thread was logged, so it is logged once per process.
+static NO_TIMER_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// The scheduler event that ends a hold.
 const HOLD_DEADLINE: u64 = 1;
@@ -91,6 +95,8 @@ struct LateBytes {
     client_spoke: bool,
     server_spoke_first: bool,
     decided: bool,
+    // The hold ran out on bytes that were not TLS or HTTP yet: later reads pass on, but still decide.
+    watching: bool,
     // The connection was reset: no later read may reach tcp_proxy.
     reset: bool,
     hold: Duration,
@@ -108,6 +114,7 @@ impl LateBytes {
             client_spoke: false,
             server_spoke_first: false,
             decided: false,
+            watching: false,
             reset: false,
             hold,
             hold_timer_set: false,
@@ -193,7 +200,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for LateBytes {
                 self.judge(envoy, late)
             }
             // Undecided bytes: enforce keeps them from the upstream, audit lets them through.
-            None if self.mode == Mode::Enforce => {
+            None if self.mode == Mode::Enforce && !self.watching => {
                 self.held = total;
                 if !self.hold_timer_set {
                     self.hold_timer_set = true;
@@ -201,7 +208,8 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for LateBytes {
                         self.hold,
                         HOLD_DEADLINE,
                         Box::new(envoy.new_scheduler()),
-                    ) {
+                    ) && !NO_TIMER_LOGGED.swap(true, Ordering::Relaxed)
+                    {
                         envoy_log_error!("late_bytes: no timer thread; held bytes wait for more");
                     }
                 }
@@ -212,13 +220,19 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for LateBytes {
     }
 
     fn on_scheduled(&mut self, envoy: &mut ENF, event_id: u64) {
-        if event_id != HOLD_DEADLINE || self.decided || self.reset {
+        if event_id != HOLD_DEADLINE || self.decided || self.reset || self.watching {
             return;
         }
-        // The hold ran out: decide with what came, and pass it on unless it is TLS or HTTP.
-        let late = self.first.finish();
-        if self.judge(envoy, late) == Status::Continue {
-            envoy.continue_reading();
+        // The hold ran out: TLS or HTTP so far is reset; anything else goes on, and later bytes still decide.
+        match self.first.peek() {
+            Late::Other => {
+                self.watching = true;
+                self.held = 0;
+                envoy.continue_reading();
+            }
+            late => {
+                self.judge(envoy, late);
+            }
         }
     }
 

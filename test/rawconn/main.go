@@ -35,7 +35,8 @@ func main() {
 	hexBytes := flag.String("hex", "", "bytes to send, in hex (instead of -send)")
 	pad := flag.Int("pad", 0, "with -hello, add a padding extension of this many bytes")
 	split := flag.Int("split", 0, "with -hello, split the handshake into records of at most this many bytes, one write each")
-	gap := flag.Duration("gap", 20*time.Millisecond, "with -split, wait this long between writes")
+	gap := flag.Duration("gap", 20*time.Millisecond, "with -split or -then, wait this long between writes")
+	then := flag.String("then", "", "with -send, bytes to send in a second write after -gap (\\r\\n escapes allowed)")
 	delay := flag.Duration("delay", 0, "wait this long after connecting before sending")
 	timeout := flag.Duration("timeout", 15*time.Second, "give up reading after this long")
 	starttls := flag.Bool("starttls", false, "read a greeting, send STARTTLS, read the answer, then send a ClientHello")
@@ -60,7 +61,8 @@ func main() {
 		}
 		return
 	}
-	payload := []byte(strings.NewReplacer(`\r`, "\r", `\n`, "\n").Replace(*send))
+	unescape := strings.NewReplacer(`\r`, "\r", `\n`, "\n").Replace
+	payload := []byte(unescape(*send))
 	if *hexBytes != "" {
 		var err error
 		if payload, err = hex.DecodeString(*hexBytes); err != nil {
@@ -68,7 +70,11 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	fmt.Println(probe(*addr, [][]byte{payload}, *delay, 0, *timeout))
+	writes := [][]byte{payload}
+	if *then != "" {
+		writes = append(writes, []byte(unescape(*then)))
+	}
+	fmt.Println(probe(*addr, writes, *delay, *gap, *timeout))
 }
 
 func probe(addr string, writes [][]byte, delay, gap, timeout time.Duration) string {

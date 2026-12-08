@@ -3,6 +3,8 @@
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyNetworkFilterScheduler;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -42,18 +44,34 @@ struct Queue {
 struct Timer {
     queue: Mutex<Queue>,
     wake: Condvar,
+    // The thread stopped (a panic): nothing queued fires, so nothing more is queued.
+    dead: AtomicBool,
+}
+
+impl Timer {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::default(),
+            wake: Condvar::new(),
+            dead: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Runs the thread's body; a panic marks the timer dead instead of vanishing.
+fn guarded(t: &Timer, body: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(body)).is_err() {
+        t.dead.store(true, AtomicOrdering::Relaxed);
+    }
 }
 
 fn timer() -> Option<&'static Timer> {
     static TIMER: OnceLock<Option<&'static Timer>> = OnceLock::new();
     *TIMER.get_or_init(|| {
-        let t: &'static Timer = Box::leak(Box::new(Timer {
-            queue: Mutex::default(),
-            wake: Condvar::new(),
-        }));
+        let t: &'static Timer = Box::leak(Box::new(Timer::new()));
         std::thread::Builder::new()
-            .name("late-bytes-timer".into())
-            .spawn(move || run(t))
+            .name("lb-timer".into())
+            .spawn(move || guarded(t, || run(t)))
             .ok()
             .map(|_| t)
     })
@@ -86,11 +104,20 @@ fn run(t: &Timer) {
     }
 }
 
-/// Commits `event` through `scheduler` once `delay` has passed; false when the timer thread could not start.
+/// Commits `event` through `scheduler` once `delay` has passed; false when the timer thread is not running.
 pub fn after(delay: Duration, event: u64, scheduler: Box<dyn EnvoyNetworkFilterScheduler>) -> bool {
-    let Some(t) = timer() else {
+    timer().is_some_and(|t| push(t, delay, event, scheduler))
+}
+
+fn push(
+    t: &Timer,
+    delay: Duration,
+    event: u64,
+    scheduler: Box<dyn EnvoyNetworkFilterScheduler>,
+) -> bool {
+    if t.dead.load(AtomicOrdering::Relaxed) {
         return false;
-    };
+    }
     let at = Instant::now()
         .checked_add(delay)
         .unwrap_or_else(Instant::now);
@@ -106,4 +133,31 @@ pub fn after(delay: Duration, event: u64, scheduler: Box<dyn EnvoyNetworkFilterS
     drop(q);
     t.wake.notify_one();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use envoy_proxy_dynamic_modules_rust_sdk::network::MockEnvoyNetworkFilterScheduler;
+
+    fn scheduler() -> Box<dyn EnvoyNetworkFilterScheduler> {
+        Box::new(MockEnvoyNetworkFilterScheduler::new())
+    }
+
+    #[test]
+    fn a_panic_in_the_thread_marks_the_timer_dead_and_stops_queueing() {
+        let t = Timer::new();
+        assert!(push(&t, Duration::from_secs(60), 1, scheduler()));
+        guarded(&t, || panic!("timer: test panic"));
+        assert!(t.dead.load(AtomicOrdering::Relaxed));
+        assert!(!push(&t, Duration::from_secs(60), 1, scheduler()));
+        assert_eq!(t.queue.lock().unwrap().heap.len(), 1);
+    }
+
+    #[test]
+    fn a_body_that_returns_leaves_the_timer_alive() {
+        let t = Timer::new();
+        guarded(&t, || ());
+        assert!(!t.dead.load(AtomicOrdering::Relaxed));
+    }
 }

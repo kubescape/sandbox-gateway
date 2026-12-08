@@ -122,28 +122,31 @@ func TestAPodIsEnforcedByAnyEnforcePolicy(t *testing.T) {
 	}
 }
 
-// A rule's own enforce mode overrides an audit policy, as the evaluator does.
-func TestAnEnforceRuleEnforcesThePod(t *testing.T) {
-	withRuleMode := func(u *unstructured.Unstructured, mode string) *unstructured.Unstructured {
-		_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"name": "r", "action": "deny", "mode": mode,
+// A deny rule's own enforce mode overrides an audit policy, as the evaluator does.
+func TestAnEnforceDenyRuleEnforcesThePod(t *testing.T) {
+	withRule := func(u *unstructured.Unstructured, action, mode string) *unstructured.Unstructured {
+		_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"name": "r", "action": action, "mode": mode,
 			"target": map[string]any{"llm": map[string]any{"model": []any{"x"}}}}}, "spec", "http", "rules")
 		return u
 	}
 	snap := build("node-a",
 		us(pod("team", "ruled", "node-a", "10.0.0.1", map[string]any{"app": "ruled"}),
 			pod("team", "plain", "node-a", "10.0.0.2", map[string]any{"app": "plain"}),
-			pod("team", "offed", "node-a", "10.0.0.3", map[string]any{"app": "offed"})),
+			pod("team", "offed", "node-a", "10.0.0.3", map[string]any{"app": "offed"}),
+			pod("team", "allowed", "node-a", "10.0.0.4", map[string]any{"app": "allowed"})),
 		us(namespace("team", nil)),
-		us(withRuleMode(nsPolicy("team", "r1", map[string]any{"app": "ruled"}, "audit", true), "enforce"),
-			// Negative controls: an audit rule, and an enforce rule in a policy that is off.
-			withRuleMode(nsPolicy("team", "p1", map[string]any{"app": "plain"}, "audit", true), "audit"),
+		us(withRule(nsPolicy("team", "r1", map[string]any{"app": "ruled"}, "audit", true), "deny", "enforce"),
+			// Negative controls: an audit deny rule, an enforce rule in a policy that is off, and an
+			// enforce allow rule, which never blocks anything.
+			withRule(nsPolicy("team", "p1", map[string]any{"app": "plain"}, "audit", true), "deny", "audit"),
 			nsPolicy("team", "o0", map[string]any{"app": "offed"}, "audit", true),
-			withRuleMode(nsPolicy("team", "o1", map[string]any{"app": "offed"}, "off", true), "enforce")))
+			withRule(nsPolicy("team", "o1", map[string]any{"app": "offed"}, "off", true), "deny", "enforce"),
+			withRule(nsPolicy("team", "a1", map[string]any{"app": "allowed"}, "audit", true), "allow", "enforce")))
 	got := map[string]bool{}
 	for _, p := range snap.Pods {
 		got[p.Name] = p.Enforce
 	}
-	if want := map[string]bool{"ruled": true, "plain": false, "offed": false}; !reflect.DeepEqual(got, want) {
+	if want := map[string]bool{"ruled": true, "plain": false, "offed": false, "allowed": false}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("enforce = %v, want %v", got, want)
 	}
 }

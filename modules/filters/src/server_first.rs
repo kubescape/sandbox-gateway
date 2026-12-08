@@ -192,8 +192,17 @@ pub fn learn(key: Key) {
 
 /// Forgets this pair: its client turned out to be TLS or HTTP, so its connections must not skip the wait.
 pub fn forget(key: &Key) {
-    let mut cache = global().write().unwrap_or_else(PoisonError::into_inner);
-    cache.remove(key);
+    let cached = global()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .expiry(key)
+        .is_some();
+    if cached {
+        global()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
 }
 
 #[cfg(test)]
