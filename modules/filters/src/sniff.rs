@@ -5,7 +5,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_on_list
 use envoy_proxy_dynamic_modules_rust_sdk::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use wire::{Class, Version};
+use wire::{Class, Proxy, Version};
 
 /// The filter_name the listener config gives.
 pub const NAME: &str = "sniff";
@@ -46,6 +46,10 @@ pub enum Verdict {
 
 /// Decides on the first `buf` bytes of a connection; `buf` holds at most `MAX_READ` bytes.
 pub fn decide(buf: &[u8]) -> Verdict {
+    // The TLS and HTTP chains can't take a PROXY header; late_bytes judges what follows it by the pod's mode.
+    if let Proxy::Header(_) = wire::proxy_prefix(buf) {
+        return Verdict::L4;
+    }
     match wire::classify(buf) {
         Class::Tls { sni, alpn } => Verdict::Tls {
             sni: sni.map(|s| s.to_ascii_lowercase()),
@@ -54,7 +58,7 @@ pub fn decide(buf: &[u8]) -> Verdict {
         Class::Http { version, .. } => Verdict::Http {
             drain: wire::crlf_prefix(buf),
             protocol: match version {
-                Version::Http10 => "http/1.0",
+                Version::Http09 | Version::Http10 => "http/1.0",
                 Version::Http11 => "http/1.1",
             },
         },
@@ -74,6 +78,7 @@ pub fn decide(buf: &[u8]) -> Verdict {
         Class::Other if buf.len() < MAX_READ && wire::tls_pending(buf) => {
             Verdict::Wait { tls: false }
         }
+        Class::ProxyOverLimit => Verdict::L4,
         Class::Need(_) | Class::Other if wire::looks_tls(buf) => Verdict::Deny,
         Class::Need(_) | Class::Other => Verdict::L4,
     }

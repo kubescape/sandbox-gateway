@@ -176,3 +176,80 @@ fn every_split_of_random_bytes_agrees_with_one_feed() {
         assert_eq!(feed_in(&buf, size).0, whole, "{buf:?} in {size}");
     }
 }
+
+const V1: &[u8] = b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n";
+
+/// A v2 header for TCP/IPv4.
+fn v2() -> Vec<u8> {
+    let mut h = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    h.extend([198, 51, 100, 7, 192, 0, 2, 1, 0x10, 0x92, 1, 0xbb]);
+    h
+}
+
+#[test]
+fn what_follows_a_proxy_header_decides() {
+    for h in [V1.to_vec(), v2()] {
+        for size in [1, 7, 64, 4096] {
+            let hello = [&h[..], GO_PQ_H2].concat();
+            assert_eq!(feed_in(&hello, size).0, Some(Late::Tls), "size {size}");
+            let get = [&h[..], b"GET  /x HTTP/1.1\r\n"].concat();
+            assert_eq!(feed_in(&get, size).0, Some(Late::Http), "size {size}");
+            let ping = [&h[..], b"PING\r\n"].concat();
+            assert_eq!(feed_in(&ping, size).0, Some(Late::Other), "size {size}");
+        }
+        // A refused record after the header is still TLS.
+        let server_hello = [&h[..], &[0x16, 3, 1, 0, 4, 2, 0, 0, 0]].concat();
+        assert_eq!(feed_in(&server_hello, 3).0, Some(Late::Tls));
+    }
+    // A header past the limit is its own verdict.
+    let long = [b"PROXY UNKNOWN ".as_slice(), &[b'x'; 200]].concat();
+    assert_eq!(feed_in(&long, 1).0, Some(Late::Proxy));
+    assert_eq!(Late::Proxy.as_str(), "proxy");
+}
+
+#[test]
+fn a_proxy_header_then_silence_finishes_as_what_follows() {
+    // A cut header is other: later bytes, if any, are still judged.
+    let mut cut = FirstBytes::default();
+    assert_eq!(cut.feed(&V1[..20]), None);
+    assert_eq!(cut.peek(), Late::Other);
+    assert_eq!(cut.feed(&V1[20..]), None);
+    assert_eq!(cut.feed(b"GET /x"), None);
+    assert_eq!(cut.finish(), Late::Http);
+    let mut hello = FirstBytes::default();
+    assert_eq!(hello.feed(&[V1, &GO_PQ_H2[..100]].concat()), None);
+    assert_eq!(hello.finish(), Late::Tls);
+    let mut quiet = FirstBytes::default();
+    assert_eq!(quiet.feed(&v2()), None);
+    assert_eq!(quiet.finish(), Late::Other);
+}
+
+/// Feeds `data` a byte at a time; the verdict and the bytes classified.
+fn dribble(data: &[u8]) -> (Option<Late>, usize) {
+    let mut f = FirstBytes::default();
+    for b in data.chunks(1) {
+        if let Some(v) = f.feed(b) {
+            return (Some(v), f.work);
+        }
+    }
+    (None, f.work)
+}
+
+#[test]
+fn a_request_line_a_byte_at_a_time_costs_linear_work() {
+    let lines = [
+        [b"GET /".as_slice(), &vec![b'a'; 16 * 1024]].concat(),
+        [b"\r\nGET".as_slice(), &vec![b' '; 16 * 1024]].concat(),
+        [V1, b"POST /", &vec![b'a'; 16 * 1024]].concat(),
+        [&v2()[..], b"GET /", &vec![b'a'; 8000], b" HTTP/1.1\r\n"].concat(),
+    ];
+    for line in lines {
+        let (v, work) = dribble(&line);
+        assert_eq!(v, Some(Late::Http));
+        // Quadratic re-classification would be over 30 million bytes here.
+        assert!(
+            work < 4 * crate::MAX_REQUEST_LINE,
+            "{work} bytes classified"
+        );
+    }
+}

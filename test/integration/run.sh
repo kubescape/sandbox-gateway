@@ -30,7 +30,8 @@
 # and a panic closes only its own connection.
 #
 # Late bytes on the L4 chains, module only: server-first learning, STARTTLS, late TLS and HTTP
-# in audit and in enforce, echo untouched, a panic, and a mode change that drains nothing.
+# in audit and in enforce, a ClientHello behind a PROXY header and a lenient request line, echo
+# untouched, a panic, and a mode change that drains nothing.
 #
 # SDK=1 runs the SDK job instead: the processor removes the first tool or
 # function call of each response (-remove-first-tool), and the Python and Node
@@ -241,6 +242,16 @@ if module_only; then
   echo "$out"
   envoylog access '"path":"/v1/crlf-check"' crlf-access.json
   grep -q '"chain":"http"' generated/crlf-access.json
+fi
+
+echo "--- a request line with runs of blanks goes to the HTTP chain, never L4"
+if module_only; then
+  before=$(l4count 172.30.0.22)
+  out=$(raw client-other --send 'GET  /v1/lenient-check  HTTP/1.1\r\nHost: mock-anthropic:8080\r\n\r\n')
+  echo "$out"
+  envoylog access '"chain":"http"' lenient-access.json
+  sleep 2
+  [ "$(l4count 172.30.0.22)" = "$before" ]
 fi
 
 echo "--- an HTTP request line past the module's 8 KiB limit goes to the HTTP chain, never L4"
@@ -558,6 +569,57 @@ if module_only; then
   echo "$out" | grep -q '^closed [0-9]* 8$'
   l4next 172.30.0.26 "$n" mongo.json
   grep -q '"late_proto":null' generated/mongo.json
+fi
+
+proxy_v1='PROXY TCP4 198.51.100.7 172.30.0.31 4242 6379\r\n'
+lenient='GET  /lenient HTTP/1.1\r\nHost: late.example.org\r\n\r\n'
+echo "--- late bytes: audit flags a ClientHello behind a PROXY header and a late lenient request line"
+if module_only; then
+  echoes=$(upstreamlog echo | wc -l)
+  n=$(l4count 172.30.0.26)
+  # Sent at once: sniff sends a PROXY header to L4, where late_bytes judges what follows.
+  out=$(raw client-audit --hello --sni "late.example.org" --prefix "$proxy_v1")
+  echo "proxy, then hello: $out"
+  echo "$out" | grep -Eq '^closed [0-9]+ [1-9]'
+  l4next 172.30.0.26 "$n" proxy-tls-audit.json
+  grep -q '"chain":"l4-audit"' generated/proxy-tls-audit.json
+  grep -q '"late_proto":"tls"' generated/proxy-tls-audit.json
+  out=$(raw client-audit --delay 1500ms --send "$lenient")
+  echo "lenient get: $out"
+  echo "$out" | grep -Eq '^closed [0-9]+ [1-9]'
+  l4next 172.30.0.26 "$((n + 1))" lenient-audit.json
+  grep -q '"late_proto":"http"' generated/lenient-audit.json
+  upstreamnew echo "$echoes" 2 | tee generated/proxy-audit-upstream.jsonl
+  [ "$(grep -cE '"received":[1-9]' generated/proxy-audit-upstream.jsonl)" = 2 ]
+fi
+
+echo "--- late bytes: enforce resets a ClientHello behind a PROXY header and a late lenient request line; the upstream gets 0 bytes"
+if module_only; then
+  echoes=$(upstreamlog echo | wc -l)
+  n=$(l4count 172.30.0.27)
+  out=$(raw client-enforce --hello --sni "late.example.org" --prefix "$proxy_v1")
+  echo "proxy, then hello: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next 172.30.0.27 "$n" proxy-tls-enforce.json
+  grep -q '"chain":"l4-enforce"' generated/proxy-tls-enforce.json
+  grep -q '"late_proto":"tls"' generated/proxy-tls-enforce.json
+  out=$(raw client-enforce --delay 1500ms --send "$lenient")
+  echo "lenient get: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next 172.30.0.27 "$((n + 1))" lenient-enforce.json
+  grep -q '"late_proto":"http"' generated/lenient-enforce.json
+  upstreamnew echo "$echoes" 2 | tee generated/proxy-enforce-upstream.jsonl
+  [ "$(wc -l < generated/proxy-enforce-upstream.jsonl)" -ge 2 ]
+  if grep -qE '"received":[1-9]' generated/proxy-enforce-upstream.jsonl; then
+    echo "FAIL: a reset connection's bytes reached the upstream"; exit 1
+  fi
+  # Other bytes behind a PROXY header pass, unflagged, in enforce too.
+  n=$(l4count 172.30.0.27)
+  out=$(raw client-enforce --send "${proxy_v1}PING\r\n")
+  echo "proxy, then ping: $out"
+  echo "$out" | grep -Eq '^closed [0-9]+ [1-9]'
+  l4next 172.30.0.27 "$n" proxy-ping.json
+  grep -q '"late_proto":null' generated/proxy-ping.json
 fi
 
 echo "--- late bytes: a panic in the filter closes its own connection; Envoy keeps working"

@@ -1,19 +1,52 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wire::{Class, MAX_LEADING_CRLF, MAX_REQUEST_LINE, classify, crlf_prefix};
+use wire::{
+    Class, MAX_LEADING_CRLF, MAX_REQUEST_LINE, Proxy, classify, crlf_prefix, proxy_prefix,
+};
+
+/// PROXY headers the input is also checked behind: v1, v2, and both stacked.
+const HEADERS: [&[u8]; 3] = [
+    b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n",
+    b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c\xc6\x33\x64\x07\xc0\x00\x02\x01\x10\x92\x01\xbb",
+    b"PROXY UNKNOWN\r\n\r\n\r\n\0\r\nQUIT\n\x20\x00\x00\x00",
+];
 
 fuzz_target!(|data: &[u8]| {
+    check(data);
+    for h in HEADERS {
+        let behind = [h, data].concat();
+        check(&behind);
+        // A header changes nothing but where the client's bytes start.
+        if proxy_prefix(data) == Proxy::Absent {
+            assert_eq!(proxy_prefix(&behind), Proxy::Header(h.len()));
+            assert_eq!(classify(&behind), classify(data), "behind {h:?}");
+        }
+    }
+});
+
+/// Checks the verdict on `data` and on every prefix a caller could see.
+fn check(data: &[u8]) {
     let full = classify(data);
     let decided = !matches!(full, Class::Need(_));
+    let header = match proxy_prefix(data) {
+        Proxy::Header(n) => n,
+        _ => 0,
+    };
+    let payload = &data[header..];
     // Over the HTTP limits only once a limit's worth of bytes is in.
     if full == Class::HttpOverLimit {
         assert!(
-            crlf_prefix(data) > MAX_LEADING_CRLF
-                || data.len() >= crlf_prefix(data).saturating_add(MAX_REQUEST_LINE),
+            crlf_prefix(payload) > MAX_LEADING_CRLF
+                || payload.len() >= crlf_prefix(payload).saturating_add(MAX_REQUEST_LINE),
             "HttpOverLimit on {} bytes",
             data.len()
         );
+    }
+    // Over the PROXY limit only once its bytes are in.
+    if full == Class::ProxyOverLimit {
+        assert_eq!(proxy_prefix(data), Proxy::OverLimit);
+        assert!(data.len() >= 16, "ProxyOverLimit on {} bytes", data.len());
     }
 
     // A caller that waits for each Need(n) reaches the same verdict and never waits past the data.
@@ -68,4 +101,4 @@ fuzz_target!(|data: &[u8]| {
             got => assert_eq!(got, full, "verdict at {k}"),
         }
     }
-});
+}

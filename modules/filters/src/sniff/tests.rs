@@ -164,6 +164,50 @@ fn other_bytes_go_to_l4() {
     }
 }
 
+const PROXY_V1: &[u8] = b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n";
+
+#[test]
+fn a_proxy_header_goes_to_l4_whatever_follows() {
+    let v2 =
+        b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c\xc6\x33\x64\x07\xc0\x00\x02\x01\x10\x92\x01\xbb";
+    for h in [PROXY_V1, &v2[..]] {
+        for rest in [
+            GO_PQ_H2,
+            b"GET / HTTP/1.1\r\n",
+            b"PING\r\n",
+            b"",
+            &[0x16, 3, 1, 0, 4, 2],
+        ] {
+            assert_eq!(decide(&[h, rest].concat()), Verdict::L4, "{rest:?}");
+        }
+    }
+    // Past the limit: L4 too, where late_bytes flags it.
+    let long = [b"PROXY UNKNOWN ".as_slice(), &[b'x'; 200]].concat();
+    assert_eq!(decide(&long), Verdict::L4);
+    // A cut header waits; a v1 line that is a request line is HTTP.
+    assert_eq!(decide(&PROXY_V1[..20]), Verdict::Wait { tls: false });
+    assert_eq!(decide(&v2[..14]), Verdict::Wait { tls: false });
+    assert_eq!(
+        decide(b"PROXY TCP4 HTTP/1.1\r\n"),
+        Verdict::Http {
+            drain: 0,
+            protocol: "http/1.1"
+        }
+    );
+}
+
+#[test]
+fn lenient_request_lines_go_to_the_http_chain() {
+    for (b, drain, protocol) in [
+        (&b"GET  /  HTTP/1.1\r\n"[..], 0, "http/1.1"),
+        (b"GET\t/ HTTP/1.0 \r\r\n", 0, "http/1.0"),
+        (b"\r\nGET /\r\n", 2, "http/1.0"),
+    ] {
+        assert_eq!(decide(b), Verdict::Http { drain, protocol }, "{b:?}");
+    }
+    assert_eq!(decide(b"GET key\r\n"), Verdict::L4);
+}
+
 #[test]
 fn undecided_bytes_wait() {
     assert_eq!(decide(&[0x16]), Verdict::Wait { tls: true });
@@ -317,6 +361,15 @@ fn filter_sends_other_bytes_on_untouched() {
     counted(&mut f, L4, 1);
     with_bytes(&mut f, b"SSH-2.0-x\r\n".to_vec());
     // No setter is expected: a call to one fails the test.
+    assert_eq!(sniff().on_data(&mut f, 0), Status::Continue);
+}
+
+#[test]
+fn filter_sends_a_proxy_prefixed_hello_on_untouched() {
+    let mut f = MockEnvoyListenerFilter::new();
+    counted(&mut f, L4, 1);
+    with_bytes(&mut f, [PROXY_V1, GO_PQ_H2].concat());
+    // No setter, no drain, no close is expected: a call to one fails the test.
     assert_eq!(sniff().on_data(&mut f, 0), Status::Continue);
 }
 
