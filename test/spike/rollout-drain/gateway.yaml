@@ -1,0 +1,110 @@
+# The gateway DaemonSet as the chart would ship it, with the settings under test.
+# run.sh renders it: @MAX_SURGE@/@MAX_UNAVAILABLE@/@HOLD@/@GRACE@/@DRAIN_TIME@/@TAG@ are replaced; lines
+# marked "# drain" are dropped for the kill-then-start control, lines marked "# hostport" unless asked.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: gateway, namespace: spike}
+spec:
+  selector: {matchLabels: {app: gateway}}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: @MAX_SURGE@, maxUnavailable: @MAX_UNAVAILABLE@}
+  template:
+    metadata: {labels: {app: gateway}}
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      serviceAccountName: gateway
+      terminationGracePeriodSeconds: @GRACE@
+      # The gateway processes hand their sockets to Envoy's group, so they must be in it.
+      securityContext: {supplementalGroups: [101]}
+      initContainers:
+      # Socket directory shared by both generations: the gateway's user, Envoy's group.
+      - name: dirs
+        image: envoyproxy/envoy:v1.40.2
+        command: [sh, -c, "chown 65532:101 /run/kubescape-sandbox /certs && chmod 0750 /run/kubescape-sandbox && chown 101:101 /run/sandbox-gateway && chmod 0750 /run/sandbox-gateway && chmod 0777 /var/log/spike"]
+        securityContext: {runAsUser: 0}
+        volumeMounts:
+        - {name: run, mountPath: /run/kubescape-sandbox}
+        - {name: admin, mountPath: /run/sandbox-gateway}
+        - {name: certs, mountPath: /certs}
+        - {name: log, mountPath: /var/log/spike}
+      - name: bin
+        image: sandbox-gateway/spike-drain:dev
+        imagePullPolicy: Never
+        command: [drainctl, install, -to, /spike-bin/drainctl]
+        volumeMounts: [{name: bin, mountPath: /spike-bin}]
+      containers:
+      - name: node-controller
+        image: sandbox-gateway/node-controller:@TAG@
+        imagePullPolicy: Never
+        # Stock Envoy image below: no module.
+        args: [--dev-self-signed, --gen-ca, --ca-cert, /certs/ca.crt, --ca-key, /certs/ca.key, --tls-cluster, upstream, --listener-filter=stock]
+        env:
+        - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+        - {name: SANDBOX_GATEWAY_SOCKET_GID, value: "101"}
+        securityContext: {runAsUser: 65532, runAsGroup: 65532}
+        lifecycle: # drain
+          preStop: {sleep: {seconds: @HOLD_PLUS@}} # drain
+        volumeMounts:
+        - {name: run, mountPath: /run/kubescape-sandbox}
+        - {name: admin, mountPath: /run/sandbox-gateway}
+        - {name: certs, mountPath: /certs}
+      # The ext_proc server that serves the traffic: the processor with a stub connection table.
+      - name: processor
+        image: sandbox-gateway/test-fixtures:@TAG@
+        imagePullPolicy: Never
+        command: [processor-it, --evaluator, --mode=enforce, --policies, /etc/spike/policies.yaml, --posture=allow]
+        env: [{name: SANDBOX_GATEWAY_SOCKET_GID, value: "101"}]
+        securityContext: {runAsUser: 65532, runAsGroup: 65532}
+        lifecycle: # drain
+          preStop: {sleep: {seconds: @HOLD_PLUS@}} # drain
+        volumeMounts:
+        - {name: run, mountPath: /run/kubescape-sandbox}
+        - {name: config, mountPath: /etc/spike}
+      # The shipped processor image on the pinned maps, on its own sockets: two generations open the same pins.
+      - name: processor-maps
+        image: sandbox-gateway/processor:@TAG@
+        imagePullPolicy: Never
+        args: [--listen, unix:///run/kubescape-sandbox/extproc-maps.sock, --health-socket, unix:///run/kubescape-sandbox/processor-maps-health.sock, --debug-addr=]
+        env: [{name: SANDBOX_GATEWAY_SOCKET_GID, value: "101"}]
+        securityContext: {runAsUser: 65532, runAsGroup: 65532}
+        lifecycle: # drain
+          preStop: {sleep: {seconds: @HOLD_PLUS@}} # drain
+        volumeMounts:
+        - {name: run, mountPath: /run/kubescape-sandbox}
+        - {name: bpf, mountPath: /sys/fs/bpf, readOnly: true}
+      - name: envoy
+        image: envoyproxy/envoy:v1.40.2
+        command: [envoy]
+        # Hot restart binds an abstract unix socket per base id; on the host network two generations collide on it.
+        args: [-c, /etc/spike/envoy.yaml, --disable-hot-restart, --service-node, $(NODE_NAME), --concurrency, "2", --log-level, info,
+               --drain-time-s, "@DRAIN_TIME@", --drain-strategy, immediate]
+        env:
+        - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+        - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+        securityContext: {runAsUser: 101, runAsGroup: 101}
+        ports: # hostport
+        - {containerPort: 18443, protocol: TCP} # hostport
+        # This pod's own Envoy, over its admin socket: an HTTP probe of the node port may reach the old pod.
+        readinessProbe:
+          exec: {command: [/spike-bin/drainctl, ready]}
+          periodSeconds: 1
+          timeoutSeconds: 2
+        lifecycle: # drain
+          preStop: # drain
+            exec: {command: [/spike-bin/drainctl, drain, -wait, "@HOLD@s", -log, /var/log/spike/drain.jsonl @GRACEFUL@]} # drain
+        volumeMounts:
+        - {name: run, mountPath: /run/kubescape-sandbox}
+        - {name: admin, mountPath: /run/sandbox-gateway}
+        - {name: config, mountPath: /etc/spike}
+        - {name: bin, mountPath: /spike-bin}
+        - {name: log, mountPath: /var/log/spike}
+      volumes:
+      - {name: run, hostPath: {path: /run/kubescape-sandbox, type: DirectoryOrCreate}}
+      - {name: certs, hostPath: {path: /var/lib/spike-certs, type: DirectoryOrCreate}}
+      - {name: log, hostPath: {path: /var/log/spike, type: DirectoryOrCreate}}
+      - {name: bpf, hostPath: {path: /sys/fs/bpf, type: Directory}}
+      - {name: admin, emptyDir: {}}
+      - {name: bin, emptyDir: {}}
+      - {name: config, configMap: {name: gateway}}

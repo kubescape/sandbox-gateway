@@ -1,0 +1,117 @@
+# surge-fixed: settings in out/surge-fixed/gateway.yaml at run time; summarize output follows
+== surge-1  11:45:03.841 .. 11:45:46.122 (42.3s)
+   drain start      11:45:07.820 gateway-pbfwk
+   drain stopped    11:45:07.821 gateway-pbfwk
+   drain deadline   11:45:37.848 gateway-pbfwk
+   cut   long-2/h1 started 11:44:38.911 ended 11:45:37.856 after 237 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-0/h1 started 11:44:38.911 ended 11:45:37.856 after 237 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-3/h2 started 11:44:38.911 ended 11:45:37.858 after 237 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-1/h2 started 11:44:38.911 ended 11:45:37.858 after 237 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                       2109 total     0 failed
+   probe /healthz/certs                         85 total     0 failed
+   probe /healthz/envoy                         85 total     0 failed
+   probe /healthz/processor                     85 total     0 failed
+   sock extproc-maps.sock                       85 total     5 failed  [11:45:03.896 .. 11:45:05.897, 2.0s]
+           5 x dial unix /run/kubescape-sandbox/extproc-maps.sock: no such file or directory
+   sock extproc.sock                            85 total     5 failed  [11:45:03.895 .. 11:45:05.895, 2.0s]
+           5 x dial unix /run/kubescape-sandbox/extproc.sock: no such file or directory
+   sock gateway.sock                            85 total     0 failed
+   sock processor-health.sock                   85 total     5 failed  [11:45:03.895 .. 11:45:05.895, 2.0s]
+           5 x Get "http: no such file or directory
+   sock processor-maps-health.sock              85 total     5 failed  [11:45:03.895 .. 11:45:05.895, 2.0s]
+           5 x Get "http: no such file or directory
+   sock xds.sock                                85 total     4 failed  [11:45:03.895 .. 11:45:05.396, 1.5s]
+           4 x dial unix /run/kubescape-sandbox/xds.sock: no such file or directory
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:45:37.856 .. 11:45:37.858, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+== surge-2  11:46:01.245 .. 11:46:44.272 (43.0s)
+   drain start      11:46:05.211 gateway-hqflc
+   drain stopped    11:46:05.214 gateway-hqflc
+   drain deadline   11:46:35.225 gateway-hqflc
+   cut   long-1/h2 started 11:45:38.058 ended 11:46:35.233 after 230 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-3/h2 started 11:45:38.058 ended 11:46:35.234 after 230 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-0/h1 started 11:45:38.056 ended 11:46:35.235 after 230 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-2/h1 started 11:45:38.056 ended 11:46:35.236 after 230 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   conn                                       2150 total     0 failed
+   probe /healthz/certs                         86 total     0 failed
+   probe /healthz/envoy                         86 total     0 failed
+   probe /healthz/processor                     86 total     0 failed
+   sock extproc-maps.sock                       86 total     0 failed
+   sock extproc.sock                            86 total     0 failed
+   sock gateway.sock                            86 total     0 failed
+   sock processor-health.sock                   86 total     0 failed
+   sock processor-maps-health.sock              86 total     1 failed  [11:46:03.397 .. 11:46:03.397, 0.0s]
+           1 x status 503: {"reason":"policy informers have not synced"}
+   sock xds.sock                                86 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:46:35.233 .. 11:46:35.236, 0.0s]
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+           2 x unexpected EOF: EOF
+== surge-3  11:46:59.373 .. 11:47:41.832 (42.5s)
+   drain start      11:47:03.382 gateway-6plfn
+   drain stopped    11:47:03.384 gateway-6plfn
+   drain deadline   11:47:33.410 gateway-6plfn
+   cut   long-2/h1 started 11:46:35.436 ended 11:47:33.422 after 233 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-0/h1 started 11:46:35.435 ended 11:47:33.424 after 233 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 11:46:35.434 ended 11:47:33.424 after 233 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-3/h2 started 11:46:35.434 ended 11:47:33.424 after 233 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                       2113 total     0 failed
+   probe /healthz/certs                         85 total     0 failed
+   probe /healthz/envoy                         85 total     0 failed
+   probe /healthz/processor                     85 total     0 failed
+   sock extproc-maps.sock                       85 total     0 failed
+   sock extproc.sock                            85 total     0 failed
+   sock gateway.sock                            85 total     0 failed
+   sock processor-health.sock                   85 total     0 failed
+   sock processor-maps-health.sock              85 total     0 failed
+   sock xds.sock                                85 total     0 failed
+   stream 20s                                   12 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:47:33.422 .. 11:47:33.424, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+== surge-4  11:47:56.968 .. 11:48:40.706 (43.7s)
+   drain start      11:48:01.681 gateway-7zfwz
+   drain stopped    11:48:01.682 gateway-7zfwz
+   drain deadline   11:48:31.709 gateway-7zfwz
+   cut   long-3/h2 started 11:47:33.624 ended 11:48:31.720 after 208 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-1/h2 started 11:47:33.624 ended 11:48:31.721 after 207 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-2/h1 started 11:47:33.623 ended 11:48:31.722 after 208 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-0/h1 started 11:47:33.624 ended 11:48:31.726 after 208 events (+0.02s vs drain deadline): unexpected EOF: EOF
+   conn                                       2186 total     0 failed
+   probe /healthz/certs                         87 total     0 failed
+   probe /healthz/envoy                         87 total     0 failed
+   probe /healthz/processor                     87 total     0 failed
+   sock extproc-maps.sock                       87 total     0 failed
+   sock extproc.sock                            87 total     0 failed
+   sock gateway.sock                            87 total     0 failed
+   sock processor-health.sock                   87 total     0 failed
+   sock processor-maps-health.sock              87 total     0 failed
+   sock xds.sock                                87 total     0 failed
+   stream 20s                                   12 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:48:31.720 .. 11:48:31.726, 0.0s]
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+           2 x unexpected EOF: EOF
+== surge-5  11:48:55.819 .. 11:49:38.268 (42.4s)
+   drain start      11:48:59.819 gateway-rn4pt
+   drain stopped    11:48:59.820 gateway-rn4pt
+   drain deadline   11:49:29.849 gateway-rn4pt
+   cut   long-0/h1 started 11:48:31.926 ended 11:49:29.855 after 232 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-1/h2 started 11:48:31.922 ended 11:49:29.856 after 232 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   cut   long-2/h1 started 11:48:31.922 ended 11:49:29.856 after 232 events (+0.01s vs drain deadline): unexpected EOF: EOF
+   cut   long-3/h2 started 11:48:31.920 ended 11:49:29.858 after 232 events (+0.01s vs drain deadline): http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""
+   conn                                       2116 total     0 failed
+   probe /healthz/certs                         85 total     0 failed
+   probe /healthz/envoy                         85 total     0 failed
+   probe /healthz/processor                     85 total     0 failed
+   sock extproc-maps.sock                       85 total     0 failed
+   sock extproc.sock                            85 total     0 failed
+   sock gateway.sock                            85 total     0 failed
+   sock processor-health.sock                   85 total     0 failed
+   sock processor-maps-health.sock              85 total     0 failed
+   sock xds.sock                                85 total     0 failed
+   stream 20s                                    8 total     0 failed
+   stream 2m0s                                   4 total     4 failed  [11:49:29.855 .. 11:49:29.858, 0.0s]
+           2 x unexpected EOF: EOF
+           2 x http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""

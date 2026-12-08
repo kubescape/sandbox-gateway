@@ -9,7 +9,7 @@ scope: repo
 
 The processor is the gateway's Envoy external processor (`ext_proc`). Envoy sends it every decrypted request and response in `FULL_DUPLEX_STREAMED` mode, so the processor sees each body chunk and returns the bytes Envoy forwards. It works out which pod sent the request, hands the request to the evaluator and enforces its verdict, parses the streamed response, and writes one record per transaction.
 
-The program is `pkg/processor.Main()`; `cmd/processor` calls it and registers no evaluator. The wiring is `internal/app`, the server `internal/extproc`.
+The program is `pkg/processor.Run(Options)`; `cmd/processor` calls `Main()`, which is `Run` with the provider registry in `pkg/providers` and the logging exporter. The wiring is `internal/app`, the server `internal/extproc`, the rule evaluator `pkg/evaluator` and the capture recorder `pkg/capture`.
 
 ## Who sent the request
 
@@ -43,7 +43,7 @@ The pod's namespace, pod name, container, binding id, fail posture and original 
 
 ### What the Envoy config must do
 
-The identity is only as good as `source.address`, so the listener must report the socket's own address. The decrypting chain the node controller serves (`internal/xds/templates/decrypt_chain.yaml`) does two things for that, and a config that drops either lets a pod be taken for another pod:
+The identity is only as good as `source.address`, so the listener must report the socket's own address. The connection manager the node controller serves on both HTTP chains (`internal/xds/templates/hcm.yaml`) does two things for that, and a config that drops either lets a pod be taken for another pod:
 
 - It has no `proxy_protocol` listener filter. That filter replaces the remote address with the one in the PROXY header, which the pod writes.
 - The HTTP connection manager sets `use_remote_address: true`. Without it Envoy takes the remote address from an `X-Forwarded-For` header.
@@ -75,7 +75,7 @@ The processor opens both maps read-only at start and exits if either is missing 
 
 The processor decides nothing itself. An evaluator does, through the interface in `pkg/plugin` (contract C6): `Classify` names the provider and model from the host, the path and the body; `Evaluate` returns a verdict; `DenyResponse` and `StreamError` give the provider-shaped answers for a blocked request and for a stream ended by the watchdog.
 
-A build registers its evaluator with `plugin.Register`, from an `init` function of the evaluator's package, and then calls `processor.Main()`. A build that registers none passes every request: nothing is held, classified or evaluated, and the start-up log and `/stats` on the debug server report `"evaluator":"unavailable"`.
+The processor uses the rule evaluator in `pkg/evaluator` (see "Rule evaluator") when the build passes a provider registry in `Options.Registry`. A build may replace it by registering another evaluator with `plugin.Register` from an `init` function. A build with neither has no evaluator: it passes every request, nothing is held, classified or evaluated, and the start-up log, `/stats` and the health path report `"evaluator":"unavailable"`.
 
 With an evaluator, one request goes like this:
 
@@ -100,9 +100,138 @@ Every call into the evaluator is bounded, because Go cannot stop a function that
 - When no slot is free to start `Classify`, the request cannot begin evaluation and the pod's fail posture decides: an `allow` pod passes, a `deny` pod gets the processor's 403 with rule `framework.evaluator-saturated`. Both records are `degraded`.
 - On every way a transaction ends (verdict, timeout, client reset, stream error), the pipe is closed, which unblocks `Classify` and any writer.
 
-The watchdog ends a response whose chunk takes longer than `-chunk-budget` with the evaluator's `StreamError` frame and end of stream. With no evaluator, or a `StreamError` that cannot answer in 200 ms, the stream ends with no frame.
+The watchdog ends a response whose chunk takes longer than `-chunk-budget` with the evaluator's `StreamError` frame and end of stream; a response that is not SSE or an AWS event stream gets no frame. With no evaluator, or a `StreamError` that cannot answer in 200 ms, the stream ends with no frame.
 
-The record carries `provider`, `model`, the `verdict` (action, mode, rule, origin, policy uid and revision), `would_deny`, `degraded` and `evaluator_error`, which says which call failed and how. The access log shows `rule_id`, `action`, `mode`, `would_deny`, `degraded` and `model`.
+The record carries `provider`, `model`, `model_unreadable`, `host_unverified`, `no_sni`, the `verdict` (action, mode, rule, origin, policy uid and revision), `would_deny`, `degraded` and `evaluator_error`, which says which call failed and how. The access log shows `rule_id`, `action`, `mode`, `would_deny`, `degraded`, `model` and `host_unverified`.
+
+## Rule evaluator
+
+`pkg/evaluator` judges a request against the `http` sections of every object that covers the pod, unmerged as the policy source gives them:
+
+1. Objects whose `spec.mode` is `"off"`, and objects with no `http` section, decide nothing; with only those, the verdict is empty and the request passes. `"off"` is the kill switch.
+2. A deny rule that matches and whose own `except` list does not lift it wins. Across objects an enforce deny beats an audit deny, then the first found. No allow, from any object, cancels a deny. The most limiting verdict wins, so an audit deny with no matching allow gives way to an enforce default deny from another object.
+3. Otherwise the first matching allow, which beats every default. Allows are a union across objects, as in the kernel sections: an allow in an audit-mode object lifts an enforce-mode object's default deny, and an audit deny that also matches then stands over that default.
+4. Otherwise the section default for the traffic class: `llm` for a model provider endpoint, `other` for the rest (`mcp` is not classified yet). Across objects the most limiting default wins: an enforce deny, then an audit deny, then `audit`, then `allow`. `audit` and `allow` both pass. The rule is `default/<class>`.
+
+A rule's mode is its own `mode`, else `spec.mode` (audit when unset). A default has no mode and runs at `spec.mode`. A deny in audit mode passes with `would_deny`.
+
+A target's predicates are ANDed and the entries of each list ORed. A target with no predicate the gateway knows matches nothing, so an exception like that lifts nothing and a rule like that never widens.
+
+| Predicate | Matches |
+|---|---|
+| `host` | a name, or a pattern: a leading `*.` is one or more labels, any other `*` stays within its label, and the last two labels are literal. Port, trailing dot and case are ignored |
+| `destClass` | `modelProvider`: a host the provider registry names as a model inference endpoint |
+| `llm.provider` | the registry's provider slug for the host |
+| `llm.region` | the host's region, `*` globs allowed. Applies only to a regional endpoint, so it is skipped on a provider with no regions |
+| `llm.account` | the account a model id names, such as the account of a Bedrock model ARN. Applies only to an account-scoped provider and a request that carries a model, so it is skipped on Anthropic and on a Bedrock model listing |
+| `llm.model` | any spelling the registry gives for the model, `*` globs allowed. Applies only to a request that carries a model |
+
+An `llm` target none of whose parts applies matches nothing. So a request to a model provider with no model, such as a model listing, is judged on provider and region: an exception `{provider: [anthropic], model: ["claude-*"]}` lifts a deny for `GET /v1/models` on `api.anthropic.com`, and a deny on `{model: [...]}` alone does not apply to it.
+
+A model that is present but cannot be read is not the same as no model. Its model is unknown: a body sent with a `Content-Encoding` other than `identity`, a body that is not JSON or fails to read, or a `model` that is not a string or is longer than 512 bytes. An unknown model never satisfies the `model` part of an exception or an allow, so a deny with an except `{provider, model}` still blocks it, while a deny on `{model: [...]}` does match it. On an account-scoped provider, a model that names no account, or an unknown model, has an unknown account, which follows the same rule for `account`. A model the path carries (Bedrock) is read from the path whatever the body holds. The record marks an unknown model with `model_unreadable`.
+
+The `Host` header is the client's to write, so the processor checks it against the connection before the evaluator sees it. On the TLS chain (`connection.requested_server_name` set) `Host` must equal the SNI. An IP literal in `Host` or the SNI is compared as an address: brackets, the port, its spelling and the IPv4-mapped form do not matter (`[::ffff:203.0.113.5]` is `203.0.113.5`); the evaluator (request hosts and policy host entries) and the capture config (request hosts and rule hosts) read IP literals the same way. A connection on a no-SNI chain carries a made-up name under `.nosni.invalid` instead (see `docs/features/node-controller.md`, "No SNI"); that name counts as no SNI. There `Host` must be the original destination's IP. A named `Host` is unverified unless `-nosni-named-host` is set: Envoy sends a named `Host` upstream as the SNI and checks the certificate against it, so the flag takes that check as enough. Which rule should hold is still open, so it is a flag; the default is the stricter one. Either way a `Host` naming another IP fails Envoy's upstream check (an IP `Host` sends no SNI, and the certificate is checked against that IP), and no lookup is made. The record marks such a connection `no_sni` and never carries the made-up name. On the plain HTTP chain the original destination (`destination.address`) must be among the addresses `Host` resolves to through the cluster DNS (A and AAAA records), and an IP `Host` must equal it. Toward a private or in-cluster destination (RFC 1918, `100.64.0.0/10`, loopback, link-local, IPv6 ULA), a single-label `Host` depends on the pod's namespace, so it is unverified without a lookup and the record keeps it as sent: in enforce, a host allow for `http://my-svc/` never matches and the request falls to the default. A two-label `Host` is resolved as is (a private zone such as `corp.internal`) and then as `<host>.svc.<cluster domain>`; a `Host` ending in `.svc` is resolved as `<host>.<cluster domain>`; other names are resolved as is. The cluster domain comes from the `svc.` entry of the processor's resolv.conf search list, else `cluster.local`. Answers are cached for 30 seconds, at most 4,096 hosts, and the least recently used host is evicted first. Concurrent asks for one host share one lookup, which runs on its own 2-second context: a client that resets mid-lookup does not cancel it for the others, and a timed-out or cancelled lookup is never cached. The check runs only after the connection is attributed, so a rejected connection costs no lookup. A request with neither attribute is not checked. A host that fails is unverified, by the same rule as an unknown model: it never satisfies a `host`, `destClass` or `llm` part of an allow or an exception, while a deny on those parts still matches, and a provider host that is unverified falls to the stricter of the `llm` and `other` defaults. The record and the access log mark it `host_unverified`. CDN answers that change between lookups can cause false mismatches. `method`, `path` and `header` predicates are not in the CRD yet; the matcher has a place for each.
+
+`Classify` takes the provider from the host, the model from the path where the registry says the provider puts it there (Bedrock), else from a top-level field of the JSON body, read in constant memory and trimmed: `model`, or the field a registry that implements `BodyModelFields` names for the route (`modelId` on Bedrock `POST /async-invoke`; an empty name means `model`); a blank model is no model. It reports an unreadable model as `hasModel` with an empty model. The processor gives `Classify` a body that fails to read when the request has a content encoding.
+
+The provider knowledge comes through the `Registry` interface:
+
+| Method | Returns |
+|---|---|
+| `Endpoint(host)` | the provider slug, the region the host names, whether the provider is regional, and whether its model ids can name an account (`AccountScoped`); `ok` is false for any host that is not a model inference endpoint |
+| `PathModel(provider, path)` | the model a path carries |
+| `ModelSpellings(provider, host, model)` | the forms of a model id an entry may match, and the account a model ARN names |
+
+A registry that also implements `ErrorShapes` gives the provider's own answers: `DenyResponse(provider, message)` for a blocked request and `StreamError(provider, message)` for the frame that ends a stream, each with `ok` false for a provider it has no shape for. Without it, or without a shape, a blocked request gets a generic JSON 403 and a cut stream ends with no frame.
+
+`processor.Run` takes the registry in `Options.Registry`; `Main` passes `pkg/providers.Registry` (see "Provider registry and error shapes"). Without one the rule evaluator is not installed, since its `destClass` and `llm` targets would silently match nothing: the processor runs with no evaluator, logs a warning and reports the evaluator as unavailable. `evaluator.New(nil)` itself treats no host as a model provider, so every request is class `other`.
+
+`evaluator.FailPosture` merges `onUnavailable` across the covering objects, `deny` winning and `"off"` objects not counting. The processor does not use it: the posture it acts on comes from the `bindings` table (see below).
+
+## Provider registry and error shapes
+
+`pkg/providers.Registry` is the registry `Main` uses. It adapts armoapi-go's `armotypes/aiproviders`, the public list of hosted model providers:
+
+- `Endpoint` is `ClassifyGatewayEndpoint`: only inference hosts (and the SageMaker runtime) are model providers, not control planes, self-hosted gateways or LLMOps tools. The provider is the policy slug (`anthropic`, `openai`, `azure-openai`, `bedrock`, ...). Bedrock, SageMaker, Google and watsonx are regional; Bedrock is account-scoped.
+- `PathModel` reads the Bedrock model id and the Gemini and Vertex AI model from the path, and takes the Azure OpenAI deployment as the model, since Azure serves the deployment whatever the body says.
+- `ModelSpellings` gives the id, its normalized identity (`anthropic.claude-sonnet-4-5`), that without the vendor, and with the snapshot date, the base model of a Bedrock custom model, and the account of a model ARN.
+
+`DenyResponse` and `StreamError` answer in the provider's own shape, with the message `request blocked by the sandbox policy (rule <rule>)` or `stream ended by the sandbox gateway: <reason>`:
+
+| Provider | Blocked request | Stream cut by the gateway |
+|---|---|---|
+| `anthropic` | 403, `{"type":"error","error":{"type":"permission_error",...}}`, `x-should-retry: false` | SSE `event: error` with an `api_error` |
+| `openai`, `azure-openai` and the OpenAI-compatible APIs (`xai`, `deepseek`, `groq`, `perplexity`, `together`, `fireworks`, `openrouter`, `anyscale`, `deepinfra`) | 403, `{"error":{"type":"permission_denied","code":"sandbox_policy_denied",...}}`, `x-should-retry: false` | SSE `data:` line with an `error` object |
+| `bedrock`, `sagemaker` | 403, `x-amzn-ErrorType: AccessDeniedException`, `{"message":...}` | event-stream message, `:message-type: exception`, `:exception-type: internalServerException` |
+| anything else, and hosts that are no model provider | 403, `{"error":{"type":"sandbox_policy_denied",...}}` | no frame: the stream just ends |
+
+The stream frame goes only on an uncompressed streaming response (`text/event-stream`, or `application/vnd.amazon.eventstream` whose frames decode). Any other response that stalls, a JSON body for example, ends with no frame, since a frame there would leave its client a body it cannot parse.
+
+What the SDKs do with these shapes, each with its default retry policy, against `test/spike/deny-shapes` (2026-12-04, local, no provider called):
+
+| SDK | Blocked request | Stream cut |
+|---|---|---|
+| Python `anthropic` 2.17.0 | `PermissionDeniedError`, 1 request | `APIStatusError` with the message |
+| Python `openai` 3.63.0 (Chat Completions and Responses) | `PermissionDeniedError`, 1 request | `APIError` with the message |
+| Python `boto3` 1.44.18, standard retries (`invoke_model`, `converse`, SageMaker `invoke_endpoint`) | `AccessDeniedException`, 1 request | `EventStreamError` (`internalServerException`), from both `invoke_model_with_response_stream` and `converse_stream` |
+| Node `@anthropic-ai/sdk` 1.17.0 | `PermissionDeniedError`, 1 request | `APIError` |
+| Node `openai` 7.69.0 (Chat Completions and Responses) | `PermissionDeniedError`, 1 request | `APIError` |
+| Node `@aws-sdk/client-bedrock-runtime` 3.1184.0 | `AccessDeniedException`, 1 request | `InternalServerException`, from both stream APIs |
+| Go `anthropic-sdk-go`, `openai-go` v3, `aws-sdk-go-v2` `bedrockruntime` | the permission error, 1 request | an error from the stream, after the events before it |
+
+A 500 from the same mock was sent 3 times by both Anthropic SDKs, which shows the request count sees retries. The Go row is `pkg/providers/sdk_test.go`, which runs with the unit tests. `test/spike/deny-shapes/run.sh` reruns the Python and Node rows; see `docs/spikes/2026-12-04-deny-shapes.md`.
+
+`evaluator.OverloadResponse(registry, host)` is the answer to a request shed under overload (see "Overload shedding"), from `Registry.OverloadResponse` (armoapi-go's `GatewayOverloadResponse`), with the message `the sandbox gateway is overloaded; retry later`, `Retry-After: 2` and, for Anthropic and OpenAI, `retry-after-ms: 2000`. Unlike a deny, the SDKs retry it:
+
+| Provider | Shed request | What the SDKs raise, after their retries (3 requests each) |
+|---|---|---|
+| `anthropic` | 529, `{"type":"error","error":{"type":"overloaded_error",...}}`, `x-should-retry: true` | Python and Node `OverloadedError`; Go an error with status 529 and type `overloaded_error` |
+| `openai`, `azure-openai` and the OpenAI-compatible APIs | 503, `{"error":{"type":"server_error","code":"sandbox_gateway_overloaded",...}}`, `x-should-retry: true` | Python and Node `InternalServerError`; Go an error with status 503 and that code |
+| `bedrock` | 503, `x-amzn-ErrorType: ServiceUnavailableException`, `{"message":...}` | `ServiceUnavailableException` (boto3 `invoke_model`, `converse_stream`; Node `InvokeModel`; Go `InvokeModel`) |
+| `sagemaker` | 503, `x-amzn-ErrorType: ServiceUnavailable`, `{"Message":...}` | boto3 `ServiceUnavailable` |
+| any other model provider | 503, `{"error":{"type":"sandbox_gateway_overloaded",...}}`, `Retry-After: 2` | not tested; a 503 is retried by the SDKs above |
+
+The Anthropic and OpenAI SDKs (Python, Node, Go) and the Node AWS SDK waited the 2 seconds before each retry; boto3 and aws-sdk-go-v2 ignore `Retry-After` and use their own backoff.
+
+Same SDK versions, mock and date as the table above.
+
+## Overload shedding
+
+The processor caps the inference requests in flight, per pod (`-max-pod-requests`, default 64) and on the node (`-max-node-requests`, default 1024). An inference request goes to a host the provider registry names and is not a WebSocket upgrade; it counts from its headers until its transaction ends, however it ends. On a headers-only route Envoy sends no bodies, but the route asks for the response trailers, so the ext_proc stream stays open until the response ends and the slot is held until then (measured on Envoy 1.40.2: with trailers skipped the stream closed at the response headers and a capped request freed its slot while its response still streamed). WebSockets, MCP and other streams to other hosts, and long polls are never capped: each would hold a slot for its whole life while costing the inference path nothing, and 64 of them would shed every inference call of an otherwise idle pod. Envoy's heap backstop still covers them. The pod is the binding in the `conns` entry. A request over either cap is shed at the headers, after the pod is identified and before anything else: the evaluator is not called and none of the request reaches the provider. The answer is the provider's overload error above, for the request's `Host`. A request that is refused because it cannot be attributed takes no slot.
+
+The record ends `shed`, with `shed_reason` `pod_limit` or `node_limit` and the verdict `deny`, `enforce`, rule `framework.shed-pod-limit` or `framework.shed-node-limit`; C7 marks it `blocked`.
+
+The verdict rollup in the backend reads any `framework.*` rule as one fault row; a shed is told apart by its rule and by `gateway.shed_reason`.
+
+Shedding never fails the health path. Its body says `"overloaded":true` for 30 seconds after a request is shed at the node limit, and counts `nodeLimitSheds` and `podLimitSheds`; the node controller reports `overloaded` in the node status. A pod at its own limit is that pod's load, not the node's, so it is only counted. Envoy has its own backstop near its heap limit (see the node controller doc), which answers a plain `503 envoy overloaded` because it sheds before `ext_proc` runs.
+
+## Capture
+
+The processor records what it decrypts as the capture config asks (`pkg/capture`). It reads the config from the JSON file `-capture-config` at start, and refuses to start on an unknown field, an unknown level or a negative cap; with no flag it records nothing. A file that does not exist yet records nothing until it appears, which is how the processor starts before the node controller has downloaded a config. While it stays missing, a warning is logged every 5 minutes.
+
+The file is read again every 5 seconds (`-capture-config-check`). When the parsed config differs from the one in use, the processor builds a new policy and swaps it in under an atomic pointer (`internal/captureconfig.Watcher`). A transaction keeps the policy it began with, so a swap only changes the transactions that start after it. A file that no longer parses, is over 1 MiB, or goes away, keeps the policy in use; a parse error is logged once and counted. The node controller writes the file whole (a temp file renamed over it), so a read never sees half of one; a ConfigMap mount, which the kubelet swaps through a symlink, reloads the same way. The debug server's `/stats` has `captureConfig`: `loaded`, `reloads`, `failures` and `last_error`. See the node controller doc for the download. The fields it reads are those of the capture config document: `defaultLevel`, `rules` (first match wins on `protocol`, `host` or a subdomain of it, `hostPrefix`, `hostSuffix` and `pathContains`), `maskKnownCredentialHeaders`, `extraCredentialHeaders`, `maxFragmentBytes` (default 64 KiB) and `maxTransactionBytes` (default 1 MiB). An empty `defaultLevel` is `none`. Rules match on the host lowercased, without a port or a trailing dot.
+
+The processor gets a body only on a route the node controller streams: a capture rule at `full`, the default at `full`, or a host a policy rule reads the model or account of (node controller doc, "Body mode per route"). On any other route Envoy sends the headers only, so a `full` level there records the headers.
+
+Capture starts only once the policy stage lets the request through, so a request refused at the headers (such as `framework.no-cached-policy`) records and exports nothing. With no exporter nothing is recorded.
+
+| Level | Recorded |
+|---|---|
+| `none` | nothing |
+| `headers` | the request and response header blocks |
+| `full` | the header blocks and both bodies, split into fragments at `maxFragmentBytes` and cut at `maxTransactionBytes` across both bodies; a cut ends the body with an end-of-stream fragment and marks the transaction truncated |
+
+A header block is the request line (`METHOD path`) or the status, then the headers sorted by name in HTTP/1.1 form, with `Host` set from `:authority`. Credential headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `x-amz-security-token`, `x-amzn-authorization`, `cookie`, `set-cookie`, unless `maskKnownCredentialHeaders` is false, plus `extraCredentialHeaders`) are recorded as `[masked]`. A build can replace that with `Options.Mask`, which builds the masking from the capture config. Bodies are recorded as they arrived from the client and the upstream; a body that ends in trailers gets an empty end-of-stream fragment. The exporter gets a context that is not cancelled when the stream ends. WebSocket frames are not recorded.
+
+When the transaction ends, the processor hands it to the exporter, with the same transaction id as the verdict record:
+
+```go
+type Exporter interface {
+	Export(ctx context.Context, tx capture.Transaction)
+}
+```
+
+`Export` runs on the request path and must return quickly. `capture.Log`, the default, logs one debug line per transaction with no content (to `slog.Default()` when its `Logger` is nil); `capture.Nop` drops them. A build that uploads fragments passes its own in `Options.Exporter`.
 
 ## Policies and degraded decisions
 
@@ -120,13 +249,13 @@ Before any body is read, a decision table (`internal/extproc/decide.go`) settles
 |---|---|
 | No covering policy cached, evaluator present, posture `deny` | the processor's own 403 at the headers, rule `framework.no-cached-policy`, degraded; the evaluator is not called |
 | No covering policy cached, otherwise | passes, degraded, nothing evaluated |
-| Host not in the decrypt list, decision fresh or posture `deny` | the processor's own 403 at the headers, rule `framework.host-not-decrypted` |
-| Host not in the decrypt list, degraded, posture `allow` | passes, degraded |
 | No evaluator | passes |
 
-Otherwise `Evaluate` runs, and an enforce-mode deny blocks unless the decision is degraded on an `allow` pod, which passes and is recorded as `would_deny`. The decrypt list is the union over the cached sections of `decrypt.exactHosts` and the names matching `decrypt.hostPatterns`, minus `decrypt.passthrough`. The decrypt-list guard runs without an evaluator too.
+On a headers-only route Envoy's first message carries `protocol_config` with `request_body_mode: NONE`. The request is then decided at its headers. When it has a body, `Classify` reads an error instead, as for an encoded body: a provider request's model is unreadable, so a deny on a model or account matches it and an allow does not. Waiting for a body that never comes would let the request reach the upstream undecided. The record has `headers_only: true`, and `model_unreadable` is not set on it. Such a transaction ends `headers_only` when Envoy closes the stream after the response: the processor saw no body, so it cannot tell a finished response from an abort.
 
-Both blocks above happen at the request headers, so none of the request reaches the provider; the provider is not known yet, so the answer is the processor's own 403. `GET /healthz/processor` on `-health-socket` answers 503 until both informers have synced once and delivered that list to their handlers, then 200 with `{"evaluator":"available|unavailable","degradedDecisions":N,"stuckEvaluatorCalls":N}`.
+Otherwise `Evaluate` runs, and an enforce-mode deny blocks unless the decision is degraded on an `allow` pod, which passes and is recorded as `would_deny`. Every TLS connection is decrypted, so there is no decrypt list to check the host against.
+
+Both blocks above happen at the request headers, so none of the request reaches the provider; the provider is not known yet, so the answer is the processor's own 403. `GET /healthz/processor` on `-health-socket` answers 503 until both informers have synced once and delivered that list to their handlers, then 200 with `{"evaluator":"available|unavailable","degradedDecisions":N,"stuckEvaluatorCalls":N,"overloaded":bool,"nodeLimitSheds":N,"podLimitSheds":N,"bodies":"per-route|all"}`. `bodies` tells the node controller whether the evaluator needs only the bodies the policies show (`per-route`: the rule evaluator, or none) or may read any (`all`: a registered evaluator); until it says `per-route` every route streams. The processor refuses to start when `-chunk-budget` would let an answer to request headers outlast Envoy's 15 s `message_timeout`.
 
 ## Streams
 
@@ -139,6 +268,8 @@ Both blocks above happen at the request headers, so none of the request reaches 
 | `internal/renumber` | removes items from a stream and renumbers the ones after them |
 | `internal/eventstream` | AWS event-stream frames (Bedrock) |
 | `internal/wsframe` | WebSocket frames after an upgrade |
+
+On an uncompressed SSE or AWS event-stream response (content type matched case-insensitively) the processor forwards whole events only. The bytes of an event that has not ended yet are held until it does, and are forwarded at the end of the stream or before its trailers. An event larger than 1 MiB is forwarded as it comes from that point until it ends. So a stream-error frame that ends the stream never lands inside an event. A compressed response (an upstream that ignored `identity`) and an event stream whose frames fail to decode pass through as they arrive, and get no frame. Other responses are forwarded as they arrive.
 
 The record's `stop_reason` comes from `streamfmt`: Anthropic's `stop_reason`, OpenAI's `finish_reason`, or the status of a Responses stream's closing event.
 
@@ -157,12 +288,12 @@ Its attributes use the C7 names as they are:
 | `tier` | always `gateway` |
 | `fail_posture`, `namespace`, `pod`, `container`, `controller_kind`, `controller_name` | the identity |
 | `provider`, `model` | what `Classify` returned |
-| `destination_state` | `blocked` for a denied or rejected request, otherwise `inspected`. The processor never sees passthrough traffic |
+| `destination_state` | `blocked` for a denied, rejected or shed request, otherwise `inspected`. The processor never sees passthrough traffic |
 | `fail_open_window` | the pod's health gate was failing open or recovering when the request arrived |
 | `upstream_content_encoding` | only when the upstream answered with an encoding other than `identity` |
 | `conn_local_addr`, `conn_local_port`, `orig_dst` | the join key. `request_position` is never sent (above) |
 
-Everything else the processor measured goes under `gateway.`: the transaction id, authority, method, path and protocol, status, how the transaction ended, byte and event counts, timings, the reject reason, and the kernel half of the identity.
+Everything else the processor measured goes under `gateway.`: the transaction id, authority, method, path and protocol, status, how the transaction ended, byte and event counts, timings, the reject reason, and the kernel half of the identity. `gateway.no_sni` is `true` on a transaction from a ClientHello with no SNI. `gateway.headers_only` is `true` on a transaction whose route sent no bodies, however it ended (denied, shed, aborted or `headers_only`).
 
 An MCP transaction also has `gateway.mcp_server` (the host), `gateway.mcp_method` and `gateway.mcp_tool` (comma-separated for a batch), `gateway.mcp_protocol_version`, `gateway.mcp_batch`, and, for an event-stream response, `gateway.mcp_response_messages` and `gateway.mcp_server_requests`: the methods of the requests the server sent back, such as `sampling/createMessage`, up to 16. The JSON log line has the same under `mcp`.
 
@@ -178,22 +309,26 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 | `-lookup-refresh` | `5s` | ask node-agent again once a cached answer is this old |
 | `-chunk-budget` | `3s` | the stall watchdog, and the budget of each evaluator call and body write; `0` turns the watchdog off |
 | `-max-evaluator-calls` | `64` | evaluator calls in flight, stuck ones included |
+| `-max-pod-requests`, `-max-node-requests` | `64`, `1024` | inference requests in flight per pod and on the node; past either, new ones are shed; `0` is no limit |
 | `-stale-after` | `5m` | how long a workload's policy may go without a source before its decisions are degraded |
 | `-health-socket` | `unix:///run/kubescape-sandbox/processor-health.sock` | where `GET /healthz/processor` is served |
 | `-otlp-endpoint`, `-records` | empty | where records go besides the log |
 | `-debug-addr` | `127.0.0.1:9102` | debug server, no authentication |
+| `-capture-config` | empty | JSON capture config to record by, reloaded when it changes; empty records nothing |
+| `-capture-config-check` | `5s` | how often `-capture-config` is checked for a change |
+| `-nosni-named-host` | off | on a no-SNI chain, take a named `Host` as verified (Envoy checks the upstream certificate against it); off, `Host` must be the destination IP |
 
 ## Testing
 
-`go test -race ./...` covers the packages. `internal/extproc` tests the evaluator seam against a fake evaluator whose calls can be made to stall or panic. The pinned-map test in `internal/conntable` needs root and runs as root in CI.
+`go test -race ./...` covers the packages. `internal/extproc` tests the evaluator seam against a fake evaluator whose calls can be made to stall or panic. The pinned-map test in `internal/conntable` needs root and runs as root in CI. `pkg/providers` runs the rule evaluator with the real registry (an unapproved model on a provider host that a host allow also names is denied, a request with no model is judged on provider and region), and the Go provider SDKs against each deny, overload and stream-error shape. `internal/extproc` checks the per-pod and node caps, that a slot comes back when its transaction ends or its stream is cancelled, that WebSockets and other hosts are not capped, that a second set of headers on one stream takes no second slot, and that an unattributed request takes none.
 
 `TestThirtyMiBPromptUnder16MiB` sends a 30 MiB prompt in 64 KiB chunks through an enforce-mode evaluator that scans the whole body with `jsonscan`. The processor runs in a child process, so the test client's own allocations are not counted, and samples its heap every millisecond. Its live heap (what each GC finds still reachable) must grow by less than 16 MiB. The 16 MiB budget is a budget for live heap, the memory the processor holds on to. On a laptop it grows by about 11 MiB, most of it gRPC's buffer pool, and by 10 to 12 MiB for prompts from 10 to 60 MiB, so the body is streamed, not held. The peak `HeapAlloc` is about 22 MiB over a 1 MiB base and is only logged: it also counts each chunk's short-lived copies (gRPC's receive buffer and protobuf's copy of the body) until the next GC, so it measures GC pacing, which `GOGC` and `GOMEMLIMIT` set, rather than what the processor keeps.
 
-`test/integration/run.sh` runs Envoy with `test/processor-it`, which is the same server against an in-memory table that names one fixed pod, because the stack has no eBPF redirect. The fixture runs with `-evaluator`, a test evaluator that denies the model `denied-model`, and with `-policies test/integration/policies.yaml` instead of an API server. It checks a streamed call end to end, that the record names the pod, that no record carries a `request_position`, for three HTTP/1.1 requests on one connection or for an HTTP/2 request, that a request for the denied model gets the evaluator's 403 and a `denied` record, that a decrypted host the policy does not list is refused by the decrypt-list guard, that a client cannot change the address the processor sees, that an empty table refuses the request, and that the shipped processor image will not start without the maps.
+`test/integration/run.sh` runs Envoy with `test/processor-it`, which is the same server against an in-memory table that names one fixed pod, because the stack has no eBPF redirect. The fixture runs with `-evaluator`, a test evaluator that denies the model `denied-model`, and with `-policies test/integration/policies.yaml` instead of an API server. It checks a streamed call end to end, that the record names the pod, that no record carries a `request_position`, for three HTTP/1.1 requests on one connection or for an HTTP/2 request, that a request for the denied model gets the evaluator's 403 and a `denied` record, that a client cannot change the address the processor sees, that an empty table refuses the request, and that the shipped processor image will not start without the maps. With `-max-pod-requests=1`, then `-max-node-requests=1`, a request sent while a slow stream holds the slot gets Anthropic's 529 `overloaded_error` and a `shed` record, the health path stays 200, the node is overloaded for the node limit only, and the next request goes through.
 
 `SDK=1 test/integration/run.sh` (CI job "SDK streams") runs the stack with `-remove-first-tool` and a policy that decrypts both hosts, then streams three mock scenarios with the provider SDKs through Envoy as `it-pod`, trusting only the gateway CA. With no redirect in the stack, each client sends its connections to the providers' hosts on port 443 to Envoy's redirect listener itself, keeping the provider's URL, SNI and Host. The SDKs are Python `anthropic` 2.6.0 and `openai` 3.46.0, Node `@anthropic-ai/sdk` 1.6.0 and `openai` 7.53.0, each with the raw event iterator and the stream helper (`test/sdk`). The scenarios are Anthropic text, tool, text (`s4-a-text-tool-text`), an OpenAI chat response with two tool calls (`s4-o-baseline`), and a Responses function call followed by a message (`s4-r-baseline`). It also streams `s4-a-trailers` with streamcheck: the tool is removed, the last event's blank line is a lone CR, and the body ends in an HTTP trailer (the generated Envoy config enables trailers on the mock's cluster). The processor must forward the event the editor still holds before it answers the trailers. `test/sdk/check.py` requires that no SDK raises, that the removed call is gone and the remaining indexes run from 0, that Anthropic's second text block (index 2 upstream) arrives as index 1 with the stop reason still `tool_use`, that Responses sequence numbers stay contiguous, and that no helper's final object holds the removed item.
 
-`test/smoke/run.sh` (CI job "Processor image smoke") runs the shipped image itself in kind: as its own user, against empty `conns` and `bindings` maps pinned in the node's bpffs (`test/smoke/pinmaps`), with a service account against a real API server and the storage CRDs. The account starts with no RBAC, so the health path must answer 503; once a ClusterRole with `list` and `watch` on both kinds is bound to it, the informers sync and it must answer 200 with `"evaluator":"unavailable"`. The same image with no maps must exit with "open the connection tables". The processor opens the maps as a non-root user with no capabilities. A kernel that refuses `bpf()` to unprivileged users (`kernel.unprivileged_bpf_disabled` on older kernels) would need `CAP_BPF` for it; the smoke job shows what the CI runner's kernel allows.
+`test/smoke/run.sh` (CI job "Processor image smoke") runs the shipped image itself in kind: as its own user, against empty `conns` and `bindings` maps pinned in the node's bpffs (`test/smoke/pinmaps`), with a service account against a real API server and the storage CRDs. The account starts with no RBAC, so the health path must answer 503; once a ClusterRole with `list` and `watch` on both kinds is bound to it, the informers sync and it must answer 200 with `"evaluator":"available"`, since the shipped build has the provider registry. The same image with no maps must exit with "open the connection tables". The processor opens the maps as a non-root user with no capabilities. A kernel that refuses `bpf()` to unprivileged users (`kernel.unprivileged_bpf_disabled` on older kernels) would need `CAP_BPF` for it; the smoke job shows what the CI runner's kernel allows.
 
 ### Latency
 

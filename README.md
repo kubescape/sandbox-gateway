@@ -1,8 +1,8 @@
 # sandbox-gateway
 
-A per-node L7 egress gateway for the Kubescape AI sandbox. It sits between sandboxed pods and AI providers: Envoy terminates the pod's TLS with a certificate minted for that hostname, an external processor reads the request and the streamed response, and the bytes go on to the provider unchanged.
+A per-node L7 egress gateway for the Kubescape AI sandbox. It sits between sandboxed pods and every destination outside the cluster: Envoy terminates the pod's TLS with a certificate minted for the SNI, an external processor reads the request and the streamed response, and the bytes go on to the original destination unchanged. Plain HTTP is read the same way; anything else is forwarded at L4.
 
-This repo holds the gateway's node controller, its processor and the Envoy config. The eBPF redirect that sends pod connections here lives in [kubescape/node-agent](https://github.com/kubescape/node-agent). Rule evaluation is pluggable through `pkg/plugin`: a build registers an evaluator and calls `pkg/processor.Main()`. The processor built here registers none, so it parses and records traffic and evaluates nothing; it still refuses a decrypted request to a host no policy decrypts.
+This repo holds the gateway's node controller, its processor and the Envoy config. The eBPF redirect that sends pod connections here lives in [kubescape/node-agent](https://github.com/kubescape/node-agent). The processor judges each request with the rule evaluator in `pkg/evaluator` and the provider registry in `pkg/providers`, and answers a blocked request in the provider's own error shape. A build can add a capture exporter through `pkg/processor.Run`, or replace the evaluator through `pkg/plugin`.
 
 ## Status
 
@@ -14,18 +14,20 @@ Envoy 1.40 is the minimum version. CI runs 1.40.2.
 
 | Path | What it is |
 | --- | --- |
-| `cmd/node-controller` | SDS server. Mints a leaf certificate per hostname for Envoy, only for names in the node's host set. |
+| `cmd/node-controller` | Delta ADS server. Serves Envoy its listeners and mints a leaf certificate on demand for each SNI, under a node-wide cap and mint rate limit. See [docs/features/node-controller.md](docs/features/node-controller.md). |
 | `cmd/processor` | Envoy external processor (`ext_proc`, full duplex streamed). Finds the pod that sent each request, parses requests and streamed responses, runs the stall watchdog, writes one record per transaction. See [docs/features/processor.md](docs/features/processor.md). |
 | `pkg/plugin` | The interface an evaluator implements (contract C6), and the registry a build adds its evaluator to. |
-| `pkg/processor` | The processor program, for builds that add an evaluator. |
-| `internal/sds`, `internal/ca`, `internal/hostset` | SDS protocol, certificate minting, and the set of hosts the node may decrypt (exact hosts, plus pattern hosts seen in DNS, capped per node). |
+| `pkg/processor` | The processor program, for builds that add an exporter or an evaluator. |
+| `pkg/evaluator`, `pkg/providers` | The rule evaluator, and its provider registry: which hosts are model providers, where each puts the model, and each one's deny and stream-error shapes (from armoapi-go `armotypes/aiproviders`). |
+| `internal/ads`, `internal/ca`, `internal/xds` | The ADS server and the minter (cap, rate limit, idle release, renewal), certificate signing, and the listeners. |
 | `internal/extproc`, `internal/app` | The processor itself, and the code that wires and runs it. |
 | `internal/conntable`, `internal/lookup` | Who sent a request: the connection and bindings tables node-agent pins, and node-agent's workload lookup. |
 | `internal/policysource`, `internal/stale` | The processor's informers on the policy objects, and when a workload's policy is too old to trust. |
 | `internal/sse`, `internal/streamfmt`, `internal/renumber`, `internal/eventstream`, `internal/wsframe`, `pkg/jsonscan` | Stream parsing: server-sent events, the Anthropic and OpenAI stream formats, removing and renumbering streamed items, AWS event stream (Bedrock), WebSocket frames, and request JSON fields. |
 | `internal/record`, `internal/otlpemit` | The verdict record (contract C7), and sending it as OTLP logs. |
 | `deploy/envoy/envoy.yaml` | The Envoy config. |
-| `test/` | Test fixtures (`mock-anthropic`, `sniflood`, `latbench`, `streamcheck`, `processor-it`), the integration stack, the SDK job (`test/sdk`) and the latency bench (`test/bench`). |
+| `modules/`, `build/envoy` | Envoy dynamic modules in Rust (the classifier for a connection's first bytes, and the `sniff` listener filter that replaces Envoy's TLS and HTTP inspectors) and the Envoy image that carries them. See [docs/features/envoy-modules.md](docs/features/envoy-modules.md). |
+| `test/` | Test fixtures (`mock-anthropic`, `sniflood`, `latbench`, `streamcheck`, `processor-it`), the integration stack, the SDK job (`test/sdk`), the latency bench (`test/bench`) and spikes (`test/spike`). |
 
 ## Build and test
 
@@ -39,7 +41,7 @@ go build ./...
 go test -race ./...
 ```
 
-The integration test builds the images, starts the node controller and a processor build with a stub connection table (`test/processor-it`) next to Envoy 1.40.2 and a mock provider, and makes one streamed call through the gateway. The client trusts only the gateway's CA, so the call fails unless Envoy served a certificate the node controller minted. It also checks refusals: a request whose `Host` header is not a decrypted name, a passthrough name that resolves to loopback, and a connection that is not in the connection table. It sends a forged `X-Forwarded-For` header and a PROXY protocol line and checks that the processor still sees the socket's own address. It checks that the shipped processor image will not start without the tables.
+The integration test builds the images, starts the node controller and a processor build with a stub connection table (`test/processor-it`) next to Envoy 1.40.2 and a mock provider, and makes one streamed call through the gateway. The client trusts only the gateway's CA, so the call fails unless Envoy served a certificate the node controller minted. It checks a leaf minted for an arbitrary SNI, refusals that fail fast (a `.invalid` name, an IP-literal SNI, no SNI), a hung handshake ended by its timeout, the plain HTTP and L4 chains, and a connection with no recorded destination. It sends a forged `X-Forwarded-For` header and a PROXY protocol line and checks that the processor still sees the socket's own address. It checks that the shipped processor image will not start without the tables.
 
 ```bash
 test/integration/run.sh
@@ -55,6 +57,8 @@ docker build -f build/Dockerfile.node-controller -t sandbox-gateway-node-control
 docker build -f build/Dockerfile.processor -t sandbox-gateway-processor .
 ```
 
+The Rust modules build, test and fuzz in Docker; [docs/features/envoy-modules.md](docs/features/envoy-modules.md) has the commands.
+
 ## Running the images
 
 Both images run as a non-root user (uid 65532). Each creates its unix socket with mode 0660 and, when `SANDBOX_GATEWAY_SOCKET_GID` is set, hands it to that group so Envoy can connect. Envoy's official image runs with gid 101, so set the variable to `101` and add 101 as a supplementary group of the container. `test/integration/compose.yaml` shows the full setup.
@@ -65,11 +69,11 @@ The debug HTTP servers (`-debug-addr`) have no authentication and listen on loop
 
 ## Envoy notes
 
-The admin interface is bound to loopback. It has no authentication and can stop Envoy, so do not expose it on an address a pod can reach.
+The admin interface is a unix socket private to the gateway pod. It has no authentication and can stop Envoy, so do not expose it on an address a pod can reach.
 
-Set `node.id` and `node.cluster` in the bootstrap. Without them Envoy 1.40.2 passes `--mode validate` and then aborts on the first TLS handshake, when the on-demand certificate lookup opens its SDS subscription.
+Set `node.id` and `node.cluster` in the bootstrap. Without them Envoy 1.40.2 passes `--mode validate` and then aborts on the first TLS handshake, when the on-demand certificate lookup opens its subscription.
 
-The config lists every decrypted hostname as its own filter chain and prefetches its certificate. Do not replace the list with a wildcard: a client could then make the node mint a certificate for any name under it.
+Keep `transport_socket_connect_timeout` on the TLS chain. It is the only bound on a handshake that waits for its certificate.
 
 ## Contributing
 

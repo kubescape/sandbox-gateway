@@ -1,0 +1,98 @@
+{{/* The HTTP connection manager both HTTP chains share. Its routes come over RDS. */}}
+{{define "hcm"}}- name: envoy.filters.network.http_connection_manager
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+    stat_prefix: {{.StatPrefix}}
+    codec_type: AUTO
+    # The remote address is the socket's, never the X-Forwarded-For header's. The
+    # processor keys the pod's identity on it. skip_xff_append keeps the pod's address
+    # out of the request upstream.
+    use_remote_address: true
+    skip_xff_append: true
+    # No internal_address_config: every pod request is external, so Envoy replaces its x-request-id (the transaction id).
+    upgrade_configs: [{ upgrade_type: websocket }]
+    stream_idle_timeout: 300s
+    access_log:
+    - name: envoy.access_loggers.stdout
+      # One line per request, at its end; the periodic entries below go to the node controller only.
+      filter: { log_type_filter: { types: [DownstreamPeriodic], exclude: true } }
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+        log_format:
+          json_format:
+            kind: access
+            start: "%START_TIME%"
+            request_id: "%REQ(X-REQUEST-ID)%"
+            authority: "%REQ(:AUTHORITY)%"
+            path: "%REQ(:PATH)%"
+            status: "%RESPONSE_CODE%"
+            flags: "%RESPONSE_FLAGS%"
+            duration_ms: "%DURATION%"
+            ttfb_ms: "%RESPONSE_DURATION%"
+            sni: "%REQUESTED_SERVER_NAME%"
+            chain: "%FILTER_CHAIN_NAME%"
+            downstream: "%DOWNSTREAM_REMOTE_ADDRESS%"
+            orig_dst: "%DOWNSTREAM_LOCAL_ADDRESS%"
+            upstream_host: "%UPSTREAM_HOST%"
+            upstream_failure: "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
+            namespace: "%DYNAMIC_METADATA(kubescape.sandbox.audit:namespace)%"
+            pod: "%DYNAMIC_METADATA(kubescape.sandbox.audit:pod)%"
+            fail_posture: "%DYNAMIC_METADATA(kubescape.sandbox.audit:fail_posture)%"
+            rule_id: "%DYNAMIC_METADATA(kubescape.sandbox.audit:rule_id)%"
+            action: "%DYNAMIC_METADATA(kubescape.sandbox.audit:action)%"
+            mode: "%DYNAMIC_METADATA(kubescape.sandbox.audit:mode)%"
+            would_deny: "%DYNAMIC_METADATA(kubescape.sandbox.audit:would_deny)%"
+            degraded: "%DYNAMIC_METADATA(kubescape.sandbox.audit:degraded)%"
+            model: "%DYNAMIC_METADATA(kubescape.sandbox.audit:model)%"
+            host_unverified: "%DYNAMIC_METADATA(kubescape.sandbox.audit:host_unverified)%"
+            stop_reason: "%DYNAMIC_METADATA(kubescape.sandbox.audit:stop_reason)%"
+            early_eos: "%DYNAMIC_METADATA(kubescape.sandbox.audit:early_eos)%"
+    # To the node controller: every SNI logged keeps its leaf from being released as idle.
+    - name: envoy.access_loggers.http_grpc
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig
+        common_config:
+          log_name: {{.HTTPLog}}
+          transport_api_version: V3
+          grpc_service: { envoy_grpc: { cluster_name: {{.AccessLogCluster}} } }
+          custom_tags: [{ tag: {{.ChainTag}}, value: "%FILTER_CHAIN_NAME%" }]
+    # A long stream (SSE, WebSocket) is logged every interval too, not only when it ends.
+    access_log_options: { access_log_flush_interval: {{.AccessLogFlushInterval}} }
+    http_filters:
+    - name: envoy.filters.http.ext_proc
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+        grpc_service: { envoy_grpc: { cluster_name: {{.ExtProcCluster}} } }
+        # false: a dead processor fails the request. A stalled processor has no Envoy
+        # timeout in FULL_DUPLEX_STREAMED; the processor's own watchdog ends the stream.
+        failure_mode_allow: false
+        # Bounds header answers on headers-only routes (default 200ms); covers lookup, DNS and two evaluator calls.
+        message_timeout: 15s
+        processing_mode:
+          request_header_mode: SEND
+          response_header_mode: SEND
+          request_body_mode: FULL_DUPLEX_STREAMED
+          response_body_mode: FULL_DUPLEX_STREAMED
+          request_trailer_mode: SEND
+          response_trailer_mode: SEND
+        # The processor looks the downstream remote address up in the connection table.
+        # The original destination and the SNI are for its Host checks.
+        request_attributes: [source.address, destination.address, connection.requested_server_name, request.protocol]
+        # kubescape.sandbox.attribution is empty with this config. It stays forwarded so
+        # that, if a proxy_protocol filter is ever added, the processor flags the identity
+        # a client claims and does not use it.
+        metadata_options:
+          forwarding_namespaces: { untyped: [kubescape.sandbox.attribution] }
+          receiving_namespaces: { untyped: [kubescape.sandbox.audit] }
+    - name: envoy.filters.http.router
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+    # Routes (routes.go) come over RDS on the ADS stream, so a route change drains nothing.
+    rds:
+      route_config_name: {{.StatPrefix}}
+      config_source:
+        resource_api_version: V3
+        ads: {}
+        # Wait for the routes; the listener does not serve without them.
+        initial_fetch_timeout: 0s
+{{end}}

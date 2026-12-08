@@ -30,6 +30,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/renumber"
 	"github.com/kubescape/sandbox-gateway/internal/streamfmt"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
 
 const cgroup = 4242
@@ -87,6 +88,7 @@ func main() {
 	withEvaluator := flag.Bool("evaluator", false, "register a test evaluator that denies the model "+deniedModel)
 	mode := flag.String("mode", plugin.ModeEnforce, "mode of the test evaluator's verdicts: audit or enforce")
 	removeFirstTool := flag.Bool("remove-first-tool", false, "remove the first tool or function call item of each streamed response")
+	perRoute := flag.Bool("per-route-bodies", false, "declare that the test evaluator needs only the bodies the policies show")
 	policiesFile := flag.String("policies", "", "YAML file of policy objects to use instead of an API server; they all cover the stub pod")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -103,6 +105,8 @@ func main() {
 		cfg.Policies, refs = static, static.Refs()
 	}
 	cfg.Lookup = stubLookup(refs)
+	cfg.PerRouteBodies = *perRoute
+	cfg.Providers = providers.Registry{}
 	if *removeFirstTool {
 		cfg.Remove = firstTool
 	}

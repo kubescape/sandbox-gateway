@@ -1,0 +1,202 @@
+package xds
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	"google.golang.org/protobuf/encoding/protojson"
+	"sigs.k8s.io/yaml"
+
+	fixedheapv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/fixed_heap/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
+)
+
+func loadBootstrap(t *testing.T) *bootstrapv3.Bootstrap {
+	t.Helper()
+	return loadBootstrapFile(t, "../../deploy/envoy/envoy.yaml")
+}
+
+func loadBootstrapFile(t *testing.T, path string) *bootstrapv3.Bootstrap {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := yaml.YAMLToJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &bootstrapv3.Bootstrap{}
+	if err := protojson.Unmarshal(js, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ValidateAll(); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestTheBootstrapUsesOneDeltaADSStream(t *testing.T) {
+	b := loadBootstrap(t)
+	ads := b.GetDynamicResources().GetAdsConfig()
+	if ads.GetApiType() != corev3.ApiConfigSource_DELTA_GRPC || ads.GetGrpcServices()[0].GetEnvoyGrpc().GetClusterName() != "xds" {
+		t.Fatalf("ads_config = %v", ads)
+	}
+	lds := b.GetDynamicResources().GetLdsConfig()
+	if lds.GetAds() == nil || lds.GetInitialFetchTimeout().AsDuration() != 0 {
+		t.Fatalf("lds_config = %v", lds)
+	}
+	if b.GetNode().GetId() == "" || b.GetNode().GetCluster() == "" {
+		t.Fatal("node.id and node.cluster must be set")
+	}
+}
+
+func TestTheBootstrapDropsPerNameStatsAndReleasesMemory(t *testing.T) {
+	b := loadBootstrap(t)
+	var patterns []string
+	for _, p := range b.GetStatsConfig().GetStatsMatcher().GetExclusionList().GetPatterns() {
+		patterns = append(patterns, p.GetSafeRegex().GetRegex())
+	}
+	if !slices.Equal(patterns, []string{`^sds\..*`, `.*on_demand_secret\.ssl\.certificate\..*`}) {
+		t.Fatalf("stats exclusions = %v", patterns)
+	}
+	m := b.GetMemoryAllocatorManager()
+	if m.GetBytesToRelease() == 0 || m.GetMemoryReleaseInterval().AsDuration() == 0 {
+		t.Fatalf("memory_allocator_manager = %v", m)
+	}
+}
+
+func TestTheBootstrapShedsRequestsNotConnections(t *testing.T) {
+	b := loadBootstrap(t)
+	om := b.GetOverloadManager()
+	monitors := map[string]bool{}
+	for _, m := range om.GetResourceMonitors() {
+		monitors[m.GetName()] = true
+	}
+	if !monitors["envoy.resource_monitors.fixed_heap"] {
+		t.Fatalf("no heap monitor: %v", om)
+	}
+	actions := map[string]float64{}
+	for _, a := range om.GetActions() {
+		for _, tr := range a.GetTriggers() {
+			if !monitors[tr.GetName()] {
+				t.Errorf("%s is triggered by %s, which is not a monitor", a.GetName(), tr.GetName())
+			}
+			actions[a.GetName()] = tr.GetThreshold().GetValue()
+		}
+	}
+	shrink, shed := actions["envoy.overload_actions.shrink_heap"], actions["envoy.overload_actions.stop_accepting_requests"]
+	if shrink == 0 || shed == 0 || shrink >= shed {
+		t.Errorf("want shrink_heap before stop_accepting_requests: %v", actions)
+	}
+	for _, refused := range []string{"envoy.overload_actions.stop_accepting_connections", "envoy.overload_actions.reject_incoming_connections"} {
+		if _, ok := actions[refused]; ok {
+			t.Errorf("%s refuses connections; the gateway sheds requests only", refused)
+		}
+	}
+}
+
+func TestTheBootstrapHasTheClustersTheChainsName(t *testing.T) {
+	b := loadBootstrap(t)
+	have := map[string]bool{}
+	for _, c := range b.GetStaticResources().GetClusters() {
+		have[c.GetName()] = true
+		if c.GetName() == "dfp" {
+			t.Error("no dynamic forward proxy: the upstream is always the original destination")
+		}
+	}
+	c := Config{}.withDefaults()
+	for _, want := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster, "xds"} {
+		if !have[want] {
+			t.Errorf("the bootstrap has no cluster %q", want)
+		}
+	}
+}
+
+// runEnvoy runs run-envoy.sh with a fake cgroup and a stand-in Envoy that prints its
+// arguments, and returns the heap limit it rendered and Envoy's arguments.
+func runEnvoy(t *testing.T, cgroupFile, cgroupValue string, env ...string) (heap uint64, args string, err error) {
+	t.Helper()
+	dir := t.TempDir()
+	cg := filepath.Join(dir, "cgroup")
+	if cgroupFile != "" {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(cg, cgroupFile)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cg, cgroupFile), []byte(cgroupValue+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub := filepath.Join(dir, "envoy")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rendered := filepath.Join(dir, "envoy.yaml")
+	cmd := exec.Command("sh", "../../deploy/envoy/run-envoy.sh", "--log-level", "info")
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub,
+		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered}, env...)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, "", err
+	}
+	for _, m := range loadBootstrapFile(t, rendered).GetOverloadManager().GetResourceMonitors() {
+		cfg := &fixedheapv3.FixedHeapConfig{}
+		if err := m.GetTypedConfig().UnmarshalTo(cfg); err == nil {
+			heap = cfg.GetMaxHeapSizeBytes()
+		}
+	}
+	return heap, strings.TrimSpace(string(out)), nil
+}
+
+func TestRunEnvoySetsTheHeapFromTheMemoryLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, value string
+		env               []string
+		want              uint64
+	}{
+		{"cgroup v2", "memory.max", "2147483648", nil, 2147483648 / 100 * 80},
+		{"cgroup v1", "memory/memory.limit_in_bytes", "1073741824", nil, 1073741824 / 100 * 80},
+		{"another share", "memory.max", "1000000000", []string{"ENVOY_HEAP_PERCENT=50"}, 500000000},
+		{"no limit, given", "memory.max", "max", []string{"ENVOY_MAX_HEAP_BYTES=123456789"}, 123456789},
+		{"given under the limit", "memory.max", "1000000000", []string{"ENVOY_MAX_HEAP_BYTES=900000000"}, 900000000},
+		{"v1 unlimited, given", "memory/memory.limit_in_bytes", "9223372036854771712", []string{"ENVOY_MAX_HEAP_BYTES=5000000"}, 5000000},
+	} {
+		heap, args, err := runEnvoy(t, tt.file, tt.value, tt.env...)
+		if err != nil || heap != tt.want {
+			t.Errorf("%s: heap %d, err %v; want %d", tt.name, heap, err, tt.want)
+		}
+		if !strings.HasPrefix(args, "-c ") || !strings.HasSuffix(args, "--log-level info") {
+			t.Errorf("%s: envoy got %q", tt.name, args)
+		}
+	}
+}
+
+func TestRunEnvoyRefusesWithoutALimit(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, value string
+		env               []string
+		says              string
+	}{
+		{"no cgroup file", "", "", nil, "no container memory limit"},
+		{"cgroup v2 unlimited", "memory.max", "max", nil, "no container memory limit"},
+		{"cgroup v1 unlimited", "memory/memory.limit_in_bytes", "9223372036854771712", nil, "no container memory limit"},
+		{"given over the limit", "memory.max", "1000000000", []string{"ENVOY_MAX_HEAP_BYTES=1000000000"}, "not under the memory limit"},
+		{"given garbage", "memory.max", "max", []string{"ENVOY_MAX_HEAP_BYTES=1g"}, "bad heap limit"},
+		{"share not a number", "memory.max", "1000000000", []string{"ENVOY_HEAP_PERCENT=8o"}, "is not a whole number"},
+		{"share of 100", "memory.max", "1000000000", []string{"ENVOY_HEAP_PERCENT=100"}, "not between 1 and 99"},
+		{"share of 0", "memory.max", "1000000000", []string{"ENVOY_HEAP_PERCENT=0"}, "not between 1 and 99"},
+	} {
+		_, _, err := runEnvoy(t, tt.file, tt.value, tt.env...)
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), tt.says) {
+			t.Errorf("%s: got %v, want a refusal that says %q", tt.name, err, tt.says)
+		}
+	}
+}

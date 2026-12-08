@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["wire", "filters"]
+exclude = ["fuzz"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Envoy's dynamic-module SDK, pinned to the Envoy release the gateway runs; module crates use it.
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", tag = "v1.40.2" }
+
+# Module entry points catch panics, which needs unwinding.
+[profile.release]
+panic = "unwind"

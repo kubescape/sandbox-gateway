@@ -1,2 +1,4 @@
 .git
 test/integration/generated
+modules/target
+modules/fuzz/target

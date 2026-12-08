@@ -10,7 +10,11 @@
 #
 # Two checkouts on one machine share the Docker daemon. To run both at once, give one of
 # them its own project name and image tag: IT_PROJECT=it-b IT_TAG=it-b test/integration/run.sh
-# (the client addresses are fixed, so each run still needs the 172.30.0.0/24 network free).
+# (the client addresses are fixed, so each run still needs 172.30.0.0/24, 172.30.1.0/24 and fd30::/64 free).
+#
+# IPv6: Envoy, the mock and l4upstream are also on the dual-stack network "v6", where the
+# client6* pods dial Envoy at [fd30::10]. Envoy's listeners bind [::] with ipv4_compat, so the
+# IPv4 clients on "default" reach the same sockets.
 
 name: sandbox-gateway-it
 
@@ -23,20 +27,32 @@ services:
     group_add: ["101"]
     environment:
       SANDBOX_GATEWAY_SOCKET_GID: "101"
-    # No API server here: the node (two pods and their policy objects) is node.yaml.
-    # Decrypted requests go to the mock provider's cluster, not to the real hosts.
-    command: ["--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
-              "--node-name", "it-node", "--view-file", "/etc/it/node.yaml",
-              "--decrypt-cluster", "mock_anthropic",
-              # Small and fast on purpose, so run.sh can watch the rules work: a cap of
-              # three names (two exact hosts and one learned), and leaves that live 40
-              # seconds, so they are renewed several times during the run.
-              "--name-cap", "3", "--leaf-ttl", "40s", "--renew-every", "5s",
+    # No API server here: the node (its pods and their policy objects) is node.yaml.
+    # Decrypted TLS requests go to the mock provider's cluster, not to the real hosts.
+    # IT_VIEW=node-flipped.yaml moves l4-audit-pod to enforce, for run.sh's mode change check.
+    command: ["--dev-self-signed", "--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
+              "--node-name", "it-node", "--view-file", "/etc/it/${IT_VIEW:-node.yaml}",
+              "--tls-cluster", "mock_anthropic",
+              # Small and fast on purpose, so run.sh can watch the rules work: leaves that
+              # live 40 seconds, so they are renewed during the run, a short handshake
+              # bound for the hung case, and a cap the last check fills.
+              "--name-cap", "24", "--leaf-ttl", "40s", "--renew-every", "${NC_RENEW_EVERY:-5s}",
+              # A long stream is logged every second; NC_IDLE_AFTER shortens idle release for run.sh's busy-name check.
+              "--access-log-flush-interval", "${NC_ACCESS_LOG_FLUSH:-1s}", "--idle-after", "${NC_IDLE_AFTER:-20m}",
+              # NC_TLS_CONNECT_TIMEOUT changes the TLS chain, for run.sh's drain check.
+              "--tls-connect-timeout", "${NC_TLS_CONNECT_TIMEOUT:-3s}",
+              # LISTENER_FILTER=stock runs Envoy's own inspectors instead of the module.
+              "--listener-filter=${LISTENER_FILTER:-module}",
+              # Two no-SNI destinations (module only), so the third shows the cap; NC_NOSNI_* shorten idle release for run.sh.
+              "--nosni-chain-cap", "2", "--nosni-idle-after", "${NC_NOSNI_IDLE:-10m}", "--nosni-cache", "${NC_NOSNI_CACHE:-10s}",
               "--debug-addr", "0.0.0.0:9101"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - certs:/certs
     - ./node.yaml:/etc/it/node.yaml:ro
+    - ./generated/node-flipped.yaml:/etc/it/node-flipped.yaml:ro
+    # The capture config the routes follow, written by run.sh; none at start, so every route streams.
+    - ./generated/capture:/run/sandbox-gateway-capture:ro
     - envoy-admin:/run/sandbox-gateway
 
   processor:
@@ -48,11 +64,15 @@ services:
     # PROCESSOR_MODE=--reject-all empties the stub table; run.sh sets it for one check.
     # --evaluator: a test evaluator that denies the model "denied-model" (run.sh checks it).
     # --policies: the policy objects come from policies.yaml, not an API server.
-    # The SDK run sets IT_POLICIES to a file that decrypts both hosts, and
+    # The SDK run sets IT_POLICIES to its own policy file, and
     # PROCESSOR_EDIT=--remove-first-tool to remove the first tool call of each response.
-    command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock",
+    # PROCESSOR_LIMIT=--max-pod-requests=1 makes run.sh's second request in flight shed.
+    # PROCESSOR_DELAY slows the answer to request headers, for the headers-only timeout check.
+    # --per-route-bodies: the test evaluator reads only the model, so routes may be headers-only.
+    command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock", "--per-route-bodies",
               "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
-              "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}"]
+              "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}",
+              "${PROCESSOR_LIMIT:---max-pod-requests=64}", "${PROCESSOR_DELAY:---fault-delay-request-headers=0s}"]
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - ${IT_POLICIES:-./policies.yaml}:/etc/it/policies.yaml:ro
@@ -67,17 +87,44 @@ services:
   mock-anthropic:
     build: { context: ../.., dockerfile: test/Dockerfile }
     image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
-    # --tls-listen :443 at a fixed address: this is the "original destination" the test's
-    # connection table records for both pods. A passthrough connection must land here, on
-    # a leaf that is not the gateway's (CN mock-internal), whatever SNI the client sent.
-    command: ["mock-anthropic", "--listen", ":8080", "--tls-listen", ":443"]
+    depends_on:
+      upstream-cert: { condition: service_completed_successfully }
+    # A fixed address: the "original destination" the test's connection table records,
+    # :443 (TLS) for it-pod and :8080 (plain HTTP) for other-pod. Plain HTTP and L4
+    # connections must land here.
+    # Its TLS leaf has an IP SAN for this address, from a CA Envoy trusts, as a real upstream's would.
+    command: ["mock-anthropic", "--listen", ":8080", "--tls-listen", ":443",
+              "--tls-cert", "/upstream/tls.crt", "--tls-key", "/upstream/tls.key"]
+    volumes:
+    - upstream-certs:/upstream:ro
     networks:
       default:
         ipv4_address: 172.30.0.30
+      v6:
+        ipv6_address: fd30::30
+
+  # Writes the mock's TLS leaf and its CA, which Envoy trusts in place of the system bundle.
+  upstream-cert:
+    image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
+    user: "0:0"
+    command: ["mock-anthropic", "--write-upstream-cert", "/upstream", "--upstream-ip", "172.30.0.30,fd30::30"]
+    volumes:
+    - upstream-certs:/upstream
+
+  # The L4 destinations: a server-first service on :25 and an echo on :6379. Each logs the
+  # bytes it received per connection, so run.sh sees whether a client's bytes got through.
+  l4upstream:
+    image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
+    command: ["l4upstream", "--server-first", ":25", "--echo", ":6379"]
+    networks:
+      default:
+        ipv4_address: 172.30.0.31
+      v6:
+        ipv6_address: fd30::31
 
   # Stands in for the part of the redirect that tells Envoy where a connection was going
   # (test/origdst). No redirect runs here, so it fills the connection table for every
-  # port of the two pods' addresses. It attaches a BPF program at the cgroup root, hence
+  # ephemeral port of the pods' addresses. It attaches a BPF program at the cgroup root, hence
   # privileged and the host's cgroup namespace; the program only answers for sockets on
   # the gateway listener's port.
   origdst:
@@ -86,25 +133,47 @@ services:
     privileged: true
     cgroup: host
     network_mode: none
+    # Each filled client takes 32768 conns entries; 16 fill the map, so a seventeenth needs a bigger max_entries in origdst.bpf.c.
     command: ["--pin", "/sys/fs/bpf/${IT_PROJECT:-sandbox-gateway-it}",
-              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:443"]
+              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25,172.30.0.41=172.30.0.30:8443,172.30.0.42=172.30.0.30:9443,fd30::21=[fd30::30]:443,fd30::22=[fd30::30]:8080,fd30::26=[fd30::31]:6379,fd30::27=[fd30::10]:18443"]
     volumes:
     - /sys/fs/cgroup:/sys/fs/cgroup
     - /sys/fs/bpf:/sys/fs/bpf
 
+  # The gateway's Envoy image (build/envoy/Dockerfile): Envoy at the pinned version plus the
+  # module. Built with the panic trigger, which run.sh fires; the shipped image has none.
   envoy:
-    image: envoyproxy/envoy:${ENVOY_VERSION:-v1.40.2}
+    build:
+      context: ../..
+      dockerfile: build/envoy/Dockerfile
+      args: { MODULE_FEATURES: filters/panic-trigger }
+    image: sandbox-gateway/envoy:${IT_TAG:-it}
     depends_on:
       node-controller: { condition: service_started }
       processor: { condition: service_started }
       mock-anthropic: { condition: service_started }
+      l4upstream: { condition: service_started }
       origdst: { condition: service_started }
       admin-dir: { condition: service_completed_successfully }
-    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+      upstream-cert: { condition: service_completed_successfully }
+    # Started the way the gateway starts it: run-envoy.sh sets the heap limit to 80% of the
+    # memory limit. ENVOY_MAX_HEAP_BYTES=1048576 gives one Envoy is over at once.
+    # A short drain, so run.sh sees a replaced chain cut its streams.
+    command: ["sh", "/etc/envoy/run-envoy.sh", "--log-level", "info", "--drain-time-s", "2", "--drain-strategy", "immediate"]
+    mem_limit: 1g
+    environment:
+      ENVOY_MAX_HEAP_BYTES: ${ENVOY_MAX_HEAP_BYTES:-}
+    networks:
+      default: {}
+      v6:
+        ipv6_address: fd30::10
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - envoy-admin:/run/sandbox-gateway
     - ./generated/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    - ../../deploy/envoy/run-envoy.sh:/etc/envoy/run-envoy.sh:ro
+    # orig_dst_tls trusts /etc/ssl/certs/ca-certificates.crt: here, the mock's CA only.
+    - upstream-certs:/etc/ssl/certs:ro
 
   # Envoy creates its admin socket in a directory only the gateway's containers share. A
   # new volume belongs to root, so this hands it to Envoy's user (101) before Envoy starts.
@@ -116,9 +185,8 @@ services:
     volumes:
     - envoy-admin:/run/sandbox-gateway
 
-  # Reaches the two unix sockets a pod on the node cannot: the node controller's gateway
-  # socket (to post a DNS sighting, as node-agent would) and Envoy's admin socket (to read
-  # listener stats). Envoy's user and group, which both sockets are open to.
+  # Reaches Envoy's admin socket, which a pod on the node cannot (to read listener stats).
+  # Envoy's user and group, which the socket is open to.
   sock-probe:
     image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
     profiles: [tools]
@@ -162,12 +230,100 @@ services:
       default:
         ipv4_address: 172.30.0.24
 
+  # The l4 pods: to the server-first port, and to the echo port in audit and in enforce.
+  client-sf:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.25
+
+  client-audit:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.26
+
+  client-enforce:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.27
+
+  client-sf-enforce:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.28
+
   # An address that is no pod's in node.yaml.
   client-unknown:
     <<: *client
     networks:
       default:
         ipv4_address: 172.30.0.23
+
+  # Two more pods, to two more mock ports: no-SNI destinations for the chain add and the cap.
+  client-nosni-a:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.41
+
+  client-nosni-b:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.42
+
+  # curl as it-pod: an IP-literal URL sends no SNI, and curl checks the leaf's IP SAN.
+  curl:
+    image: curlimages/curl:8.11.1
+    profiles: [tools]
+    depends_on: [envoy]
+    volumes:
+    - certs:/certs:ro
+    networks:
+      default:
+        ipv4_address: 172.30.0.21
+
+  # IPv6 pods on the "v6" network: the IPv6 addresses node.yaml gives it-pod, other-pod,
+  # unredirected-pod, l4-audit-pod and l4-enforce-pod, and one that is no pod's. They dial [fd30::10].
+  client6: &client6
+    <<: *client
+    networks:
+      v6:
+        ipv6_address: fd30::21
+
+  client6-other:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::22
+
+  client6-unknown:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::23
+
+  client6-noentry:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::24
+
+  client6-audit:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::26
+
+  # l4-enforce-pod's IPv6 address, whose recorded destination is the listener itself.
+  client6-loop:
+    <<: *client6
+    networks:
+      v6:
+        ipv6_address: fd30::27
 
   # The SDK run (run.sh with SDK=1): the provider SDKs as it-pod, trusting only the gateway
   # CA. They call the real host names on port 443; with no redirect here, each client
@@ -201,8 +357,13 @@ networks:
   default:
     ipam:
       config: [{ subnet: 172.30.0.0/24, ip_range: 172.30.0.128/25 }]
+  v6:
+    enable_ipv6: true
+    ipam:
+      config: [{ subnet: 172.30.1.0/24 }, { subnet: "fd30::/64", ip_range: "fd30::1:0/112" }]
 
 volumes:
   envoy-admin: {}
   run-gateway: {}
   certs: {}
+  upstream-certs: {}

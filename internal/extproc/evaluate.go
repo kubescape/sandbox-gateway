@@ -17,6 +17,22 @@ import (
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
+// errEncodedBody is what Classify reads from a body with a content encoding.
+var errEncodedBody = errors.New("extproc: request body has a content encoding")
+
+// errBodyUnsent is what Classify reads on a headers-only route, so a model rule fails closed.
+var errBodyUnsent = errors.New("extproc: the route sends no request body")
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+// encodedBody reports a request body sent with a content encoding.
+func encodedBody(h http.Header) bool {
+	ce := strings.TrimSpace(h.Get("Content-Encoding"))
+	return ce != "" && !strings.EqualFold(ce, "identity")
+}
+
 // errAborted closes the body pipe when the transaction ends before the body
 // does, or when a write to it ran over its budget.
 var errAborted = errors.New("extproc: evaluation aborted")
@@ -54,11 +70,18 @@ func (s *Server) startEvaluation(t *txn, noBody bool) *extprocv3.ProcessingRespo
 		_ = pw.Close()
 	}
 	ev, host, path := s.cfg.Evaluator, t.rec.Authority, t.rec.Path
+	var body io.Reader = pr
+	if encodedBody(t.headers) {
+		body = errReader{errEncodedBody} // bytes Classify cannot read as sent
+	}
+	if t.bodyUnsent {
+		body = errReader{errBodyUnsent}
+	}
 	cl, err := begin(s.calls, t.ctx, func(context.Context) classified {
 		// Classify may stop reading before the end; closing the read end then
 		// lets later writes return at once.
 		defer func() { _ = pr.Close() }()
-		provider, model, has := ev.Classify(host, path, pr)
+		provider, model, has := ev.Classify(host, path, body)
 		return classified{provider, model, has}
 	})
 	if err != nil {
@@ -133,11 +156,13 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 		return s.evaluationFailed(t, "classify", err), nil
 	}
 	t.rec.Provider, t.rec.Model = cls.provider, cls.model
+	t.rec.ModelUnreadable = cls.provider != "" && cls.hasModel && cls.model == "" && !t.bodyUnsent
 	t.provider.Store(cls.provider)
 	req := plugin.Request{
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,
 		Host: t.rec.Authority, Method: t.rec.Method, Path: t.rec.Path,
 		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.request(),
+		HostUnverified: t.rec.HostUnverified,
 	}
 	ev := s.cfg.Evaluator
 	v, err := run(s.calls, t.ctx, s.budget(), func(ctx context.Context) plugin.Verdict {
@@ -164,7 +189,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 // and runs the decision table before any body is read. With no policy source
 // it says to evaluate, and nothing else.
 func (s *Server) policyStage(t *txn) outcome {
-	t.in = input{HasEvaluator: s.cfg.Evaluator != nil, Sections: 1, HostInDecryptList: true}
+	t.in = input{HasEvaluator: s.cfg.Evaluator != nil, Sections: 1}
 	if t.rec.Identity != nil {
 		t.in.Posture = t.rec.Identity.Posture
 	}
@@ -180,7 +205,6 @@ func (s *Server) policyStage(t *txn) outcome {
 	t.sections = sections
 	t.in.Sections, t.in.Unresolved = len(sections), unresolved
 	t.in.Stale = s.cfg.Stale.Observe(cgroup, t.lookupFailingSince, s.cfg.Policies.LostSince(), unresolved > 0)
-	t.in.HostInDecryptList = inDecryptList(sections, t.rec.Authority)
 	o := decide(t.in)
 	t.rec.Degraded = o.Degraded
 	return o
@@ -287,6 +311,12 @@ func (t *txn) workload() plugin.Workload {
 func (s *Server) auditMeta(t *txn) *structpb.Struct {
 	fields := identityFields(t.rec.Identity)
 	fields["provider"], fields["model"] = t.rec.Provider, t.rec.Model
+	if t.rec.ModelUnreadable {
+		fields["model_unreadable"] = true
+	}
+	if t.rec.HostUnverified {
+		fields["host_unverified"] = true
+	}
 	fields["would_deny"], fields["degraded"] = t.rec.WouldDeny, t.rec.Degraded
 	if v := t.rec.Verdict; v != nil {
 		fields["rule_id"], fields["action"], fields["mode"] = v.Rule, v.Action, v.Mode

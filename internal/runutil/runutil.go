@@ -25,6 +25,8 @@ func Listen(addr string) (net.Listener, error) {
 		if err != nil {
 			return nil, err
 		}
+		// During a rollout the next generation has already replaced the path; closing must not remove its socket.
+		l.(*net.UnixListener).SetUnlinkOnClose(false)
 		if err := os.Chmod(path, 0o660); err != nil {
 			l.Close()
 			return nil, err

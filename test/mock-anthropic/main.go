@@ -22,8 +22,19 @@ func main() {
 	delay := flag.Duration("chunk-delay", 20*time.Millisecond, "delay between text deltas")
 	words := flag.Int("words", 40, "text deltas per response")
 	tlsAddr := flag.String("tls-listen", ":8443", "Q5: a TLS listener with its own self-signed leaf (CN mock-internal), standing in for an in-cluster :443 service")
+	tlsCert := flag.String("tls-cert", "", "serve -tls-listen with this certificate (PEM) instead of a self-signed one")
+	tlsKey := flag.String("tls-key", "", "the key of -tls-cert (PEM)")
+	writeCert := flag.String("write-upstream-cert", "", "write a CA and a leaf for mock-internal and -upstream-ip to this directory, then exit")
+	upstreamIP := flag.String("upstream-ip", "172.30.0.30", "with -write-upstream-cert: the IP SANs of the leaf, comma-separated")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if *writeCert != "" {
+		if err := writeUpstreamCert(*writeCert, *upstreamIP); err != nil {
+			log.Error("write upstream cert", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	http.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -34,7 +45,8 @@ func main() {
 			http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"bad json"}}`, http.StatusBadRequest)
 			return
 		}
-		log.Info("request", "model", req.Model, "stream", req.Stream, "pid_hint", r.Header.Get("x-sandbox-test-pid"))
+		log.Info("request", "model", req.Model, "stream", req.Stream, "pid_hint", r.Header.Get("x-sandbox-test-pid"),
+			"host", r.Host, "accept_encoding", r.Header.Get("Accept-Encoding"))
 		if anthropicScenario(w, req.Model) {
 			return
 		}
@@ -54,12 +66,16 @@ func main() {
 		}
 		send("message_start", fmt.Sprintf(`{"type":"message_start","message":{"id":"msg_mock","type":"message","role":"assistant","model":%q,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}`, req.Model))
 		send("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+		d := *delay
+		if req.Model == "slow" { // a stream that stays in flight for about 10 seconds
+			d = 10 * time.Second / time.Duration(*words)
+		}
 		for i := 0; i < *words; i++ {
 			select {
 			case <-r.Context().Done():
 				log.Info("client went away", "after_words", i)
 				return
-			case <-time.After(*delay):
+			case <-time.After(d):
 			}
 			b, _ := json.Marshal(strings.Repeat("x", 3) + " ")
 			send("content_block_delta", fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}`, b))
@@ -93,7 +109,7 @@ func main() {
 			_ = websocket.Message.Send(c, "echo:"+msg)
 		}
 	}))
-	go serveTLS(*tlsAddr, log)
+	go serveTLS(*tlsAddr, *tlsCert, *tlsKey, log)
 	log.Info("mock-anthropic listening", "addr", *addr)
 	if err := http.ListenAndServe(*addr, nil); err != nil {
 		log.Error("serve", "error", err)

@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,9 +27,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/kubescape/sandbox-gateway/internal/ads"
 	"github.com/kubescape/sandbox-gateway/internal/ca"
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 )
 
 // The resources the writer touches. The service account needs get and create
@@ -38,14 +39,24 @@ var (
 	Nodes    = schema.GroupVersionResource{Version: "v1", Resource: "nodes"}
 )
 
-// overloadFilter selects the gauges that say an overload action is in force.
-const overloadFilter = `^overload\..*\.active$`
+// overloadFilter selects the gauges that say an overload action is in force,
+// and the counters of requests Envoy shed.
+const overloadFilter = `^overload\..*\.active$|^http\..*\.downstream_rq_overload_close$`
+
+// shrinkHeap gives memory back and sheds nothing, so alone it is not overloaded.
+const shrinkHeap = "overload.envoy.overload_actions.shrink_heap.active"
+
+// OverloadedFor is how long a shed Envoy request keeps the node overloaded,
+// so a burst between two reads still shows.
+const OverloadedFor = 30 * time.Second
 
 // Processor is what the processor's health path reports.
 type Processor struct {
 	Up                bool
 	Evaluator         string // "available" or "unavailable"
+	Bodies            string // "per-route" or "all": the bodies its evaluator needs
 	DegradedDecisions int64
+	Overloaded        bool // the processor shed a request lately
 }
 
 // ProbeProcessor asks the processor's health socket. A processor that does
@@ -73,11 +84,13 @@ func ProbeProcessor(socket string) func(ctx context.Context) Processor {
 		var body struct {
 			Evaluator         string `json:"evaluator"`
 			DegradedDecisions int64  `json:"degradedDecisions"`
+			Overloaded        bool   `json:"overloaded"`
+			Bodies            string `json:"bodies"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body) != nil {
 			return Processor{Up: true}
 		}
-		return Processor{Up: true, Evaluator: body.Evaluator, DegradedDecisions: body.DegradedDecisions}
+		return Processor{Up: true, Evaluator: body.Evaluator, DegradedDecisions: body.DegradedDecisions, Overloaded: body.Overloaded, Bodies: body.Bodies}
 	}
 }
 
@@ -89,10 +102,11 @@ type Sources struct {
 	Stats func(ctx context.Context, filter string) (map[string]int64, error)
 	// Processor probes the processor's health path.
 	Processor func(ctx context.Context) Processor
-	// Hosts and Rejected come from the host set.
-	Hosts    func() hostset.Counts
-	Rejected func() []string
-	// Certs is the authority's state.
+	// NodeController reports whether the node controller serves Envoy.
+	NodeController func() bool
+	// Names are the minter's counts.
+	Names func() ads.Counts
+	// Certs is the authority's state: the intermediate and the leaves held.
 	Certs func() ca.State
 }
 
@@ -110,14 +124,21 @@ type Writer struct {
 	MinGap time.Duration
 	Now    func() time.Time
 
+	buildMu  sync.Mutex // one Build at a time
 	mu       sync.Mutex
 	last     *v1alpha1.GatewayNodeStatus // as written last, without observedAt
 	lastAt   time.Time
 	degraded int64 // last count the processor reported
+	closes   int64 // Envoy's shed-request count at the last read
+	read     bool  // closes has been read once
+	shedAt   time.Time
 }
 
 // Build reads every source and returns the status as of now.
 func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
+	// Run and the debug server both build; reads in order keep the shed count's baseline right.
+	w.buildMu.Lock()
+	defer w.buildMu.Unlock()
 	now := w.now()
 	st := v1alpha1.GatewayNodeStatus{
 		Processor:  v1alpha1.GatewayProcessorStatus{Evaluator: v1alpha1.GatewayEvaluatorUnavailable},
@@ -127,14 +148,12 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 		st.Envoy = v1alpha1.GatewayEnvoyStatus{Up: info.Live, Version: info.Version}
 	}
 	if stats, err := w.Sources.Stats(ctx, overloadFilter); err == nil {
-		for _, active := range stats {
-			if active > 0 {
-				st.Overloaded = true
-				break
-			}
-		}
+		st.Overloaded = w.envoyOverloaded(stats, now)
+	} else {
+		st.Overloaded = w.latched(now) // a failed read keeps a recent shed
 	}
 	p := w.Sources.Processor(ctx)
+	st.Overloaded = st.Overloaded || p.Overloaded
 	st.Processor.Up = p.Up
 	if p.Up && p.Evaluator == string(v1alpha1.GatewayEvaluatorAvailable) {
 		st.Processor.Evaluator = v1alpha1.GatewayEvaluatorAvailable
@@ -148,20 +167,48 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 	st.DegradedDecisions = w.degraded
 	w.mu.Unlock()
 
-	counts := w.Sources.Hosts()
-	st.Hosts = v1alpha1.GatewayHostCounts{Exact: int64(counts.Exact), Learned: int64(counts.Learned), Cap: int64(counts.Cap)}
-	st.PassedThroughOverCap = int64(counts.OverCap)
-	st.Evictions = counts.Evictions
-	rejected := w.Sources.Rejected()
-	if len(rejected) > v1alpha1.MaxStatusRejectedPatterns {
-		rejected = rejected[:v1alpha1.MaxStatusRejectedPatterns]
-	}
-	st.RejectedPatterns = append([]string(nil), rejected...)
+	st.NodeController.Up = w.Sources.NodeController()
+	names := w.Sources.Names()
+	st.Names = v1alpha1.GatewayNameCounts{Cached: int64(names.Cached), Minted: names.Minted, Cap: int64(names.Cap)}
+	st.MintRateLimited = names.RateLimited
+	st.RefusedOverCap = names.RefusedOverCap
 	if certs := w.Sources.Certs(); !certs.ValidUntil.IsZero() {
 		until := metav1.NewTime(certs.ValidUntil.UTC())
 		st.DecryptValidUntil = &until
 	}
 	return st
+}
+
+// envoyOverloaded is true while an action that sheds is active, or for
+// OverloadedFor after Envoy's shed-request count rose. The first read only
+// takes the count, so a count from before a node controller restart is not a
+// new shed. A count that fell is an Envoy restart: anything above zero since
+// is a new shed.
+func (w *Writer) envoyOverloaded(stats map[string]int64, now time.Time) bool {
+	active := false
+	var closes int64
+	for name, v := range stats {
+		switch {
+		case strings.HasSuffix(name, ".downstream_rq_overload_close"):
+			closes += v
+		case name != shrinkHeap && v > 0:
+			active = true
+		}
+	}
+	w.mu.Lock()
+	if w.read && (closes > w.closes || (closes < w.closes && closes > 0)) {
+		w.shedAt = now
+	}
+	w.closes, w.read = closes, true
+	w.mu.Unlock()
+	return active || w.latched(now)
+}
+
+// latched is true for OverloadedFor after the last shed Envoy request seen.
+func (w *Writer) latched(now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.shedAt.IsZero() && now.Sub(w.shedAt) < OverloadedFor
 }
 
 func (w *Writer) now() time.Time {

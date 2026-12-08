@@ -94,7 +94,9 @@ Each is stated so a reviewer can reject it.
    - (recommended) No global request shedding. Bound the decrypted path alone: circuit breakers on the decrypt and `ext_proc` clusters (a cap on concurrent decrypted requests), with a fixed JSON body through the decrypt chains' `local_reply_config`. The health listener has its own connection manager and is not touched. `shrink_heap` stays as the only global action.
    - Keep global shedding and accept that overload opens the gate for `allow` pods. That is fail-open under load, a change to the design's posture.
    - Serve C4 without a connection manager. Not possible with three routed paths on one port.
-3. "Sheds with the plugin's provider-shaped error". Envoy sheds before `ext_proc` runs, so the evaluator is never asked. Task 5.4 ships a fixed JSON error from Envoy through `local_reply_config`. A provider-shaped body needs the processor to shed, which is a change in the processor packages and is not made here.
+
+   Resolved in SUB-10324: `bypass_overload_manager` on the health listener keeps it at 200 under `stop_accepting_requests` (measured on 1.40.2), so global shedding ships as a heap backstop. See the node controller doc, "Overload".
+3. "Sheds with the plugin's provider-shaped error". Envoy sheds before `ext_proc` runs, so the evaluator is never asked. Task 5.4 ships a fixed JSON error from Envoy through `local_reply_config`. A provider-shaped body needs the processor to shed, which is a change in the processor packages and is not made here. Resolved in SUB-10324: the processor sheds first, at per-pod and node request caps, with the provider's overload error.
 4. Passthrough entries. The CRD does not say whether `decrypt.passthrough` takes patterns. This plan treats an entry with `*` as a pattern in the host set's syntax and anything else as an exact name.
 
 ## Pull requests

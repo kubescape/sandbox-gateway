@@ -60,6 +60,9 @@ type Workload struct {
 // would wait for the client timeout.
 const retryAfter = time.Second
 
+// Timeout bounds one ask to node-agent.
+const Timeout = 2 * time.Second
+
 // entry is what the client knows about one cgroup.
 type entry struct {
 	w        Workload
@@ -99,7 +102,7 @@ func New(socket string, refresh time.Duration, now func() time.Time) *Client {
 		return d.DialContext(ctx, "unix", socket)
 	}
 	return &Client{
-		http:    &http.Client{Transport: &http.Transport{DialContext: dial, MaxIdleConns: 4, IdleConnTimeout: 30 * time.Second}, Timeout: 2 * time.Second},
+		http:    &http.Client{Transport: &http.Transport{DialContext: dial, MaxIdleConns: 4, IdleConnTimeout: 30 * time.Second}, Timeout: Timeout},
 		refresh: refresh,
 		now:     now,
 		cache:   map[uint64]*entry{},

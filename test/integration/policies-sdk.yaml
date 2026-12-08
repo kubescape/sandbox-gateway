@@ -1,5 +1,4 @@
-# The policy object for the SDK run (run.sh with SDK=1): it decrypts both
-# hosts, so the OpenAI SDKs reach the mock through the processor too.
+# The policy object for the SDK run (run.sh with SDK=1).
 apiVersion: kubescape.io/v1alpha1
 kind: SandboxPolicy
 metadata:
@@ -14,5 +13,3 @@ spec:
   http:
     default: {llm: allow, mcp: allow, other: allow}
     onUnavailable: allow
-    decrypt:
-      exactHosts: [api.anthropic.com, api.openai.com]

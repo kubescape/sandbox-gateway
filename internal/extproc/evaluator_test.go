@@ -10,10 +10,13 @@ import (
 	"testing"
 	"time"
 
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
+	"github.com/kubescape/sandbox-gateway/pkg/providers"
 )
 
 const testBudget = 200 * time.Millisecond
@@ -179,6 +182,60 @@ func TestWebSocketUpgradeDecidedOnHeaders(t *testing.T) {
 	}
 	if c, e, _, _ := h.eval.counts(); c != 1 || e != 1 || h.eval.body() != "" {
 		t.Fatalf("classify %d, evaluate %d, fed %q", c, e, h.eval.body())
+	}
+}
+
+// A headers-only route never sends the body, so the request is decided at its headers.
+func TestAHeadersOnlyRouteIsDecidedAtTheHeaders(t *testing.T) {
+	headers := func(st extprocv3.ExternalProcessor_ProcessClient, pc *extprocv3.ProtocolConfiguration) {
+		t.Helper()
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource), ProtocolConfig: pc,
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com")}}}))
+	}
+	st, h := start(t, Config{Evaluator: enforceDeny()})
+	headers(st, &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE, ResponseBodyMode: extprocfilterv3.ProcessingMode_NONE})
+	if r := recv(t, st); !is403(r) {
+		t.Fatalf("want a 403 at the headers, got %v", r)
+	}
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; !rec.HeadersOnly || rec.Ended != "denied" {
+		t.Fatalf("record: %+v", rec)
+	}
+	if c, e, _, _ := h.eval.counts(); c != 1 || e != 1 || h.eval.body() != "" {
+		t.Fatalf("classify %d, evaluate %d, fed %q", c, e, h.eval.body())
+	}
+
+	// Classify reads an error, not an empty body, so a model rule fails closed.
+	readErr := func(eos bool) error {
+		t.Helper()
+		ev := allowAll()
+		got := make(chan error, 1)
+		ev.classifyHook = func(body io.Reader) { _, err := body.Read(make([]byte, 1)); got <- err }
+		st, _ := start(t, Config{Evaluator: ev})
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+			ProtocolConfig: &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE},
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: eos,
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com")}}}))
+		recv(t, st)
+		return <-got
+	}
+	if err := readErr(false); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("Classify read %v, want the unsent-body error", err)
+	}
+	// Negative control: a request with no body reads a plain end of body.
+	if err := readErr(true); !errors.Is(err, io.EOF) {
+		t.Fatalf("a request with no body read %v", err)
+	}
+
+	// Negative control: a streamed route waits for the body before deciding.
+	st, h = start(t, Config{Evaluator: enforceDeny()})
+	headers(st, &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_FULL_DUPLEX_STREAMED})
+	if r := recv(t, st); r.GetRequestHeaders() == nil {
+		t.Fatalf("a streamed request was decided before its body: %v", r)
+	}
+	if _, e, _, _ := h.eval.counts(); e != 0 {
+		t.Fatalf("evaluated %d times before the body", e)
 	}
 }
 
@@ -375,8 +432,9 @@ func TestWatchdogUnderFiveSecondsAtDefault(t *testing.T) {
 	}
 }
 
-// stallResponse runs a request through and stalls its second response chunk.
-func stallResponse(t *testing.T, cfg Config) *extprocv3.StreamedBodyResponse {
+// stallResponse runs a request through, answers with contentType (none when
+// empty) and stalls the second response chunk.
+func stallResponse(t *testing.T, cfg Config, contentType string) *extprocv3.StreamedBodyResponse {
 	t.Helper()
 	cfg.Faults = Faults{StallAfterChunks: 1}
 	cfg.ChunkBudget = testBudget
@@ -388,6 +446,11 @@ func stallResponse(t *testing.T, cfg Config) *extprocv3.StreamedBodyResponse {
 	sendHeaders(t, st)
 	sendBody(t, st, reqBody, true)
 	recv(t, st)
+	if contentType != "" {
+		must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{Headers: hdrs(":status", "200", "content-type", contentType)}}}))
+		recv(t, st)
+	}
 	for i := 0; i < 2; i++ {
 		must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseBody{
 			ResponseBody: &extprocv3.HttpBody{Body: []byte(respSSE[i])}}}))
@@ -396,8 +459,28 @@ func stallResponse(t *testing.T, cfg Config) *extprocv3.StreamedBodyResponse {
 	return recv(t, st).GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
 }
 
+// The stream-error frame goes only on a streaming response: a stalled JSON
+// body ends with no frame, so its client is not handed SSE bytes mid-JSON.
+func TestWatchdogFrameOnlyOnStreams(t *testing.T) {
+	for _, tt := range []struct {
+		contentType string
+		frame       bool
+	}{
+		{"text/event-stream; charset=utf-8", true},
+		// The body is SSE text, so event-stream decoding fails and no frame follows (holdback_test has valid frames).
+		{"application/vnd.amazon.eventstream", false},
+		{"application/json", false},
+		{"", false},
+	} {
+		sr := stallResponse(t, Config{Evaluator: allowAll()}, tt.contentType)
+		if !sr.GetEndOfStream() || (len(sr.GetBody()) > 0) != tt.frame {
+			t.Errorf("%q: eos=%v body=%q, want frame=%v", tt.contentType, sr.GetEndOfStream(), sr.GetBody(), tt.frame)
+		}
+	}
+}
+
 func TestWatchdogNoEvaluatorEndsStream(t *testing.T) {
-	sr := stallResponse(t, Config{})
+	sr := stallResponse(t, Config{}, "text/event-stream")
 	if !sr.GetEndOfStream() || len(sr.GetBody()) != 0 {
 		t.Fatalf("eos=%v body=%q", sr.GetEndOfStream(), sr.GetBody())
 	}
@@ -407,7 +490,7 @@ func TestStalledStreamErrorEndsStream(t *testing.T) {
 	stall := release(t)
 	f := allowAll()
 	f.streamErrHook = func() { <-stall }
-	sr := stallResponse(t, Config{Evaluator: f})
+	sr := stallResponse(t, Config{Evaluator: f}, "text/event-stream")
 	if !sr.GetEndOfStream() || len(sr.GetBody()) != 0 {
 		t.Fatalf("eos=%v body=%q", sr.GetEndOfStream(), sr.GetBody())
 	}
@@ -466,11 +549,14 @@ func TestRepeatedEvaluatorTimeoutsCapCalls(t *testing.T) {
 	if r := run(st); immediateBody(r) != fakeDenyBody(RuleEvaluatorTimeout) {
 		t.Fatalf("first: %v", r)
 	}
+	// Records are emitted after the response is sent; wait so they stay in order.
+	h.waitRecords(t, 1)
 	// 2: Evaluate stalls in the last slot; DenyResponse finds none, so the
 	// framework answers.
 	if r := run(h.stream(t)); immediateBody(r) != frameworkBody {
 		t.Fatalf("second: %v", r)
 	}
+	h.waitRecords(t, 2)
 	if n := h.srv.StuckEvaluatorCalls(); n != 2 {
 		t.Fatalf("stuck = %d", n)
 	}
@@ -599,5 +685,40 @@ func TestDenyVerdictKeptWhenDenyResponseSaturated(t *testing.T) {
 	must(t, st.CloseSend())
 	if rec := h.waitRecords(t, 1)[0]; rec.Ended != "denied" || rec.Degraded || rec.Verdict.Rule != fakeRuleID {
 		t.Fatalf("record: %+v", rec)
+	}
+}
+
+// A headers-only record says so: the model is not unreadable, and a closed stream is not an abort.
+func TestAHeadersOnlyRecordSaysHeadersOnly(t *testing.T) {
+	run := func(pc *extprocv3.ProtocolConfiguration, kv ...string) Record {
+		t.Helper()
+		st, h := start(t, Config{Evaluator: evaluator.New(providers.Registry{})})
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource), ProtocolConfig: pc,
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(append([]string{":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com"}, kv...)...)}}}))
+		recv(t, st)
+		if pc != nil {
+			must(t, st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HttpHeaders{Headers: hdrs(":status", "200", "content-type", "text/event-stream")}}}))
+			recv(t, st)
+		}
+		must(t, st.CloseSend())
+		return h.waitRecords(t, 1)[0]
+	}
+	rec := run(&extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE, ResponseBodyMode: extprocfilterv3.ProcessingMode_NONE})
+	if !rec.HeadersOnly || rec.ModelUnreadable || rec.Ended != "headers_only" || rec.Provider != "anthropic" {
+		t.Fatalf("record: headers_only %v, model_unreadable %v, ended %q, provider %q", rec.HeadersOnly, rec.ModelUnreadable, rec.Ended, rec.Provider)
+	}
+	// Negative controls: an encoded body is unreadable, and a stream closed before any response is a plain close.
+	st, h := start(t, Config{Evaluator: evaluator.New(providers.Registry{})})
+	sendHeaders(t, st, "content-encoding", "gzip")
+	sendBody(t, st, "x", true)
+	recv(t, st)
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; !rec.ModelUnreadable || rec.HeadersOnly {
+		t.Fatalf("encoded body record: model_unreadable %v, headers_only %v", rec.ModelUnreadable, rec.HeadersOnly)
+	}
+	if rec := run(nil); rec.Ended != "stream_closed" {
+		t.Fatalf("a stream closed before any response ended %q", rec.Ended)
 	}
 }

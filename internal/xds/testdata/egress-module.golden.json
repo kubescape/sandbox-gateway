@@ -1,0 +1,707 @@
+{
+  "name": "egress",
+  "address": {
+    "socketAddress": {
+      "address": "::",
+      "portValue": 18443,
+      "ipv4Compat": true
+    }
+  },
+  "filterChains": [
+    {
+      "filters": [
+        {
+          "name": "envoy.filters.network.http_connection_manager",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+            "statPrefix": "egress_tls",
+            "rds": {
+              "configSource": {
+                "ads": {},
+                "initialFetchTimeout": "0s",
+                "resourceApiVersion": "V3"
+              },
+              "routeConfigName": "egress_tls"
+            },
+            "httpFilters": [
+              {
+                "name": "envoy.filters.http.ext_proc",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
+                  "grpcService": {
+                    "envoyGrpc": {
+                      "clusterName": "ext_proc"
+                    }
+                  },
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestBodyMode": "FULL_DUPLEX_STREAMED",
+                    "responseBodyMode": "FULL_DUPLEX_STREAMED",
+                    "requestTrailerMode": "SEND",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "requestAttributes": [
+                    "source.address",
+                    "destination.address",
+                    "connection.requested_server_name",
+                    "request.protocol"
+                  ],
+                  "messageTimeout": "15s",
+                  "metadataOptions": {
+                    "forwardingNamespaces": {
+                      "untyped": [
+                        "kubescape.sandbox.attribution"
+                      ]
+                    },
+                    "receivingNamespaces": {
+                      "untyped": [
+                        "kubescape.sandbox.audit"
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "name": "envoy.filters.http.router",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+                }
+              }
+            ],
+            "streamIdleTimeout": "300s",
+            "accessLog": [
+              {
+                "name": "envoy.access_loggers.stdout",
+                "filter": {
+                  "logTypeFilter": {
+                    "types": [
+                      "DownstreamPeriodic"
+                    ],
+                    "exclude": true
+                  }
+                },
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+                  "logFormat": {
+                    "jsonFormat": {
+                      "action": "%DYNAMIC_METADATA(kubescape.sandbox.audit:action)%",
+                      "authority": "%REQ(:AUTHORITY)%",
+                      "chain": "%FILTER_CHAIN_NAME%",
+                      "degraded": "%DYNAMIC_METADATA(kubescape.sandbox.audit:degraded)%",
+                      "downstream": "%DOWNSTREAM_REMOTE_ADDRESS%",
+                      "duration_ms": "%DURATION%",
+                      "early_eos": "%DYNAMIC_METADATA(kubescape.sandbox.audit:early_eos)%",
+                      "fail_posture": "%DYNAMIC_METADATA(kubescape.sandbox.audit:fail_posture)%",
+                      "flags": "%RESPONSE_FLAGS%",
+                      "host_unverified": "%DYNAMIC_METADATA(kubescape.sandbox.audit:host_unverified)%",
+                      "kind": "access",
+                      "mode": "%DYNAMIC_METADATA(kubescape.sandbox.audit:mode)%",
+                      "model": "%DYNAMIC_METADATA(kubescape.sandbox.audit:model)%",
+                      "namespace": "%DYNAMIC_METADATA(kubescape.sandbox.audit:namespace)%",
+                      "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
+                      "path": "%REQ(:PATH)%",
+                      "pod": "%DYNAMIC_METADATA(kubescape.sandbox.audit:pod)%",
+                      "request_id": "%REQ(X-REQUEST-ID)%",
+                      "rule_id": "%DYNAMIC_METADATA(kubescape.sandbox.audit:rule_id)%",
+                      "sni": "%REQUESTED_SERVER_NAME%",
+                      "start": "%START_TIME%",
+                      "status": "%RESPONSE_CODE%",
+                      "stop_reason": "%DYNAMIC_METADATA(kubescape.sandbox.audit:stop_reason)%",
+                      "ttfb_ms": "%RESPONSE_DURATION%",
+                      "upstream_failure": "%UPSTREAM_TRANSPORT_FAILURE_REASON%",
+                      "upstream_host": "%UPSTREAM_HOST%",
+                      "would_deny": "%DYNAMIC_METADATA(kubescape.sandbox.audit:would_deny)%"
+                    }
+                  }
+                }
+              },
+              {
+                "name": "envoy.access_loggers.http_grpc",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+                  "commonConfig": {
+                    "logName": "egress_http",
+                    "grpcService": {
+                      "envoyGrpc": {
+                        "clusterName": "access_log"
+                      }
+                    },
+                    "transportApiVersion": "V3",
+                    "customTags": [
+                      {
+                        "tag": "chain",
+                        "value": "%FILTER_CHAIN_NAME%"
+                      }
+                    ]
+                  }
+                }
+              }
+            ],
+            "accessLogOptions": {
+              "accessLogFlushInterval": "60s"
+            },
+            "useRemoteAddress": true,
+            "skipXffAppend": true,
+            "upgradeConfigs": [
+              {
+                "upgradeType": "websocket"
+              }
+            ]
+          }
+        }
+      ],
+      "transportSocket": {
+        "name": "envoy.transport_sockets.tls",
+        "typedConfig": {
+          "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+          "commonTlsContext": {
+            "customTlsCertificateSelector": {
+              "name": "envoy.tls.certificate_selectors.on_demand_secret",
+              "typedConfig": {
+                "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_selectors.on_demand_secret.v3.Config",
+                "configSource": {
+                  "ads": {},
+                  "initialFetchTimeout": "0s",
+                  "resourceApiVersion": "V3"
+                },
+                "certificateMapper": {
+                  "name": "envoy.tls.certificate_mappers.sni",
+                  "typedConfig": {
+                    "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.sni.v3.SNI",
+                    "defaultValue": "no-sni.refused.invalid"
+                  }
+                }
+              }
+            },
+            "alpnProtocols": [
+              "h2",
+              "http/1.1"
+            ]
+          },
+          "disableStatelessSessionResumption": true,
+          "disableStatefulSessionResumption": true
+        }
+      },
+      "transportSocketConnectTimeout": "5s",
+      "name": "tls"
+    },
+    {
+      "filters": [
+        {
+          "name": "envoy.filters.network.http_connection_manager",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+            "statPrefix": "egress_http",
+            "rds": {
+              "configSource": {
+                "ads": {},
+                "initialFetchTimeout": "0s",
+                "resourceApiVersion": "V3"
+              },
+              "routeConfigName": "egress_http"
+            },
+            "httpFilters": [
+              {
+                "name": "envoy.filters.http.ext_proc",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
+                  "grpcService": {
+                    "envoyGrpc": {
+                      "clusterName": "ext_proc"
+                    }
+                  },
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestBodyMode": "FULL_DUPLEX_STREAMED",
+                    "responseBodyMode": "FULL_DUPLEX_STREAMED",
+                    "requestTrailerMode": "SEND",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "requestAttributes": [
+                    "source.address",
+                    "destination.address",
+                    "connection.requested_server_name",
+                    "request.protocol"
+                  ],
+                  "messageTimeout": "15s",
+                  "metadataOptions": {
+                    "forwardingNamespaces": {
+                      "untyped": [
+                        "kubescape.sandbox.attribution"
+                      ]
+                    },
+                    "receivingNamespaces": {
+                      "untyped": [
+                        "kubescape.sandbox.audit"
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "name": "envoy.filters.http.router",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+                }
+              }
+            ],
+            "streamIdleTimeout": "300s",
+            "accessLog": [
+              {
+                "name": "envoy.access_loggers.stdout",
+                "filter": {
+                  "logTypeFilter": {
+                    "types": [
+                      "DownstreamPeriodic"
+                    ],
+                    "exclude": true
+                  }
+                },
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+                  "logFormat": {
+                    "jsonFormat": {
+                      "action": "%DYNAMIC_METADATA(kubescape.sandbox.audit:action)%",
+                      "authority": "%REQ(:AUTHORITY)%",
+                      "chain": "%FILTER_CHAIN_NAME%",
+                      "degraded": "%DYNAMIC_METADATA(kubescape.sandbox.audit:degraded)%",
+                      "downstream": "%DOWNSTREAM_REMOTE_ADDRESS%",
+                      "duration_ms": "%DURATION%",
+                      "early_eos": "%DYNAMIC_METADATA(kubescape.sandbox.audit:early_eos)%",
+                      "fail_posture": "%DYNAMIC_METADATA(kubescape.sandbox.audit:fail_posture)%",
+                      "flags": "%RESPONSE_FLAGS%",
+                      "host_unverified": "%DYNAMIC_METADATA(kubescape.sandbox.audit:host_unverified)%",
+                      "kind": "access",
+                      "mode": "%DYNAMIC_METADATA(kubescape.sandbox.audit:mode)%",
+                      "model": "%DYNAMIC_METADATA(kubescape.sandbox.audit:model)%",
+                      "namespace": "%DYNAMIC_METADATA(kubescape.sandbox.audit:namespace)%",
+                      "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
+                      "path": "%REQ(:PATH)%",
+                      "pod": "%DYNAMIC_METADATA(kubescape.sandbox.audit:pod)%",
+                      "request_id": "%REQ(X-REQUEST-ID)%",
+                      "rule_id": "%DYNAMIC_METADATA(kubescape.sandbox.audit:rule_id)%",
+                      "sni": "%REQUESTED_SERVER_NAME%",
+                      "start": "%START_TIME%",
+                      "status": "%RESPONSE_CODE%",
+                      "stop_reason": "%DYNAMIC_METADATA(kubescape.sandbox.audit:stop_reason)%",
+                      "ttfb_ms": "%RESPONSE_DURATION%",
+                      "upstream_failure": "%UPSTREAM_TRANSPORT_FAILURE_REASON%",
+                      "upstream_host": "%UPSTREAM_HOST%",
+                      "would_deny": "%DYNAMIC_METADATA(kubescape.sandbox.audit:would_deny)%"
+                    }
+                  }
+                }
+              },
+              {
+                "name": "envoy.access_loggers.http_grpc",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+                  "commonConfig": {
+                    "logName": "egress_http",
+                    "grpcService": {
+                      "envoyGrpc": {
+                        "clusterName": "access_log"
+                      }
+                    },
+                    "transportApiVersion": "V3",
+                    "customTags": [
+                      {
+                        "tag": "chain",
+                        "value": "%FILTER_CHAIN_NAME%"
+                      }
+                    ]
+                  }
+                }
+              }
+            ],
+            "accessLogOptions": {
+              "accessLogFlushInterval": "60s"
+            },
+            "useRemoteAddress": true,
+            "skipXffAppend": true,
+            "upgradeConfigs": [
+              {
+                "upgradeType": "websocket"
+              }
+            ]
+          }
+        }
+      ],
+      "name": "http"
+    },
+    {
+      "filters": [
+        {
+          "name": "sandbox_gateway.late_bytes",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter",
+            "dynamicModuleConfig": {
+              "name": "sandbox_gateway",
+              "doNotClose": true
+            },
+            "filterName": "late_bytes",
+            "filterConfig": {
+              "@type": "type.googleapis.com/google.protobuf.StringValue",
+              "value": "audit"
+            }
+          }
+        },
+        {
+          "name": "envoy.filters.network.tcp_proxy",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
+            "statPrefix": "egress_l4-audit",
+            "cluster": "orig_dst",
+            "idleTimeout": "3600s",
+            "accessLog": [
+              {
+                "name": "envoy.access_loggers.stdout",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+                  "logFormat": {
+                    "jsonFormat": {
+                      "bytes_received": "%BYTES_RECEIVED%",
+                      "bytes_sent": "%BYTES_SENT%",
+                      "chain": "%FILTER_CHAIN_NAME%",
+                      "downstream": "%DOWNSTREAM_REMOTE_ADDRESS%",
+                      "flags": "%RESPONSE_FLAGS%",
+                      "kind": "l4",
+                      "late_proto": "%DYNAMIC_METADATA(sandbox_gateway:late_proto)%",
+                      "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
+                      "server_first": "%DYNAMIC_METADATA(sandbox_gateway:server_first)%",
+                      "sni": "%REQUESTED_SERVER_NAME%",
+                      "start": "%START_TIME%",
+                      "upstream_host": "%UPSTREAM_HOST%"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "name": "l4-audit"
+    },
+    {
+      "filters": [
+        {
+          "name": "sandbox_gateway.late_bytes",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter",
+            "dynamicModuleConfig": {
+              "name": "sandbox_gateway",
+              "doNotClose": true
+            },
+            "filterName": "late_bytes",
+            "filterConfig": {
+              "@type": "type.googleapis.com/google.protobuf.StringValue",
+              "value": "enforce"
+            }
+          }
+        },
+        {
+          "name": "envoy.filters.network.tcp_proxy",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
+            "statPrefix": "egress_l4-enforce",
+            "cluster": "orig_dst",
+            "idleTimeout": "3600s",
+            "accessLog": [
+              {
+                "name": "envoy.access_loggers.stdout",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+                  "logFormat": {
+                    "jsonFormat": {
+                      "bytes_received": "%BYTES_RECEIVED%",
+                      "bytes_sent": "%BYTES_SENT%",
+                      "chain": "%FILTER_CHAIN_NAME%",
+                      "downstream": "%DOWNSTREAM_REMOTE_ADDRESS%",
+                      "flags": "%RESPONSE_FLAGS%",
+                      "kind": "l4",
+                      "late_proto": "%DYNAMIC_METADATA(sandbox_gateway:late_proto)%",
+                      "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
+                      "server_first": "%DYNAMIC_METADATA(sandbox_gateway:server_first)%",
+                      "sni": "%REQUESTED_SERVER_NAME%",
+                      "start": "%START_TIME%",
+                      "upstream_host": "%UPSTREAM_HOST%"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "name": "l4-enforce"
+    }
+  ],
+  "filterChainMatcher": {
+    "matcherTree": {
+      "input": {
+        "name": "source-ip",
+        "typedConfig": {
+          "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput"
+        }
+      },
+      "exactMatchMap": {
+        "map": {
+          "10.0.0.1": {
+            "matcher": {
+              "matcherTree": {
+                "input": {
+                  "name": "transport-protocol",
+                  "typedConfig": {
+                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.TransportProtocolInput"
+                  }
+                },
+                "exactMatchMap": {
+                  "map": {
+                    "tls": {
+                      "action": {
+                        "name": "chain",
+                        "typedConfig": {
+                          "@type": "type.googleapis.com/google.protobuf.StringValue",
+                          "value": "tls"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "onNoMatch": {
+                "matcher": {
+                  "matcherTree": {
+                    "input": {
+                      "name": "application-protocol",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ApplicationProtocolInput"
+                      }
+                    },
+                    "exactMatchMap": {
+                      "map": {
+                        "'h2c'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.0'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.1'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "onNoMatch": {
+                    "action": {
+                      "name": "chain",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/google.protobuf.StringValue",
+                        "value": "l4-enforce"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "10.0.0.2": {
+            "matcher": {
+              "matcherTree": {
+                "input": {
+                  "name": "transport-protocol",
+                  "typedConfig": {
+                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.TransportProtocolInput"
+                  }
+                },
+                "exactMatchMap": {
+                  "map": {
+                    "tls": {
+                      "action": {
+                        "name": "chain",
+                        "typedConfig": {
+                          "@type": "type.googleapis.com/google.protobuf.StringValue",
+                          "value": "tls"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "onNoMatch": {
+                "matcher": {
+                  "matcherTree": {
+                    "input": {
+                      "name": "application-protocol",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ApplicationProtocolInput"
+                      }
+                    },
+                    "exactMatchMap": {
+                      "map": {
+                        "'h2c'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.0'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.1'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "onNoMatch": {
+                    "action": {
+                      "name": "chain",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/google.protobuf.StringValue",
+                        "value": "l4-audit"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "fd00::1": {
+            "matcher": {
+              "matcherTree": {
+                "input": {
+                  "name": "transport-protocol",
+                  "typedConfig": {
+                    "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.TransportProtocolInput"
+                  }
+                },
+                "exactMatchMap": {
+                  "map": {
+                    "tls": {
+                      "action": {
+                        "name": "chain",
+                        "typedConfig": {
+                          "@type": "type.googleapis.com/google.protobuf.StringValue",
+                          "value": "tls"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "onNoMatch": {
+                "matcher": {
+                  "matcherTree": {
+                    "input": {
+                      "name": "application-protocol",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ApplicationProtocolInput"
+                      }
+                    },
+                    "exactMatchMap": {
+                      "map": {
+                        "'h2c'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.0'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        },
+                        "'http/1.1'": {
+                          "action": {
+                            "name": "chain",
+                            "typedConfig": {
+                              "@type": "type.googleapis.com/google.protobuf.StringValue",
+                              "value": "http"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "onNoMatch": {
+                    "action": {
+                      "name": "chain",
+                      "typedConfig": {
+                        "@type": "type.googleapis.com/google.protobuf.StringValue",
+                        "value": "l4-audit"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "listenerFilters": [
+    {
+      "name": "envoy.filters.listener.original_dst",
+      "typedConfig": {
+        "@type": "type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst"
+      }
+    },
+    {
+      "name": "sandbox_gateway.sniff",
+      "typedConfig": {
+        "@type": "type.googleapis.com/envoy.extensions.filters.listener.dynamic_modules.v3.DynamicModuleListenerFilter",
+        "dynamicModuleConfig": {
+          "name": "sandbox_gateway",
+          "doNotClose": true
+        },
+        "filterName": "sniff"
+      }
+    }
+  ],
+  "listenerFiltersTimeout": "1s",
+  "continueOnListenerFiltersTimeout": true
+}

@@ -1,0 +1,28 @@
+# The client: a pod on the node that the policy selects. It dials the node's
+# ports directly, as the redirect would, and reads the shared socket directory.
+apiVersion: v1
+kind: Pod
+metadata: {name: loadgen, namespace: spike, labels: {app: agent}}
+spec:
+  securityContext: {runAsUser: 65532, runAsGroup: 65532, supplementalGroups: [101]}
+  containers:
+  - name: loadgen
+    image: sandbox-gateway/spike-drain:dev
+    imagePullPolicy: Never
+    env:
+    - name: HOST_IP
+      valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+    command: [loadgen, client, --target, "$(HOST_IP):18443", --health, "$(HOST_IP):18444",
+              --rate, "@RATE@", --short-streams, "4", --short-dur, "20s", --long-streams, "4", --long-dur, "@LONG@",
+              --sockets, /run/kubescape-sandbox, --out, /out/events.jsonl]
+    volumeMounts:
+    - {name: certs, mountPath: /certs, readOnly: true}
+    - {name: run, mountPath: /run/kubescape-sandbox, readOnly: true}
+    - {name: out, mountPath: /out}
+  volumes:
+  - name: certs
+    hostPath: {path: /var/lib/spike-certs, type: Directory}
+  - name: run
+    hostPath: {path: /run/kubescape-sandbox, type: Directory}
+  - name: out
+    hostPath: {path: /var/log/spike, type: Directory}

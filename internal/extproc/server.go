@@ -30,6 +30,7 @@ import (
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -37,11 +38,14 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/eventstream"
 	"github.com/kubescape/sandbox-gateway/internal/lookup"
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 	"github.com/kubescape/sandbox-gateway/internal/renumber"
 	"github.com/kubescape/sandbox-gateway/internal/sse"
 	"github.com/kubescape/sandbox-gateway/internal/stale"
 	"github.com/kubescape/sandbox-gateway/internal/streamfmt"
 	"github.com/kubescape/sandbox-gateway/internal/wsframe"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
@@ -64,6 +68,19 @@ const (
 	DefaultMaxEvaluatorCalls = 64
 	// callbackBudget bounds DenyResponse and StreamError (decision 12).
 	callbackBudget = 200 * time.Millisecond
+	// MessageTimeout is Envoy's bound on an answer to headers on a headers-only route (ext_proc message_timeout).
+	MessageTimeout = 15 * time.Second
+)
+
+// HeaderAnswerBudget is the longest an answer to request headers can take: a lookup, a DNS lookup, two evaluator calls and a deny.
+func HeaderAnswerBudget(chunkBudget time.Duration) time.Duration {
+	if chunkBudget <= 0 {
+		chunkBudget = DefaultChunkBudget
+	}
+	return lookup.Timeout + resolveTimeout + 2*chunkBudget + callbackBudget
+}
+
+const (
 
 	// RuleEvaluatorTimeout is the rule on a request the evaluator could not
 	// decide: a call stalled, panicked or found no free slot after evaluation
@@ -77,8 +94,9 @@ const (
 
 // Faults are test-only behaviours for the hostile tests.
 type Faults struct {
-	StallAfterChunks    int // stop answering after this many response body chunks; 0 = off
-	EarlyEOSAfterEvents int // end the response after this many SSE events with synthetic terminal events; 0 = off
+	StallAfterChunks    int           // stop answering after this many response body chunks; 0 = off
+	EarlyEOSAfterEvents int           // end the response after this many SSE events with synthetic terminal events; 0 = off
+	DelayRequestHeaders time.Duration // wait this long before answering request headers; 0 = off
 }
 
 // Config configures the processor.
@@ -107,8 +125,8 @@ type Config struct {
 	Lookup LookupFunc
 	// Policies is the policy source (contract C11): the http sections of the
 	// objects a workload's lookup names. nil turns the policy stage off: no
-	// sections, nothing degraded, no decrypt-list guard. Only tests leave it
-	// nil; the processor always sets it.
+	// sections and nothing degraded. Only tests leave it nil; the processor
+	// always sets it.
 	Policies PolicySource
 	// Stale decides when a workload's policy is too old to trust. nil means a
 	// tracker with DefaultStaleAfter.
@@ -118,8 +136,25 @@ type Config struct {
 	// (internal/renumber). Removal has no rule yet (plan decision 8): only
 	// test programs set it.
 	Remove func() renumber.Filter
-	Emit   func(Record) // called once per transaction; default logs JSON
-	Log    *slog.Logger
+	// Capture is the policy new transactions record by; nil or empty records nothing.
+	Capture *atomic.Pointer[capture.Policy]
+	// Exporter receives each captured transaction; nil drops them.
+	Exporter capture.Exporter
+	Emit     func(Record) // called once per transaction; default logs JSON
+	Log      *slog.Logger
+	// Resolve looks up a plain HTTP request's Host for the destination check;
+	// nil uses the system resolver. Results are cached for 30s.
+	Resolve ResolveFunc
+	// NoSNINamedHost takes a named Host on a no-SNI chain as verified (Envoy checks the upstream certificate against it); off, Host must be the destination IP.
+	NoSNINamedHost bool
+	// MaxPodRequests caps one pod's inference requests in flight, and
+	// MaxNodeRequests all pods'; a request over either is shed. An inference
+	// request goes to a host Providers names and is not a WebSocket upgrade.
+	// 0 or less is no limit.
+	MaxPodRequests, MaxNodeRequests int
+	// Providers says which hosts serve inference, and gives a shed request the
+	// provider's overload answer. nil caps nothing.
+	Providers evaluator.Registry
 }
 
 // DefaultStaleAfter is how long a workload's policy may go without a source
@@ -172,15 +207,24 @@ type Record struct {
 	Downstream    string    `json:"downstream,omitempty"`   // source.address from Envoy
 	PPv2Ignored   string    `json:"ppv2_ignored,omitempty"` // an identity the client claimed over PROXY protocol; never used
 	RejectReason  string    `json:"reject_reason,omitempty"`
+	ShedReason    string    `json:"shed_reason,omitempty"` // pod_limit | node_limit: shed under overload
 	TestOracle    string    `json:"test_oracle,omitempty"` // x-sandbox-test-oracle, set by the stage 1 test client
 	Authority     string    `json:"authority,omitempty"`
 	Method        string    `json:"method,omitempty"`
 	Path          string    `json:"path,omitempty"`
 	Protocol      string    `json:"protocol,omitempty"` // request.protocol from Envoy
 	// Provider and Model are what the evaluator's Classify returned.
-	Provider string   `json:"provider,omitempty"`
-	Model    string   `json:"model,omitempty"`
-	Verdict  *Verdict `json:"verdict,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	// ModelUnreadable: the request to a model provider carries a model that
+	// could not be read, such as one in an encoded body.
+	ModelUnreadable bool `json:"model_unreadable,omitempty"`
+	// HostUnverified: Host is not the SNI, or the original destination is not
+	// among the addresses Host resolves to. Such a host satisfies no allow.
+	HostUnverified bool `json:"host_unverified,omitempty"`
+	// NoSNI: a TLS connection whose ClientHello had no SNI, on its destination's own chain.
+	NoSNI   bool     `json:"no_sni,omitempty"`
+	Verdict *Verdict `json:"verdict,omitempty"`
 	// WouldDeny is a deny verdict in audit mode: the request passed.
 	WouldDeny bool `json:"would_deny,omitempty"`
 	// Degraded marks a request decided without a full evaluation.
@@ -206,7 +250,9 @@ type Record struct {
 	WebSocket         *WSStats   `json:"websocket,omitempty"`
 	MCP               *MCPRecord `json:"mcp,omitempty"`
 	ObservabilityMode bool       `json:"observability_mode,omitempty"`
-	Ended             string     `json:"ended"` // eos | trailers | stream_closed | stream_error | watchdog | edit_error | denied | rejected
+	// HeadersOnly: the route sends no body, so the request is decided at its headers.
+	HeadersOnly bool   `json:"headers_only,omitempty"`
+	Ended       string `json:"ended"` // eos | trailers | headers_only | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
 }
 
 // Verdict is the evaluator's verdict as the record carries it.
@@ -240,11 +286,16 @@ type Server struct {
 	extprocv3.UnimplementedExternalProcessorServer
 	cfg     Config
 	calls   *calls
+	hosts   *hostCache
 	feeders atomic.Int64 // goroutines writing a request chunk to the evaluator
 	// degraded counts the transactions decided with a degraded decision.
-	degraded atomic.Int64
-	Active   atomic.Int64
-	Total    atomic.Int64
+	degraded     atomic.Int64
+	limits       *limits
+	podSheds     atomic.Int64
+	nodeSheds    atomic.Int64
+	lastNodeShed atomic.Int64 // unix nanos of the last request shed at the node limit
+	Active       atomic.Int64
+	Total        atomic.Int64
 }
 
 // DegradedDecisions is the number of transactions so far whose decision was
@@ -270,7 +321,10 @@ func New(cfg Config) *Server {
 	if cfg.Stale == nil {
 		cfg.Stale = stale.New(DefaultStaleAfter, time.Now)
 	}
-	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls)}
+	hosts := newHostCache(cfg.Resolve, nil)
+	hosts.noSNINamedHost = cfg.NoSNINamedHost
+	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls), hosts: hosts,
+		limits: newLimits(cfg.MaxPodRequests, cfg.MaxNodeRequests)}
 }
 
 // budget bounds one evaluator call or one write of the body to it.
@@ -279,6 +333,14 @@ func (s *Server) budget() time.Duration {
 		return s.cfg.ChunkBudget
 	}
 	return DefaultChunkBudget
+}
+
+// capturePolicy is the capture policy now; nil records nothing.
+func (s *Server) capturePolicy() *capture.Policy {
+	if s.cfg.Capture == nil {
+		return nil
+	}
+	return s.cfg.Capture.Load()
 }
 
 // txn is the per-stream state. One ext_proc stream is one HTTP transaction.
@@ -290,8 +352,13 @@ type txn struct {
 	sections           []plugin.PolicySection
 	in                 input // the decision table's input, set by the policy stage
 	headers            http.Header
-	eval               *evaluation // nil when the request is not being evaluated
-	held               []byte      // the newest request chunk, not forwarded until the verdict
+	bodyUnsent         bool              // the request has a body Envoy does not send on this route
+	eval               *evaluation       // nil when the request is not being evaluated
+	capture            *capture.Recorder // nil when nothing is recorded
+	held               []byte            // the newest request chunk, not forwarded until the verdict
+	respTail           []byte            // a streamed response's incomplete event, held until it completes
+	overflow           bool              // an event over maxHeldEvent is being forwarded as it comes
+	esResp             bool              // the response is an uncompressed AWS event stream
 	holding            bool
 	wsIn               wsframe.Decoder
 	wsOut              wsframe.Decoder
@@ -304,9 +371,12 @@ type txn struct {
 	eosSent            bool
 	emitted            bool
 	mcp                mcpState
+	admitted           bool   // holds a slot in the limits until the transaction ends
+	admittedPod        uint32 // the binding that slot belongs to
 
 	// Shared with the watchdog goroutine.
 	provider      atomic.Value // string: the provider Classify named
+	streaming     atomic.Bool  // the response is SSE or an AWS event stream
 	inflightSince atomic.Int64 // unix nanos a response chunk started; 0 when none
 	fired         atomic.Bool
 	sendMu        sync.Mutex
@@ -355,10 +425,12 @@ func (s *Server) watch(stream extprocv3.ExternalProcessor_ProcessServer, t *txn,
 }
 
 // streamError is the frame that ends a stalled stream: the evaluator's
-// StreamError for the request's provider. With no evaluator, or one that
-// cannot answer within callbackBudget, it is nil and the stream just ends.
+// StreamError for the request's provider. With no evaluator, one that cannot
+// answer within callbackBudget, or a response that is not a stream (a JSON
+// body would end in bytes its client cannot parse), it is nil and the
+// response just ends.
 func (s *Server) streamError(t *txn, reason string) []byte {
-	if s.cfg.Evaluator == nil {
+	if s.cfg.Evaluator == nil || !t.streaming.Load() {
 		return nil
 	}
 	provider, _ := t.provider.Load().(string)
@@ -380,6 +452,11 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	t := &txn{ctx: ctx}
+	defer func() {
+		if t.admitted {
+			s.limits.release(t.admittedPod)
+		}
+	}()
 	// Whatever way the transaction ends, an evaluation still running is
 	// stopped: its pipe is closed, which unblocks Classify and any writer.
 	defer func() {
@@ -416,13 +493,17 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 		if t.rec.Degraded {
 			s.degraded.Add(1)
 		}
+		if tx, ok := t.capture.Finish(); ok && s.cfg.Exporter != nil {
+			// The stream's context ends when the handler returns; an exporter may queue past it.
+			s.cfg.Exporter.Export(context.WithoutCancel(ctx), tx)
+		}
 		s.cfg.Emit(t.rec)
 	}
 
 	for {
 		req, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			emit("stream_closed")
+			emit(t.closedHow())
 			return nil
 		}
 		if err != nil {
@@ -453,6 +534,14 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			emit(t.rec.Ended)
 		}
 	}
+}
+
+// closedHow names a stream Envoy closed: on a headers-only route the processor cannot tell a finished response from an abort.
+func (t *txn) closedHow() string {
+	if t.rec.HeadersOnly && t.rec.Status != "" {
+		return "headers_only"
+	}
+	return "stream_closed"
 }
 
 // identify finds who sent the request, from the kernel table and node-agent's
@@ -557,6 +646,9 @@ func identityFields(id *Identity) map[string]any {
 func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn, req *extprocv3.ProcessingRequest) (*extprocv3.ProcessingResponse, error) {
 	switch v := req.Request.(type) {
 	case *extprocv3.ProcessingRequest_RequestHeaders:
+		if d := s.cfg.Faults.DelayRequestHeaders; d > 0 {
+			time.Sleep(d)
+		}
 		h := headerMap(v.RequestHeaders.GetHeaders())
 		t.rec.TransactionID = h["x-request-id"]
 		t.rec.Authority = h[":authority"]
@@ -573,15 +665,29 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 			t.rec.WebSocket = &WSStats{}
 		}
 		t.mcp.headersSeen(h)
+		// Only the first message carries it; a route Envoy runs headers-only sends NONE.
+		t.rec.HeadersOnly = req.GetProtocolConfig() != nil && req.GetProtocolConfig().GetRequestBodyMode() == extprocfilterv3.ProcessingMode_NONE
+		var sni, destination string
 		if a := req.GetAttributes()["envoy.filters.http.ext_proc"]; a != nil {
 			f := a.GetFields()
 			t.rec.Downstream = f["source.address"].GetStringValue()
 			t.rec.Protocol = f["request.protocol"].GetStringValue()
+			sni = f["connection.requested_server_name"].GetStringValue()
+			destination = f["destination.address"].GetStringValue()
 		}
 		if reason := s.identify(stream.Context(), t); reason != "" {
 			t.rec.Ended, t.rec.RejectReason = "rejected", reason
 			return reject(reason), nil
 		}
+		if !t.admitted && s.capped(t, h) {
+			if reason := s.limits.acquire(t.rec.Identity.BindingID); reason != "" {
+				return s.shedResponse(t, reason), nil
+			}
+			t.admitted, t.admittedPod = true, t.rec.Identity.BindingID
+		}
+		// Only an attributed connection may cost a DNS lookup.
+		t.rec.NoSNI = nosni.IsName(sni)
+		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)
 		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
 		if v.RequestHeaders.GetEndOfStream() {
 			t.reqEOSAt = time.Now()
@@ -593,26 +699,33 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 				RequestHeaders: &extprocv3.HeadersResponse{}},
 			DynamicMetadata: auditMetadata(identityFields(t.rec.Identity))}
 		pre := s.policyStage(t)
-		switch {
-		case pre.Block:
-			// Known before any body: a host no policy decrypts (decision 5),
-			// or a deny pod with nothing cached. Refused at the headers, so
+		if pre.Block {
+			// Known before any body: a deny pod with nothing cached.
+			// Refused at the headers, so
 			// none of the request reaches the provider. The provider is not
-			// known yet, so the answer is the framework's own 403.
+			// known yet, so the answer is the framework's own 403. Nothing
+			// is captured.
 			t.rec.Verdict = &Verdict{Action: plugin.ActionDeny, Mode: plugin.ModeEnforce, Rule: pre.Rule}
 			t.rec.Ended = "denied"
 			return immediate(frameworkDeny(), s.auditMeta(t)), nil
-		case !pre.CallEvaluate:
+		}
+		if s.cfg.Exporter != nil {
+			t.capture = s.capturePolicy().Begin(t.rec.TransactionID, h[":scheme"], t.rec.Authority,
+				t.rec.Method, t.rec.Path, t.workload())
+			t.capture.Headers(capture.Request, t.rec.Method+" "+t.rec.Path, withHost(t.headers, t.rec.Authority))
+		}
+		if !pre.CallEvaluate {
 			resp.DynamicMetadata = s.auditMeta(t)
 			return resp, nil
 		}
 		if s.cfg.Evaluator == nil {
 			return resp, nil
 		}
-		// A request with no body, and a WebSocket upgrade, are decided here.
-		// The client sets the upgrade header, so it must not be a way around
-		// the evaluator: Classify gets an empty body and frames are never fed.
-		noBody := v.RequestHeaders.GetEndOfStream() || t.rec.WebSocket != nil
+		// A request with no body, a WebSocket upgrade, and a headers-only route are decided here.
+		// The client sets the upgrade header, so it must not be a way around the evaluator:
+		// Classify gets an empty body and frames are never fed.
+		noBody := v.RequestHeaders.GetEndOfStream() || t.rec.WebSocket != nil || t.rec.HeadersOnly
+		t.bodyUnsent = t.rec.HeadersOnly && !v.RequestHeaders.GetEndOfStream() && t.rec.WebSocket == nil
 		if blocked := s.startEvaluation(t, noBody); blocked != nil {
 			return blocked, nil
 		}
@@ -631,6 +744,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		chunk := v.RequestBody.GetBody()
 		eos := v.RequestBody.GetEndOfStream()
 		t.rec.RequestBytes += len(chunk)
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Request, chunk, eos)
+		}
 		if t.rec.WebSocket != nil {
 			t.wsChunk(&t.wsIn, chunk, true)
 			return bodyResponse(chunk, eos), nil
@@ -670,6 +786,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		return resp, nil
 
 	case *extprocv3.ProcessingRequest_RequestTrailers:
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Request, nil, true) // the body ended in trailers
+		}
 		resp := &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_RequestTrailers{
 			RequestTrailers: &extprocv3.TrailersResponse{}}}
 		// A request that ends in trailers never has a body chunk marked end of
@@ -694,14 +813,19 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 	case *extprocv3.ProcessingRequest_ResponseHeaders:
 		h := headerMap(v.ResponseHeaders.GetHeaders())
 		t.rec.Status = h[":status"]
-		// Envoy asks upstream for identity; a provider that compresses anyway leaves the
-		// processor blind to the body, so record it.
+		// Streamed routes ask upstream for identity (headers-only ones keep the client's); a compressed body is recorded.
 		if ce := h["content-encoding"]; ce != "" && ce != "identity" {
 			t.rec.ContentEncoding = ce
 		}
-		if strings.HasPrefix(h["content-type"], "application/vnd.amazon.eventstream") {
+		t.capture.Headers(capture.Response, h[":status"], httpHeaders(v.ResponseHeaders.GetHeaders()))
+		// Events can be framed only in an uncompressed body.
+		kind := streamKind(h["content-type"])
+		plain := t.rec.ContentEncoding == ""
+		t.esResp = plain && kind == streamEventStream
+		if t.esResp {
 			t.es = &eventstream.Decoder{}
 		}
+		t.streaming.Store(plain && kind != "")
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 			ResponseHeaders: &extprocv3.HeadersResponse{}}}, nil
 
@@ -712,6 +836,9 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if t.rec.Ended == "" {
 			t.rec.Ended = "trailers"
 		}
+		if t.rec.WebSocket == nil {
+			t.capture.Body(capture.Response, nil, true) // the body ended in trailers
+		}
 		// A body that ends in trailers has no chunk marked end of stream, so
 		// the SSE parser is closed here: an event ended by a lone CR
 		// completes only at the end.
@@ -720,15 +847,19 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 				t.rec.SSEEvents++
 				t.trackEvent(ev)
 			}
-			// The editor holds an event until it is complete, and one ended
-			// by a lone CR completes only at the end: forward what it still
-			// holds before the trailers, or it is lost.
+		}
+		// The held tail and the editor's held event complete only at the end:
+		// forward them before the trailers, or they are lost.
+		if t.rec.WebSocket == nil && !t.eosSent {
+			out := t.respTail
+			t.respTail = nil
 			if t.editor != nil {
-				if out := t.editor.Flush(); len(out) > 0 {
-					if err := t.send(stream, &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
-						ResponseBody: streamed(out, false)}}); err != nil {
-						return nil, err
-					}
+				out, _ = s.edit(t, out, true)
+			}
+			if len(out) > 0 {
+				if err := t.send(stream, &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
+					ResponseBody: streamed(out, false)}}); err != nil {
+					return nil, err
 				}
 			}
 		}
@@ -763,18 +894,39 @@ func (s *Server) responseChunk(stream extprocv3.ExternalProcessor_ProcessServer,
 	}
 
 	forward := chunk
+	if t.rec.WebSocket == nil {
+		t.capture.Body(capture.Response, chunk, eos)
+	}
 	if t.rec.WebSocket != nil {
 		t.wsChunk(&t.wsOut, chunk, false)
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{
 			ResponseBody: streamed(chunk, eos)}}, nil
 	}
-	if t.es != nil {
-		if err := t.eventStreamChunk(chunk); err != nil {
-			s.cfg.Log.Warn("eventstream decode", "txn", t.rec.TransactionID, "error", err)
-			t.es = nil // stop decoding; the bytes still pass through untouched
+	if t.esResp {
+		if t.es != nil {
+			if err := t.eventStreamChunk(chunk); err != nil {
+				s.cfg.Log.Warn("eventstream decode", "txn", t.rec.TransactionID, "error", err)
+				t.es = nil // stop decoding; the bytes pass through untouched, with no error frame
+				t.streaming.Store(false)
+			}
+		}
+		if t.es != nil {
+			forward = t.holdTail(chunk, len(t.respTail)+len(chunk)-t.es.Pending(), eos)
+		} else {
+			forward, t.respTail = append(t.respTail, chunk...), nil
 		}
 	} else {
-		t.sseChunk(s, chunk, &forward, &eos)
+		tail := t.respTail
+		end := t.sseChunk(s, chunk, &forward, &eos)
+		switch {
+		case t.rec.EarlyEOS && t.eosSent && eos:
+			forward, t.respTail = append(tail, forward...), nil
+		case t.streaming.Load():
+			if end >= 0 {
+				end += len(tail)
+			}
+			forward = t.holdTail(chunk, end, eos)
+		}
 		if s.cfg.Remove != nil && !t.rec.EarlyEOS {
 			forward, eos = s.edit(t, forward, eos)
 		}
@@ -819,9 +971,41 @@ func (s *Server) edit(t *txn, forward []byte, eos bool) ([]byte, bool) {
 	return out, eos
 }
 
+// maxHeldEvent bounds an incomplete event held back; a larger one is forwarded as it comes.
+const maxHeldEvent = 1 << 20
+
+// holdTail appends chunk to the held tail and returns the bytes up to end (a
+// complete event boundary in tail+chunk, -1 for none), keeping the rest. At
+// the end of the stream it returns everything; an event past maxHeldEvent is
+// forwarded as it comes until it ends. Holding back incomplete events keeps a
+// stream-error frame from landing inside one.
+func (t *txn) holdTail(chunk []byte, end int, eos bool) []byte {
+	all := append(t.respTail, chunk...)
+	switch {
+	case eos:
+		t.respTail, t.overflow = nil, false
+		return all
+	case t.overflow && end < 0:
+		t.respTail = nil
+		return all
+	case len(all)-max(end, 0) > maxHeldEvent:
+		t.respTail, t.overflow = nil, true
+		return all
+	}
+	t.overflow = false
+	if end < 0 {
+		t.respTail = all
+		return nil
+	}
+	t.respTail = append([]byte(nil), all[end:]...)
+	return all[:end]
+}
+
 // sseChunk parses an SSE response chunk, tracks the Anthropic events, and
-// applies the early-EOS fault (hostile test 3).
-func (t *txn) sseChunk(s *Server, chunk []byte, forward *[]byte, eos *bool) {
+// applies the early-EOS fault (hostile test 3). It returns where the last
+// event that completed in this chunk ends, or -1.
+func (t *txn) sseChunk(s *Server, chunk []byte, forward *[]byte, eos *bool) int {
+	end := -1
 	evs := t.parser.Feed(chunk)
 	if *eos { // an event ended by a lone CR completes only at the end
 		for _, ev := range t.parser.Close() {
@@ -832,6 +1016,7 @@ func (t *txn) sseChunk(s *Server, chunk []byte, forward *[]byte, eos *bool) {
 	for _, ev := range evs {
 		t.rec.SSEEvents++
 		t.trackEvent(ev)
+		end = ev.End
 		if n := s.cfg.Faults.EarlyEOSAfterEvents; n > 0 && t.rec.SSEEvents >= n && !t.eosSent {
 			// Hostile test 3: cut here at an event boundary and close the
 			// turn with synthetic terminal events.
@@ -846,6 +1031,7 @@ func (t *txn) sseChunk(s *Server, chunk []byte, forward *[]byte, eos *bool) {
 			break
 		}
 	}
+	return end
 }
 
 // eventStreamChunk decodes Bedrock event-stream frames. Each "chunk" frame
@@ -974,6 +1160,15 @@ func headerMap(hm *corev3.HeaderMap) map[string]string {
 	return out
 }
 
+// withHost returns h with the request's authority as its Host header.
+func withHost(h http.Header, authority string) http.Header {
+	out := h.Clone()
+	if authority != "" {
+		out.Set("Host", authority)
+	}
+	return out
+}
+
 // httpHeaders converts the request headers for the evaluator. Pseudo-headers
 // (":method", ":path", ...) are left out; they reach it as fields of Request.
 func httpHeaders(hm *corev3.HeaderMap) http.Header {
@@ -1008,4 +1203,22 @@ func attribution(md *corev3.Metadata) map[string]string {
 		}
 	}
 	return out
+}
+
+// Stream kinds of a response.
+const (
+	streamSSE         = "sse"
+	streamEventStream = "eventstream"
+)
+
+// streamKind names the stream a content type carries, or "" for none.
+func streamKind(ct string) string {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	switch {
+	case strings.HasPrefix(ct, "text/event-stream"):
+		return streamSSE
+	case strings.HasPrefix(ct, "application/vnd.amazon.eventstream"):
+		return streamEventStream
+	}
+	return ""
 }

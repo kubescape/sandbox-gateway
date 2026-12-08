@@ -30,7 +30,7 @@ func main() {
 	cgroup := flag.String("cgroup", "/sys/fs/cgroup", "cgroup v2 directory to attach to; Envoy must run below it")
 	pin := flag.String("pin", "/sys/fs/bpf/sandbox-gateway-it", "bpffs directory to pin conns in; removed on exit")
 	port := flag.Uint("listener-port", 18443, "the gateway listener's port")
-	fill := flag.String("fill", "", "comma-separated client=destination pairs, e.g. 172.30.0.21=172.30.0.30:443: every source port of the client address gets an entry with that original destination")
+	fill := flag.String("fill", "", "comma-separated client=destination pairs, e.g. 172.30.0.21=172.30.0.30:443 or fd30::21=[fd30::30]:443: every ephemeral source port of the client address gets an entry with that original destination")
 	flag.Parse()
 
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -75,7 +75,8 @@ func main() {
 		copy(value[16:32], d[:])
 		binary.NativeEndian.PutUint16(value[32:], to.Port())
 		s := src.As16()
-		for p := 1; p < 65536; p++ {
+		// The upper half holds Linux's ephemeral range (32768-60999), where client ports come from; the map fits 16 clients.
+		for p := 32768; p < 65536; p++ {
 			key := make([]byte, conntable.ConnKeySize)
 			copy(key, s[:])
 			binary.NativeEndian.PutUint16(key[16:], uint16(p))
@@ -83,7 +84,7 @@ func main() {
 				log.Fatalf("fill conns: %v", err)
 			}
 		}
-		log.Printf("conns: every port of %s -> %s", src, to)
+		log.Printf("conns: every ephemeral port of %s -> %s", src, to)
 	}
 
 	l, err := link.AttachCgroup(link.CgroupOptions{Path: *cgroup, Attach: ebpf.AttachCGroupGetsockopt, Program: coll.Programs["origdst"]})

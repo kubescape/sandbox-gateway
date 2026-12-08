@@ -15,17 +15,21 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"google.golang.org/grpc"
 
+	"github.com/kubescape/sandbox-gateway/internal/captureconfig"
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
 	"github.com/kubescape/sandbox-gateway/internal/extproc"
 	"github.com/kubescape/sandbox-gateway/internal/otlpemit"
 	"github.com/kubescape/sandbox-gateway/internal/renumber"
 	"github.com/kubescape/sandbox-gateway/internal/runutil"
 	"github.com/kubescape/sandbox-gateway/internal/stale"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
+	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
@@ -38,16 +42,29 @@ type Config struct {
 	// evaluator as unavailable.
 	Evaluator         plugin.Evaluator
 	MaxEvaluatorCalls int
+	// MaxPodRequests and MaxNodeRequests are extproc.Config's.
+	MaxPodRequests, MaxNodeRequests int
+	// Providers is extproc.Config.Providers: which hosts the limits cap, and their overload answers.
+	Providers evaluator.Registry
 	// Policies is the policy source; Run starts it. nil turns the policy
 	// stage off and the health path answers 200 from the start (tests only).
 	Policies   PolicySource
 	StaleAfter time.Duration
 	// HealthSocket serves GET /healthz/processor (decision 3); empty turns it off.
 	HealthSocket string
-	ChunkBudget  time.Duration
-	Faults       extproc.Faults
+	// PerRouteBodies declares the evaluator needs only the bodies the policies show; the node controller then streams per route.
+	PerRouteBodies bool
+	// NoSNINamedHost is extproc.Config's.
+	NoSNINamedHost bool
+	ChunkBudget    time.Duration
+	Faults         extproc.Faults
 	// Remove is extproc.Config.Remove; only test programs set it.
-	Remove       func() renumber.Filter
+	Remove func() renumber.Filter
+	// Capture and Exporter are extproc.Config's; nil Capture records nothing.
+	Capture  *atomic.Pointer[capture.Policy]
+	Exporter capture.Exporter
+	// CaptureWatch, when set, keeps Capture current from a file; Run starts it.
+	CaptureWatch *captureconfig.Watcher
 	RecordsFile  string // also append records here as JSON lines
 	OTLPEndpoint string
 	DebugAddr    string
@@ -71,9 +88,13 @@ func Flags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&c.Listen, "listen", "unix:///run/kubescape-sandbox/extproc.sock", "gRPC listen address: unix:///path or host:port")
 	fs.IntVar(&c.Faults.StallAfterChunks, "fault-stall-after-chunks", 0, "TEST ONLY: stop answering after N response chunks")
 	fs.IntVar(&c.Faults.EarlyEOSAfterEvents, "fault-early-eos-after-events", 0, "TEST ONLY: end the response after N SSE events with synthetic terminal events")
+	fs.DurationVar(&c.Faults.DelayRequestHeaders, "fault-delay-request-headers", 0, "TEST ONLY: wait this long before answering request headers")
 	fs.DurationVar(&c.ChunkBudget, "chunk-budget", extproc.DefaultChunkBudget, "watchdog and evaluator budget: end the response fail-closed if one chunk takes longer than this, and fail a request whose evaluator call does; 0 disables the watchdog")
 	fs.IntVar(&c.MaxEvaluatorCalls, "max-evaluator-calls", extproc.DefaultMaxEvaluatorCalls, "evaluator calls in flight, stuck ones included; past it a request is decided by the pod's fail posture")
+	fs.IntVar(&c.MaxPodRequests, "max-pod-requests", extproc.DefaultMaxPodRequests, "inference requests in flight per pod; past it the pod's new ones are shed with the provider's overload error; 0 is no limit")
+	fs.IntVar(&c.MaxNodeRequests, "max-node-requests", extproc.DefaultMaxNodeRequests, "inference requests in flight on the node; past it new ones are shed with the provider's overload error; 0 is no limit")
 	fs.DurationVar(&c.StaleAfter, "stale-after", extproc.DefaultStaleAfter, "a workload's policy this long without a source makes its decisions degraded")
+	fs.BoolVar(&c.NoSNINamedHost, "nosni-named-host", false, "on a TLS connection with no SNI, take a named Host as verified (Envoy sends it upstream as the SNI and checks the certificate against it); off, Host must be the destination IP")
 	fs.StringVar(&c.HealthSocket, "health-socket", DefaultHealthSocket, "where to serve GET /healthz/processor: unix:///path or host:port; empty disables")
 	fs.StringVar(&c.OTLPEndpoint, "otlp-endpoint", "", "OTLP/HTTP endpoint for transaction records (e.g. http://otel-collector:4318)")
 	fs.StringVar(&c.RecordsFile, "records", "", "also append transaction records as JSON lines to this file")
@@ -119,21 +140,33 @@ func Run(ctx context.Context, c Config) error {
 			return ok, err
 		})
 	}
+	if c.CaptureWatch != nil {
+		go c.CaptureWatch.Run(ctx)
+	}
 	var policies extproc.PolicySource
 	if c.Policies != nil {
 		policies = c.Policies
 		go c.Policies.Run(ctx)
+	}
+	if b := extproc.HeaderAnswerBudget(c.ChunkBudget); b > extproc.MessageTimeout {
+		return fmt.Errorf("app: -chunk-budget %v lets an answer to headers take %v, over Envoy's %v message_timeout", c.ChunkBudget, b, extproc.MessageTimeout)
 	}
 	srv := extproc.New(extproc.Config{
 		Policies:          policies,
 		Stale:             tracker,
 		Evaluator:         c.Evaluator,
 		MaxEvaluatorCalls: c.MaxEvaluatorCalls,
+		MaxPodRequests:    c.MaxPodRequests,
+		MaxNodeRequests:   c.MaxNodeRequests,
+		Providers:         c.Providers,
 		Conns:             c.Conns,
 		Lookup:            c.Lookup,
 		Faults:            c.Faults,
 		Remove:            c.Remove,
+		Capture:           c.Capture,
+		Exporter:          c.Exporter,
 		ChunkBudget:       c.ChunkBudget,
+		NoSNINamedHost:    c.NoSNINamedHost,
 		Log:               log,
 		Emit: func(r extproc.Record) {
 			log.Info("transaction", "record", r)
@@ -147,18 +180,24 @@ func Run(ctx context.Context, c Config) error {
 			}
 		},
 	})
-	runutil.ServeDebug(c.DebugAddr, func() any { return stats(srv, c.Evaluator) })
+	runutil.ServeDebug(c.DebugAddr, func() any {
+		s := stats(srv, c.Evaluator)
+		if c.CaptureWatch != nil {
+			s["captureConfig"] = c.CaptureWatch.Stats()
+		}
+		return s
+	})
 	if c.HealthSocket != "" {
 		hl, err := runutil.Listen(c.HealthSocket)
 		if err != nil {
 			return fmt.Errorf("app: health socket: %w", err)
 		}
-		hs := &http.Server{Handler: health(srv, c.Evaluator, c.Policies), ReadHeaderTimeout: 5 * time.Second}
+		hs := &http.Server{Handler: health(srv, c.Evaluator, c.Policies, c.PerRouteBodies), ReadHeaderTimeout: 5 * time.Second}
 		go func() { _ = hs.Serve(hl) }()
 		go func() { <-ctx.Done(); _ = hs.Close() }()
 	}
-	if c.Faults.StallAfterChunks > 0 || c.Faults.EarlyEOSAfterEvents > 0 {
-		log.Warn("fault injection enabled", "stall_after_chunks", c.Faults.StallAfterChunks, "early_eos_after_events", c.Faults.EarlyEOSAfterEvents)
+	if c.Faults != (extproc.Faults{}) {
+		log.Warn("fault injection enabled", "stall_after_chunks", c.Faults.StallAfterChunks, "early_eos_after_events", c.Faults.EarlyEOSAfterEvents, "delay_request_headers", c.Faults.DelayRequestHeaders)
 	}
 
 	lis, err := runutil.Listen(c.Listen)
@@ -186,8 +225,12 @@ func EvaluatorState(e plugin.Evaluator) string {
 
 // health serves GET /healthz/processor (decision 3): 503 until the policy
 // informers have synced once, then 200 with the evaluator state and the
-// counters the node controller reads.
-func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource) http.Handler {
+// counters the node controller reads. Shedding never fails it.
+func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource, perRoute bool) http.Handler {
+	bodies := "all"
+	if perRoute {
+		bodies = "per-route"
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz/processor", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "application/json")
@@ -200,6 +243,10 @@ func health(srv *extproc.Server, e plugin.Evaluator, p PolicySource) http.Handle
 			"evaluator":           EvaluatorState(e),
 			"degradedDecisions":   srv.DegradedDecisions(),
 			"stuckEvaluatorCalls": srv.StuckEvaluatorCalls(),
+			"overloaded":          srv.Overloaded(),
+			"nodeLimitSheds":      srv.NodeLimitSheds(),
+			"podLimitSheds":       srv.PodLimitSheds(),
+			"bodies":              bodies,
 		})
 	})
 	return mux
@@ -210,6 +257,6 @@ func stats(srv *extproc.Server, e plugin.Evaluator) map[string]any {
 	return map[string]any{
 		"active": srv.Active.Load(), "total": srv.Total.Load(),
 		"evaluator": EvaluatorState(e), "stuckEvaluatorCalls": srv.StuckEvaluatorCalls(),
-		"degradedDecisions": srv.DegradedDecisions(),
+		"degradedDecisions": srv.DegradedDecisions(), "nodeLimitSheds": srv.NodeLimitSheds(), "podLimitSheds": srv.PodLimitSheds(),
 	}
 }

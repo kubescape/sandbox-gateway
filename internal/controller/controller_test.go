@@ -6,18 +6,19 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
-	"reflect"
-	"sort"
-	"strings"
 	"testing"
 	"time"
 
+	matcherv3 "github.com/cncf/xds/go/xds/type/matcher/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	"github.com/kubescape/sandbox-gateway/internal/ca"
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
+	"github.com/kubescape/sandbox-gateway/pkg/capture"
 )
 
 type fakeView struct {
@@ -31,267 +32,154 @@ func (v *fakeView) Synced() bool                { return v.synced }
 func (v *fakeView) Changed() <-chan struct{}    { return v.changed }
 func (v *fakeView) Run(ctx context.Context)     { <-ctx.Done() }
 
-// fakeListeners keeps what was set. ack copies the current version to acked,
-// as an Envoy that accepted it would.
 type fakeListeners struct {
-	last    *listenerv3.Listener // the redirect listener
-	health  *listenerv3.Listener
-	sets    int
-	version int
-	acked   int
+	egress, health *listenerv3.Listener
+	routes         []*routev3.RouteConfiguration
+	sets, routeSet int
+	rejected       func([]*routev3.RouteConfiguration) bool
+	routeErr       error
 }
 
-func (f *fakeListeners) Set(ls ...*listenerv3.Listener) (bool, error) {
+func (f *fakeListeners) RoutesRejected(rs ...*routev3.RouteConfiguration) bool {
+	return f.rejected != nil && f.rejected(rs)
+}
+
+func (f *fakeListeners) SetRoutes(rs ...*routev3.RouteConfiguration) (bool, error) {
+	if f.routeErr != nil {
+		return false, f.routeErr
+	}
+	f.routes = rs
+	f.routeSet++
+	return true, nil
+}
+
+func (f *fakeListeners) SetListeners(ls ...*listenerv3.Listener) (bool, error) {
 	for _, l := range ls {
 		switch l.GetName() {
 		case xds.EgressListener:
-			f.last = l
+			f.egress = l
 		case xds.HealthListener:
 			f.health = l
 		}
 	}
 	f.sets++
-	f.version++
 	return true, nil
 }
 
-func (f *fakeListeners) Version() (string, string, string, string) {
-	v := func(n int) string {
-		if n == 0 {
-			return ""
-		}
-		return strings.Repeat("v", n)
+func sources(m *matcherv3.Matcher) map[string]bool {
+	out := map[string]bool{}
+	for k := range m.GetMatcherTree().GetExactMatchMap().GetMap() {
+		out[k] = true
 	}
-	return v(f.version), v(f.acked), "", ""
-}
-
-func (f *fakeListeners) ack() { f.acked = f.version }
-
-func (f *fakeListeners) chains() []string {
-	var out []string
-	for _, fc := range f.last.GetFilterChains() {
-		out = append(out, fc.GetName())
-	}
-	sort.Strings(out)
 	return out
 }
 
-// mapped lists the names the matcher sends source to a decrypt chain for.
-func (f *fakeListeners) mapped(source string) []string {
-	on, ok := f.last.GetFilterChainMatcher().GetMatcherTree().GetExactMatchMap().GetMap()[source]
-	if !ok {
-		return nil
-	}
-	var out []string
-	for name := range on.GetMatcher().GetMatcherTree().GetExactMatchMap().GetMap() {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
+func newController() (*Controller, *fakeView, *fakeListeners) {
+	v := &fakeView{synced: true, changed: make(chan struct{}, 1)}
+	out := &fakeListeners{}
+	return &Controller{View: v, XDS: out, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, v, out
 }
 
-type harness struct {
-	c       *Controller
-	view    *fakeView
-	out     *fakeListeners
-	active  map[string]int64
-	warming int64
-	fail    error
-	issuer  *ca.SelfSigned
-	// duringStats runs while the connection counts are read.
-	duringStats func()
-}
-
-func newHarness(t *testing.T, cap int) *harness {
-	t.Helper()
-	h := &harness{view: &fakeView{synced: true, changed: make(chan struct{}, 1)}, out: &fakeListeners{}, active: map[string]int64{}}
-	activity := &Activity{Stats: func(context.Context, string) (map[string]int64, error) {
-		if h.fail != nil {
-			return nil, h.fail
-		}
-		if h.duringStats != nil {
-			h.duringStats()
-		}
-		out := map[string]int64{"listener_manager.total_listeners_warming": h.warming}
-		for name, n := range h.active {
-			out["http."+xds.StatPrefix(name)+".downstream_cx_active"] = n
-		}
-		return out, nil
-	}}
-	authority := ca.NewAuthority(time.Hour, nil)
-	issuer, err := ca.NewSelfSigned(authority, nil, nil, 24*time.Hour)
-	if err != nil {
-		t.Fatal(err)
+func pod(name string, addrs ...string) nodeview.Pod {
+	p := nodeview.Pod{Namespace: "team", Name: name}
+	for _, a := range addrs {
+		p.Addrs = append(p.Addrs, netip.MustParseAddr(a))
 	}
-	if err := issuer.Issue(); err != nil {
-		t.Fatal(err)
-	}
-	h.issuer = issuer
-	h.c = &Controller{
-		View: h.view, Set: hostset.NewNodeSet(cap, activity.Busy), Authority: authority,
-		Listeners: h.out, Activity: activity, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
-	return h
-}
-
-func (h *harness) reconcile(t *testing.T) {
-	t.Helper()
-	if err := h.c.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func podOf(name, addr string, exact ...string) nodeview.Pod {
-	return nodeview.Pod{Namespace: "team", Name: name, Addrs: []netip.Addr{netip.MustParseAddr(addr)}, Exact: exact}
+	return p
 }
 
 func TestNothingIsBuiltBeforeTheViewSynced(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.synced = false
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com")}
-	h.reconcile(t)
-	if h.out.sets != 0 {
-		t.Fatal("a listener built from half a view would drop chains in use")
+	c, v, out := newController()
+	v.synced = false
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1")}
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	h.view.synced = true
-	h.reconcile(t)
-	if h.out.sets != 1 {
-		t.Fatal("once synced the listener is built")
+	if out.sets != 0 {
+		t.Fatal("a listener built from half a view would reset pods it does not know")
 	}
-}
-
-func TestTwoPodsSharingAnAddressSpaceAreDecryptedOnlyForTheirOwnNames(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.snap.Pods = []nodeview.Pod{
-		podOf("a", "10.0.0.1", "api.anthropic.com"),
-		podOf("b", "10.0.0.2", "api.openai.com"),
+	v.synced = true
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	h.reconcile(t)
-	if got, want := h.out.chains(), []string{"decrypt/api.anthropic.com", "decrypt/api.openai.com", "passthrough"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("chains = %v", got)
-	}
-	// The host set is node-wide; the match is per pod.
-	if got := h.out.mapped("10.0.0.1"); !reflect.DeepEqual(got, []string{"api.anthropic.com"}) {
-		t.Fatalf("pod a is decrypted for %v", got)
-	}
-	if got := h.out.mapped("10.0.0.2"); !reflect.DeepEqual(got, []string{"api.openai.com"}) {
-		t.Fatalf("pod b is decrypted for %v", got)
-	}
-	if got := h.c.Authority.Held(); len(got) != 2 {
-		t.Fatalf("a leaf is minted before its chain is served, held = %v", got)
+	if out.sets != 1 {
+		t.Fatal("once synced the listeners are built")
 	}
 }
 
-func TestPassthroughHostIsNotDecryptedEvenWhenAnotherPodsPolicyNamesIt(t *testing.T) {
-	h := newHarness(t, 8)
-	pinned := podOf("pinned", "10.0.0.1", "api.anthropic.com", "api.openai.com")
-	pinned.Passthrough = []string{"api.openai.com"}
-	h.view.snap.Pods = []nodeview.Pod{pinned, podOf("b", "10.0.0.2", "api.openai.com")}
-	h.reconcile(t)
-	if got := h.out.mapped("10.0.0.1"); !reflect.DeepEqual(got, []string{"api.anthropic.com"}) {
-		t.Fatalf("the pinned pod is decrypted for %v", got)
+func TestSelectedPodsReachTheRedirectListenerAndOnNodeSourcesTheHealthOne(t *testing.T) {
+	c, v, out := newController()
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1", "fd00::1"), pod("b", "10.0.0.2")}
+	v.snap.OnNode = []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.9")}
+	c.NodeAddrs = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("192.168.1.10")} }
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	if got := h.out.mapped("10.0.0.2"); !reflect.DeepEqual(got, []string{"api.openai.com"}) {
-		t.Fatalf("pod b is decrypted for %v", got)
+	if got := sources(out.egress.GetFilterChainMatcher()); len(got) != 3 || !got["10.0.0.1"] || !got["fd00::1"] || !got["10.0.0.2"] {
+		t.Fatalf("redirect sources = %v", got)
 	}
-}
-
-func TestABusyChainIsKeptAndAnIdleOneRemovedOnlyAfterEnvoyAccepted(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com", "api.openai.com")}
-	h.reconcile(t)
-	h.out.ack()
-
-	// The policy stops naming api.openai.com while a stream is on its chain.
-	h.active["api.openai.com"] = 1
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com")}
-	h.reconcile(t)
-	if got := h.out.mapped("10.0.0.1"); !reflect.DeepEqual(got, []string{"api.anthropic.com"}) {
-		t.Fatalf("new connections must stop being decrypted for it at once, got %v", got)
+	got := sources(out.health.GetFilterChainMatcher())
+	for _, want := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.9", "192.168.1.10", "127.0.0.1", "::1"} {
+		if !got[want] {
+			t.Errorf("%s is on the node and must reach the health listener", want)
+		}
 	}
-	if !contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("the chain carries a stream and must stay")
-	}
-	h.out.ack()
-	h.reconcile(t)
-	if !contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("still busy, still there")
-	}
-
-	// The stream ends, but Envoy has not accepted the latest listener yet.
-	h.active["api.openai.com"] = 0
-	h.reconcile(t)
-	if !contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("nothing is removed before Envoy accepted the listener that unmapped the name")
-	}
-	h.out.ack()
-	h.reconcile(t)
-	if contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("idle and unmapped: the chain goes")
-	}
-	if got := h.c.Authority.Held(); !reflect.DeepEqual(got, []string{"api.anthropic.com"}) {
-		t.Fatalf("the leaf of a removed name is dropped, held = %v", got)
+	if len(got) != 6 {
+		t.Fatalf("health sources = %v", got)
 	}
 }
 
-func TestWithEnvoyUnreachableNothingIsRemoved(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com", "api.openai.com")}
-	h.reconcile(t)
-	h.out.ack()
-	h.fail = errors.New("admin socket gone")
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com")}
-	for i := 0; i < 3; i++ {
-		h.reconcile(t)
-		h.out.ack()
+// l4Chain is the L4 chain the egress matcher gives a source.
+func l4Chain(t *testing.T, l *listenerv3.Listener, source string) string {
+	t.Helper()
+	on := l.GetFilterChainMatcher().GetMatcherTree().GetExactMatchMap().GetMap()[source]
+	plain := on.GetMatcher().GetOnNoMatch().GetMatcher()
+	v := &wrapperspb.StringValue{}
+	if err := plain.GetOnNoMatch().GetAction().GetTypedConfig().UnmarshalTo(v); err != nil {
+		t.Fatalf("%s: %v", source, err)
 	}
-	if !contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("with no reading every name is busy")
+	return v.GetValue()
+}
+
+func TestAPodsModePicksItsL4ChainAndAChangeTouchesOnlyTheMatcher(t *testing.T) {
+	c, v, out := newController()
+	c.Config = xds.Config{ListenerFilter: xds.ListenerFilterModule}
+	enforced := pod("b", "10.0.0.2", "fd00::2")
+	enforced.Enforce = true
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1"), enforced}
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for src, want := range map[string]string{"10.0.0.1": xds.L4AuditChain, "10.0.0.2": xds.L4EnforceChain, "fd00::2": xds.L4EnforceChain} {
+		if got := l4Chain(t, out.egress, src); got != want {
+			t.Errorf("%s: %s, want %s", src, got, want)
+		}
+	}
+	before := out.egress
+	v.snap.Pods[0].Enforce = true
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := l4Chain(t, out.egress, "10.0.0.1"); got != xds.L4EnforceChain {
+		t.Fatalf("after the policy change: %s", got)
+	}
+	strip := func(l *listenerv3.Listener) *listenerv3.Listener {
+		c := proto.Clone(l).(*listenerv3.Listener)
+		c.FilterChainMatcher = nil
+		return c
+	}
+	if !proto.Equal(strip(before), strip(out.egress)) {
+		t.Fatal("a mode change must touch only the matcher, or Envoy drains chains")
 	}
 }
 
-func TestCapHoldsWith300ExactHosts(t *testing.T) {
-	h := newHarness(t, 256)
-	var hosts []string
-	for i := 0; i < 300; i++ {
-		hosts = append(hosts, "h"+strings.Repeat("0", 3-len(itoa(i)))+itoa(i)+".example.com")
-	}
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", hosts...)}
-	h.reconcile(t)
-	if got := len(h.out.chains()); got != 257 { // 256 names and passthrough
-		t.Fatalf("%d chains", got)
-	}
-	if got := len(h.c.Authority.Held()); got != 256 {
-		t.Fatalf("%d leaves minted, the cap is 256", got)
-	}
-	if got := len(h.out.mapped("10.0.0.1")); got != 256 {
-		t.Fatalf("the pod is decrypted for %d names", got)
-	}
-	if c := h.c.Set.Counts(); c.OverCap != 44 {
-		t.Fatalf("counts = %+v", c)
-	}
-}
-
-func TestNoIntermediateMeansNoDecryptChains(t *testing.T) {
-	h := newHarness(t, 8)
-	h.c.Authority = ca.NewAuthority(time.Hour, nil) // nothing issued yet
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com")}
-	h.reconcile(t)
-	if got := h.out.chains(); !reflect.DeepEqual(got, []string{"passthrough"}) {
-		t.Fatalf("chains = %v: without a certificate everything passes through", got)
-	}
-}
-
-func TestRunReactsToAChangeAndToANewIntermediate(t *testing.T) {
-	h := newHarness(t, 8)
-	kicked := make(chan struct{}, 4)
-	h.c.KickSecrets = func() { kicked <- struct{}{} }
-	h.c.Every, h.c.Settle = time.Hour, time.Millisecond
+func TestRunReactsToAChangeAndToAKick(t *testing.T) {
+	c, v, _ := newController()
+	c.Every, c.Settle = time.Hour, time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
-	go func() { h.c.Run(ctx); close(done) }()
-
+	go func() { c.Run(ctx); close(done) }()
 	wait := func(what string, cond func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
@@ -302,189 +190,192 @@ func TestRunReactsToAChangeAndToANewIntermediate(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	wait("the first reconcile", func() bool { return h.c.Reconciles.Load() >= 1 })
-	n := h.c.Reconciles.Load()
-	h.c.Kick()
-	wait("a reconcile after Kick", func() bool { return h.c.Reconciles.Load() > n })
-	n = h.c.Reconciles.Load()
-	h.view.changed <- struct{}{}
-	wait("a reconcile after a view change", func() bool { return h.c.Reconciles.Load() > n })
-
-	if err := h.issuer.Issue(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-kicked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a new intermediate must push the re-minted leaves")
-	}
+	wait("the first reconcile", func() bool { return c.Reconciles.Load() >= 1 })
+	n := c.Reconciles.Load()
+	c.Kick()
+	wait("a reconcile after Kick", func() bool { return c.Reconciles.Load() > n })
+	n = c.Reconciles.Load()
+	v.changed <- struct{}{}
+	wait("a reconcile after a view change", func() bool { return c.Reconciles.Load() > n })
 	cancel()
 	<-done
 }
 
-func contains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
+// streamedRoutes counts the TLS chain's routes that stream bodies.
+func streamedRoutes(f *fakeListeners) (streamed, total int) {
+	for _, r := range f.routes[0].GetVirtualHosts()[0].GetRoutes() {
+		total++
+		if len(r.GetRequestHeadersToAdd()) > 0 {
+			streamed++
 		}
 	}
-	return false
+	return streamed, total
 }
 
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	var b []byte
-	for ; i > 0; i /= 10 {
-		b = append([]byte{byte('0' + i%10)}, b...)
-	}
-	return string(b)
-}
-
-func TestHealthListenerTakesOnNodeSourcesOnly(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.snap.OnNode = []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.9")}
-	h.c.NodeAddrs = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("192.168.1.10")} }
-	h.reconcile(t)
-	if h.out.health == nil {
-		t.Fatal("no health listener was set")
-	}
-	sources := h.out.health.GetFilterChainMatcher().GetMatcherTree().GetExactMatchMap().GetMap()
-	for _, want := range []string{"10.0.0.1", "10.0.0.9", "192.168.1.10", "127.0.0.1"} {
-		if _, ok := sources[want]; !ok {
-			t.Errorf("%s is on the node and must reach the health listener", want)
+func TestRoutesFollowTheCaptureConfigAndThePolicies(t *testing.T) {
+	c, v, out := newController()
+	var cfg *capture.Config
+	c.Capture = func() *capture.Config { return cfg }
+	reconcile := func() {
+		t.Helper()
+		if err := c.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if len(sources) != 4 {
-		t.Fatalf("sources = %d, want exactly the four on-node addresses", len(sources))
+	reconcile()
+	if s, n := streamedRoutes(out); s != 1 || n != 1 {
+		t.Fatalf("with no capture config every request streams: %d of %d routes", s, n)
 	}
-	if h.out.health.GetFilterChainMatcher().GetOnNoMatch() != nil {
-		t.Fatal("a source that is not on the node must get no chain")
+	cfg = &capture.Config{DefaultLevel: capture.LevelHeaders}
+	reconcile()
+	if s, n := streamedRoutes(out); s != 1 || n != 2 {
+		t.Fatalf("headers by default: %d of %d routes stream, want only the unusual-authority one", s, n)
 	}
-}
-
-// Finding: the counts that let a retired chain go must be read after Envoy
-// acknowledged the listener that unmapped it. An ACK that lands while the
-// counts are being read is not enough: those counts may predate it.
-func TestAnAckDuringTheSampleDoesNotLetAChainGo(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com", "api.openai.com")}
-	h.reconcile(t)
-	h.out.ack()
-	// The policy drops api.openai.com: it is retired, the listener unmapping
-	// it goes out, and Envoy has not acknowledged it yet.
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com")}
-	h.reconcile(t)
-	// The counts read zero, and the ACK arrives while they are being read.
-	h.duringStats = h.out.ack
-	h.reconcile(t)
-	h.duringStats = nil
-	if !contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("the chain went on counts that may predate the ACK")
+	v.snap.HTTP = []v1alpha1.HTTPSection{{Rules: []v1alpha1.HTTPRule{{Name: "m", Action: v1alpha1.ActionDeny,
+		Target: v1alpha1.HTTPTarget{LLM: &v1alpha1.HTTPLLMTarget{Model: []string{"x"}}}}}}}
+	reconcile()
+	if s, n := streamedRoutes(out); s != 1 || n != 1 {
+		t.Fatalf("a model rule with no host streams every request: %d of %d routes", s, n)
 	}
-	// The fake bumps the version on every Set; Envoy accepts that one too.
-	// The next run reads the counts after the ACK: now it may go.
-	h.out.ack()
-	h.reconcile(t)
-	if contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("acknowledged before the counts were read, and idle: the chain goes")
+	// Negative control: a provider rule needs no body.
+	v.snap.HTTP[0].Rules[0].Target.LLM = &v1alpha1.HTTPLLMTarget{Provider: []string{"openai"}}
+	reconcile()
+	if s, n := streamedRoutes(out); s != 1 || n != 2 {
+		t.Fatalf("a provider rule: %d of %d routes stream", s, n)
 	}
 }
 
-func TestAWarmingListenerHoldsTheSweep(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com", "api.openai.com")}
-	h.reconcile(t)
-	h.out.ack()
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com")}
-	h.reconcile(t)
-	h.out.ack()
-	h.warming = 1 // acknowledged, but Envoy has not put it in force
-	h.reconcile(t)
-	h.out.ack()
-	if !contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("nothing goes while a listener update is warming")
-	}
-	h.warming = 0
-	h.reconcile(t)
-	if contains(h.out.chains(), "decrypt/api.openai.com") {
-		t.Fatal("settled, acknowledged and idle: the chain goes")
-	}
-}
-
-// Finding: a node controller that restarts while Envoy keeps running must
-// publish the chains Envoy already holds, so the streams on them survive.
-func TestARestartKeepsTheChainsEnvoyHolds(t *testing.T) {
-	h := newHarness(t, 8)
-	h.c.Set.Apply(hostset.Wanted{}) // a fresh process: nothing learned yet
-	h.active["myres.openai.azure.com"] = 1
-	h.active["gone.example.com"] = 1
-	h.c.Installed = func(context.Context) ([]string, error) {
-		return []string{"decrypt/api.anthropic.com", "decrypt/myres.openai.azure.com", "decrypt/gone.example.com", "passthrough"}, nil
-	}
-	pod := podOf("a", "10.0.0.1", "api.anthropic.com")
-	pod.Patterns = []string{"*.openai.azure.com"}
-	h.view.snap.Pods = []nodeview.Pod{pod}
-	h.reconcile(t)
-	for _, want := range []string{"decrypt/api.anthropic.com", "decrypt/myres.openai.azure.com", "decrypt/gone.example.com"} {
-		if !contains(h.out.chains(), want) {
-			t.Fatalf("the first listener after a restart lacks %s: %v", want, h.out.chains())
+func TestRunCoalescesABurstOfChanges(t *testing.T) {
+	c, v, out := newController()
+	c.Every, c.Settle = time.Hour, 300*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	waitReconciles := func(n int64) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for c.Reconciles.Load() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for reconcile %d", n)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	// The learned name is still decrypted for the pod whose pattern covers it;
-	// the name nobody wants is mapped to no pod.
-	if got := h.out.mapped("10.0.0.1"); strings.Join(got, ",") != "api.anthropic.com,myres.openai.azure.com" {
-		t.Fatalf("pod a is decrypted for %v", got)
+	waitReconciles(1)
+	// A capture config change and a policy change inside one settle window.
+	c.Kick()
+	v.changed <- struct{}{}
+	c.Kick()
+	waitReconciles(2)
+	time.Sleep(600 * time.Millisecond)
+	if got := c.Reconciles.Load(); got != 2 {
+		t.Fatalf("%d reconciles for one burst, want 2 (the first and one for the burst)", got)
 	}
-	// It leaves through the normal retirement once idle.
-	h.out.ack()
-	h.active["gone.example.com"] = 0
-	h.reconcile(t)
-	h.out.ack()
-	h.reconcile(t)
-	if contains(h.out.chains(), "decrypt/gone.example.com") {
-		t.Fatal("an idle adopted chain goes after the sweep")
-	}
-}
-
-func TestNothingIsPublishedUntilEnvoysChainsAreKnown(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com")}
-	down := errors.New("admin socket not there yet")
-	h.c.Installed = func(context.Context) ([]string, error) { return nil, down }
-	h.reconcile(t)
-	if h.out.sets != 0 {
-		t.Fatal("a listener published blind could drop chains Envoy holds")
-	}
-	h.c.Installed = func(context.Context) ([]string, error) { return nil, nil }
-	h.reconcile(t)
-	if h.out.sets != 1 {
-		t.Fatal("once Envoy answers, the listener is published")
-	}
-	// Adoption happens once.
-	h.c.Installed = func(context.Context) ([]string, error) { return nil, down }
-	h.reconcile(t)
-	if h.out.sets != 2 {
-		t.Fatal("after adoption, Envoy's admin is not needed to publish")
+	// Negative control: changes further apart than the window are built apart.
+	c.Kick()
+	waitReconciles(3)
+	c.Kick()
+	waitReconciles(4)
+	if out.routeSet != 4 {
+		t.Fatalf("routes set %d times, want 4", out.routeSet)
 	}
 }
 
-func TestPublishedIsCalledOnceTheFirstListenerIsOut(t *testing.T) {
-	h := newHarness(t, 8)
-	h.view.snap.Pods = []nodeview.Pod{podOf("a", "10.0.0.1", "api.anthropic.com")}
-	calls := 0
-	h.c.Published = func() { calls++ }
-	down := errors.New("admin socket not there yet")
-	h.c.Installed = func(context.Context) ([]string, error) { return nil, down }
-	h.reconcile(t)
-	if calls != 0 {
-		t.Fatal("the set is not known until Envoy's chains are adopted")
+func TestARefusedRouteSetIsReplacedByOneThatStreamsEverything(t *testing.T) {
+	c, _, out := newController()
+	c.Capture = func() *capture.Config { return &capture.Config{DefaultLevel: capture.LevelHeaders} }
+	refused := func(rs []*routev3.RouteConfiguration) bool { return len(rs[0].GetVirtualHosts()[0].GetRoutes()) > 1 }
+	out.rejected = refused
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	h.c.Installed = func(context.Context) ([]string, error) { return nil, nil }
-	h.reconcile(t)
-	h.reconcile(t)
-	if calls != 1 {
-		t.Fatalf("published called %d times", calls)
+	if s, n := streamedRoutes(out); s != 1 || n != 1 || c.RouteFallbacks.Load() != 1 {
+		t.Fatalf("%d of %d routes stream, %d fallbacks; want the one stream-all route", s, n, c.RouteFallbacks.Load())
+	}
+	// Negative control: routes Envoy accepted are used as built.
+	out.rejected = func([]*routev3.RouteConfiguration) bool { return false }
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, n := streamedRoutes(out); n != 2 {
+		t.Fatalf("%d routes, want the two built", n)
+	}
+}
+
+func TestARouteFailureDoesNotHoldBackTheListeners(t *testing.T) {
+	c, v, out := newController()
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1")}
+	out.routeErr = errors.New("push failed")
+	if err := c.Reconcile(context.Background()); err == nil {
+		t.Fatal("a route failure was not reported")
+	}
+	if out.sets != 1 || !sources(out.egress.GetFilterChainMatcher())["10.0.0.1"] {
+		t.Fatalf("listeners set %d times; a route failure must not hold them back", out.sets)
+	}
+	// Negative control: with routes failing nothing counts as a completed reconcile.
+	if c.Reconciles.Load() != 0 {
+		t.Fatalf("reconciles = %d", c.Reconciles.Load())
+	}
+}
+
+func TestBodiesFollowTheProcessor(t *testing.T) {
+	answers := make(chan string, 4)
+	changed := make(chan struct{}, 4)
+	b := &Bodies{Every: time.Millisecond, Changed: func() { changed <- struct{}{} },
+		Probe: func(context.Context) string {
+			select {
+			case a := <-answers:
+				return a
+			default:
+				return ""
+			}
+		}}
+	if b.PerRoute() {
+		t.Fatal("per route before the processor said so")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.Run(ctx)
+	answers <- BodiesPerRoute
+	<-changed
+	if !b.PerRoute() {
+		t.Fatal("the processor said per-route")
+	}
+	// No answer (a processor restart) keeps the last one.
+	time.Sleep(20 * time.Millisecond)
+	if !b.PerRoute() {
+		t.Fatal("no answer dropped per-route")
+	}
+	// Negative control: a processor that needs every body streams everything again.
+	answers <- "all"
+	<-changed
+	if b.PerRoute() {
+		t.Fatal("still per route after the processor said all")
+	}
+}
+
+func TestNoSNIDestinationsReachTheRedirectListener(t *testing.T) {
+	c, v, out := newController()
+	c.Config = xds.Config{ListenerFilter: xds.ListenerFilterModule, NoSNI: true}
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1")}
+	dsts := []netip.AddrPort{netip.MustParseAddrPort("172.30.0.30:443")}
+	c.NoSNI = func() []netip.AddrPort { return dsts }
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, fc := range out.egress.GetFilterChains() {
+		names = append(names, fc.GetName())
+	}
+	if len(names) != 6 || names[5] != "nosni-ip-172-30-0-30-p443" {
+		t.Fatalf("chains = %v", names)
+	}
+	// A released destination leaves with the next reconcile.
+	dsts = nil
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(out.egress.GetFilterChains()); n != 5 {
+		t.Fatalf("%d chains after the release", n)
 	}
 }

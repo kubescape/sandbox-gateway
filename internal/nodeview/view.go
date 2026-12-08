@@ -1,15 +1,13 @@
 // Package nodeview is the node controller's view of the cluster: the pods
-// scheduled on this node and, for each, what the policy objects that select
-// it ask the gateway to decrypt.
-//
-// The view is per pod on purpose. The host set is node-wide, but a pod is
-// decrypted only for the hosts its own policy names, so every list here
-// belongs to one pod.
+// scheduled on this node, and which of them a policy object with an http
+// section selects. Only those reach the redirect listener. The http sections
+// of those objects decide which routes stream bodies to the processor.
 package nodeview
 
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"sort"
 
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -17,8 +15,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-
-	"github.com/kubescape/sandbox-gateway/internal/hostset"
 )
 
 // Pod is one pod on the node that at least one policy object with an http
@@ -28,10 +24,8 @@ type Pod struct {
 	// Addrs are the pod's own addresses. Envoy sees them as the source of the
 	// pod's redirected connections.
 	Addrs []netip.Addr
-	// The decrypt lists of every object that applies to the pod, merged:
-	// exact hosts and patterns are unions, and so is passthrough, which wins
-	// over both.
-	Exact, Patterns, Passthrough []string
+	// Enforce is true when a policy selecting the pod is in enforce mode, or has an enforce-mode deny rule.
+	Enforce bool
 }
 
 // Snapshot is the node at one moment. Slices are sorted, so two snapshots of
@@ -42,17 +36,8 @@ type Snapshot struct {
 	// OnNode holds the address of every pod on the node, selected or not.
 	// Pods on the host network are left out: they use the node's address.
 	OnNode []netip.Addr
-}
-
-// Wanted is the union of what the node's pods ask for, for the host set.
-func (s Snapshot) Wanted() hostset.Wanted {
-	var w hostset.Wanted
-	for _, p := range s.Pods {
-		w.Exact = append(w.Exact, p.Exact...)
-		w.Patterns = append(w.Patterns, p.Patterns...)
-	}
-	w.Exact, w.Patterns = uniq(w.Exact), uniq(w.Patterns)
-	return w
+	// HTTP holds the http sections of policies selecting one of Pods, by namespace and name.
+	HTTP []v1alpha1.HTTPSection
 }
 
 // Source gives the current snapshot. Implementations are safe for
@@ -83,10 +68,12 @@ type podInfo struct {
 // policy is the part of a policy object the view reads.
 type policy struct {
 	namespace string // empty for a cluster policy
+	name      string
 	cluster   bool
+	enforce   bool
+	http      v1alpha1.HTTPSection
 	pods      labels.Selector
 	spaces    labels.Selector // cluster policies only
-	decrypt   v1alpha1.HTTPDecrypt
 }
 
 func readPod(u *unstructured.Unstructured) podInfo {
@@ -117,14 +104,14 @@ func readPod(u *unstructured.Unstructured) podInfo {
 	return p
 }
 
-// readPolicy returns the object's selectors and decrypt lists. ok is false
+// readPolicy returns the object's selectors. ok is false
 // for an object that applies to nothing: no http section, mode "off", or a
 // selector that does not parse.
 func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 	var spec v1alpha1.PolicySpec
 	var podSel metav1.LabelSelector
 	var nsSel *metav1.LabelSelector
-	p := policy{namespace: u.GetNamespace()}
+	p := policy{namespace: u.GetNamespace(), name: u.GetName()}
 	switch u.GetKind() {
 	case "SandboxPolicy":
 		var obj v1alpha1.SandboxPolicy
@@ -149,6 +136,10 @@ func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 	if spec.HTTP == nil || spec.Mode == "off" {
 		return policy{}, false
 	}
+	p.http = *spec.HTTP
+	p.enforce = spec.Mode == v1alpha1.ModeEnforce || slices.ContainsFunc(p.http.Rules, func(r v1alpha1.HTTPRule) bool {
+		return r.Mode == v1alpha1.RuleEnforce && r.Action == v1alpha1.ActionDeny
+	})
 	var err error
 	if p.pods, err = metav1.LabelSelectorAsSelector(&podSel); err != nil {
 		return policy{}, false
@@ -157,9 +148,6 @@ func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 		if p.spaces, err = metav1.LabelSelectorAsSelector(nsSel); err != nil {
 			return policy{}, false
 		}
-	}
-	if spec.HTTP.Decrypt != nil {
-		p.decrypt = *spec.HTTP.Decrypt
 	}
 	return p, true
 }
@@ -178,8 +166,8 @@ func (p policy) selects(pod podInfo, namespaceLabels map[string]map[string]strin
 
 // build makes the snapshot for node from the objects given. A pod is left
 // out when it is on another node, has finished or has no address yet. A pod
-// on the host network is never matched for decryption: its connections carry
-// the node's address, which every other host process shares.
+// on the host network never reaches the listener: its connections carry the
+// node's address, which every other host process shares.
 func build(node string, pods, namespaces, policies []*unstructured.Unstructured) Snapshot {
 	nsLabels := map[string]map[string]string{}
 	for _, n := range namespaces {
@@ -195,6 +183,14 @@ func build(node string, pods, namespaces, policies []*unstructured.Unstructured)
 			applying = append(applying, p)
 		}
 	}
+	sort.Slice(applying, func(i, j int) bool {
+		a, b := applying[i], applying[j]
+		if a.namespace != b.namespace {
+			return a.namespace < b.namespace
+		}
+		return a.name < b.name
+	})
+	used := make([]bool, len(applying))
 	var snap Snapshot
 	onNode := map[netip.Addr]bool{}
 	for _, u := range pods {
@@ -205,21 +201,17 @@ func build(node string, pods, namespaces, policies []*unstructured.Unstructured)
 		for _, a := range pod.addrs {
 			onNode[a] = true
 		}
-		out := Pod{Namespace: pod.namespace, Name: pod.name, Addrs: pod.addrs}
-		selected := false
-		for _, p := range applying {
-			if !p.selects(pod, nsLabels) {
-				continue
+		selected, enforce := false, false
+		for i, p := range applying {
+			if p.selects(pod, nsLabels) {
+				selected, used[i] = true, true
+				enforce = enforce || p.enforce
 			}
-			selected = true
-			out.Exact = append(out.Exact, p.decrypt.ExactHosts...)
-			out.Patterns = append(out.Patterns, p.decrypt.HostPatterns...)
-			out.Passthrough = append(out.Passthrough, p.decrypt.Passthrough...)
 		}
 		if !selected {
 			continue
 		}
-		out.Exact, out.Patterns, out.Passthrough = uniq(out.Exact), uniq(out.Patterns), uniq(out.Passthrough)
+		out := Pod{Namespace: pod.namespace, Name: pod.name, Addrs: pod.addrs, Enforce: enforce}
 		sort.Slice(out.Addrs, func(i, j int) bool { return out.Addrs[i].Less(out.Addrs[j]) })
 		snap.Pods = append(snap.Pods, out)
 	}
@@ -233,20 +225,11 @@ func build(node string, pods, namespaces, policies []*unstructured.Unstructured)
 	for a := range onNode {
 		snap.OnNode = append(snap.OnNode, a)
 	}
-	sort.Slice(snap.OnNode, func(i, j int) bool { return snap.OnNode[i].Less(snap.OnNode[j]) })
-	return snap
-}
-
-func uniq(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	sort.Strings(in)
-	out := in[:1]
-	for _, s := range in[1:] {
-		if s != out[len(out)-1] {
-			out = append(out, s)
+	for i, p := range applying {
+		if used[i] {
+			snap.HTTP = append(snap.HTTP, p.http)
 		}
 	}
-	return out
+	sort.Slice(snap.OnNode, func(i, j int) bool { return snap.OnNode[i].Less(snap.OnNode[j]) })
+	return snap
 }

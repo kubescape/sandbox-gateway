@@ -13,14 +13,21 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 )
 
 // ErrNoIntermediate is returned while the node has no intermediate to sign
 // with.
 var ErrNoIntermediate = errors.New("ca: no intermediate certificate yet")
+
+// ErrIntermediateExpired is returned once the intermediate has no time left;
+// no leaf is minted or handed out until a new one is installed.
+var ErrIntermediateExpired = errors.New("ca: the intermediate certificate has expired")
 
 // Authority holds the node's intermediate CA and the leaves signed with it.
 //
@@ -95,7 +102,11 @@ func (a *Authority) Leaf(name string) (Leaf, error) {
 		return Leaf{}, ErrNoIntermediate
 	}
 	now := a.now()
-	if l, ok := a.leaves[name]; ok && now.Before(l.NotAfter.Add(-a.leafTTL/2)) {
+	if !now.Before(a.inter.NotAfter) {
+		return Leaf{}, ErrIntermediateExpired
+	}
+	// A leaf capped at the intermediate's expiry cannot be bettered: keep it.
+	if l, ok := a.leaves[name]; ok && (now.Before(l.NotAfter.Add(-a.leafTTL/2)) || !l.NotAfter.Before(a.inter.NotAfter)) {
 		return l, nil
 	}
 	l, err := a.mint(name, now)
@@ -140,11 +151,18 @@ func (a *Authority) mint(name string, now time.Time) (Leaf, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: name},
-		DNSNames:     []string{name},
 		NotBefore:    now.Add(-5 * time.Minute),
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	// Clients check an IP literal against an IP SAN, never a DNS one; a no-SNI name stands for its destination's IP.
+	if ip := net.ParseIP(name); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else if dst, ok := nosni.Parse(name); ok {
+		tmpl.IPAddresses = []net.IP{dst.Addr().AsSlice()}
+	} else {
+		tmpl.DNSNames = []string{name}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, a.inter, key.Public(), a.key)
 	if err != nil {
@@ -193,9 +211,9 @@ func (a *Authority) State() State {
 	return s
 }
 
-// SelfSigned stands in for the operator until it issues node intermediates:
-// it holds a root and signs this node's intermediate itself. The root is
-// created in memory unless one is given.
+// SelfSigned stands in for the operator in test stacks: it holds a root and
+// signs this node's intermediate itself. The root is created in memory unless
+// one is given.
 type SelfSigned struct {
 	authority *Authority
 	root      *x509.Certificate
