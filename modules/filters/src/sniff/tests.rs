@@ -723,7 +723,13 @@ fn uses_chain(dst: (&'static str, u32), body_dst: &str, name: &'static str) {
         .with(eq(true))
         .times(1)
         .return_const(());
-    s.on_http_callout_done(&mut g, 7, CalloutResult::Success, status("200"), answer(name));
+    s.on_http_callout_done(
+        &mut g,
+        7,
+        CalloutResult::Success,
+        status("200"),
+        answer(name),
+    );
     let mut h = MockEnvoyListenerFilter::new();
     no_sni_hello(&mut h, Some(dst));
     h.expect_set_requested_server_name()
