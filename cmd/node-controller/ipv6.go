@@ -6,8 +6,7 @@ import (
 	"time"
 )
 
-// ipv6Support reports whether the kernel has IPv6 sockets, which Envoy on the same node needs to bind [::].
-// Only EAFNOSUPPORT and EPROTONOSUPPORT mean it has none; any other error is retried, then returned.
+// ipv6Support reports IPv6 sockets; only EAFNOSUPPORT/EPROTONOSUPPORT mean none, other errors are retried then returned.
 func ipv6Support(open func() error, tries int, wait time.Duration) (bool, error) {
 	var err error
 	for i := range tries {
