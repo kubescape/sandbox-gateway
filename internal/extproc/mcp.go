@@ -30,13 +30,24 @@ type mcpState struct {
 	headers    bool // an MCP header was sent
 	version    string
 	hasSession bool
+	method     string // the Mcp-Method header
+	encoded    bool   // the request body has a Content-Encoding the scanner cannot read
+	sawBody    bool
 	body       jsonrpc.Scanner
 	rec        *MCPRecord
 }
 
 func (m *mcpState) headersSeen(h map[string]string) {
-	m.version, m.hasSession = h["mcp-protocol-version"], h["mcp-session-id"] != ""
-	m.headers = m.version != "" || m.hasSession || h["mcp-method"] != ""
+	m.version, m.hasSession, m.method = h["mcp-protocol-version"], h["mcp-session-id"] != "", h["mcp-method"]
+	m.headers = m.version != "" || m.hasSession || m.method != ""
+	ce := strings.ToLower(strings.TrimSpace(h["content-encoding"]))
+	m.encoded = ce != "" && ce != "identity"
+}
+
+// write feeds a request body chunk to the scanner.
+func (m *mcpState) write(chunk []byte) {
+	m.sawBody = m.sawBody || len(chunk) > 0
+	_, _ = m.body.Write(chunk)
 }
 
 // request is the request as the evaluator sees it, nil when it is not in
@@ -51,9 +62,32 @@ func (m *mcpState) request() *plugin.MCPRequest {
 		r.Batch, r.Truncated = msg.Batch, msg.Truncated
 		for _, c := range msg.Calls {
 			r.Calls = append(r.Calls, plugin.MCPCall{Method: c.Method, ID: c.ID, Tool: c.Name, Unreadable: c.Unreadable})
+			r.Unreadable = r.Unreadable || c.Unreadable
 		}
 	}
+	// A body not read in full, or a method header it contradicts, hides what the server will run.
+	if m.sawBody && (m.encoded || !msg.Complete || !msg.IsJSONRPC()) {
+		r.Unreadable = true
+	}
+	if m.method != "" && !methodsAre(r.Calls, m.method) {
+		r.Unreadable = true
+	}
 	return r
+}
+
+// methodsAre reports whether calls hold a method and every method is want.
+func methodsAre(calls []plugin.MCPCall, want string) bool {
+	n := 0
+	for _, c := range calls {
+		if c.Method == "" {
+			continue
+		}
+		if c.Method != want {
+			return false
+		}
+		n++
+	}
+	return n > 0
 }
 
 // record returns the record's MCP part, creating it from the request on the

@@ -69,9 +69,40 @@ func TestMCPHeadersWithOtherBody(t *testing.T) {
 	sendMCPHeaders(t, st, "mcp-protocol-version", "2025-06-18")
 	sendBody(t, st, `[{"a":1},{"b":2}]`, true)
 	recv(t, st)
-	want := &plugin.MCPRequest{ProtocolVersion: "2025-06-18"}
+	want := &plugin.MCPRequest{ProtocolVersion: "2025-06-18", Unreadable: true}
 	if got := h.eval.lastRequest().MCP; !reflect.DeepEqual(got, want) {
 		t.Fatalf("MCP = %+v", got)
+	}
+}
+
+// Under MCP headers, a body the processor cannot read in full, or a method
+// header the body does not match, is marked Unreadable; a readable one is not.
+func TestMCPUnreadableBodies(t *testing.T) {
+	utf16 := string([]byte{0xff, 0xfe, '{', 0, '"', 0})
+	for _, tc := range []struct {
+		name       string
+		headers    []string
+		body       string
+		unreadable bool
+	}{
+		{"readable", []string{"mcp-method", "tools/call"}, mcpCall, false},
+		{"compressed", []string{"content-encoding", "gzip"}, mcpCall, true},
+		{"cut short", nil, mcpCall[:40], true},
+		{"batch cut after a call", nil, `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc"`, true},
+		{"unreadable call", nil, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"` + strings.Repeat("x", 300) + `"}}`, true},
+		{"utf-16", nil, utf16, true},
+		{"method header differs", []string{"mcp-method", "tools/list"}, mcpCall, true},
+		{"method header, no body method", []string{"mcp-method", "tools/call"}, `{"jsonrpc":"2.0","id":1,"result":{}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, h := start(t, Config{Evaluator: allowAll()})
+			sendMCPHeaders(t, st, append([]string{"mcp-protocol-version", "2026-07-28"}, tc.headers...)...)
+			sendBody(t, st, tc.body, true)
+			recv(t, st)
+			if got := h.eval.lastRequest().MCP; got == nil || got.Unreadable != tc.unreadable {
+				t.Fatalf("MCP = %+v", got)
+			}
+		})
 	}
 }
 
@@ -95,7 +126,7 @@ func TestMCPStreamOpenHasNoCalls(t *testing.T) {
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: true,
 			Headers: hdrs(":method", "GET", ":path", "/mcp", ":authority", "mcp.example.com", "mcp-protocol-version", "2025-06-18")}}}))
 	recv(t, st)
-	if got := h.eval.lastRequest().MCP; got == nil || len(got.Calls) != 0 || got.ProtocolVersion != "2025-06-18" {
+	if got := h.eval.lastRequest().MCP; got == nil || len(got.Calls) != 0 || got.ProtocolVersion != "2025-06-18" || got.Unreadable {
 		t.Fatalf("MCP = %+v", got)
 	}
 }

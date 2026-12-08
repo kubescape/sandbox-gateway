@@ -17,6 +17,8 @@ type MCPRequest struct {
 	Batch bool
 	// Truncated is set when the body held more messages than were read.
 	Truncated bool
+	// Unreadable is set when the body or a call was not read in full, or Mcp-Method contradicts the body.
+	Unreadable bool
 }
 
 // MCPCall is one JSON-RPC message of an MCP request.

@@ -638,7 +638,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if eos {
 			t.reqEOSAt = time.Now()
 		}
-		_, _ = t.mcp.body.Write(chunk)
+		t.mcp.write(chunk)
 		if t.eval == nil || t.eval.decided {
 			return bodyResponse(chunk, eos), nil
 		}
