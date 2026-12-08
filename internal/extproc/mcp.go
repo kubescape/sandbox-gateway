@@ -1,6 +1,7 @@
 package extproc
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/kubescape/sandbox-gateway/internal/sse"
@@ -27,24 +28,21 @@ type MCPRecord struct {
 // mcpState follows one transaction's MCP shape: its headers, the JSON-RPC
 // body read as it streams, and the messages of an event-stream response.
 type mcpState struct {
-	headers    bool // an MCP header was sent
 	version    string
 	hasSession bool
 	method     string // the Mcp-Method header
 	encoded    bool   // the request body has a Content-Encoding the scanner cannot read
 	sawBody    bool
-	unsent     bool // the request has a body this route does not send
 	body       jsonrpc.Scanner
 	classified bool               // classify has run; req is the request's class from then on
 	req        *plugin.MCPRequest // what Evaluate got: nil for a model request
 	rec        *MCPRecord
+	recDone    bool // rec is final, nil included
 }
 
 func (m *mcpState) headersSeen(h map[string]string) {
 	m.version, m.hasSession, m.method = h["mcp-protocol-version"], h["mcp-session-id"] != "", h["mcp-method"]
-	m.headers = m.version != "" || m.hasSession || m.method != ""
-	ce := strings.ToLower(strings.TrimSpace(h["content-encoding"]))
-	m.encoded = ce != "" && ce != "identity"
+	m.encoded = encodedBody(http.Header{"Content-Encoding": {h["content-encoding"]}})
 }
 
 // write feeds a request body chunk to the scanner.
@@ -54,22 +52,24 @@ func (m *mcpState) write(chunk []byte) {
 }
 
 // request is the request as the evaluator sees it, nil when it is not in
-// MCP's shape: no MCP header and no JSON-RPC 2.0 body.
-func (m *mcpState) request() *plugin.MCPRequest {
+// MCP's shape: no MCP header and no JSON-RPC 2.0 body. unsent: the route did not send the body.
+func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
 	msg := m.body.Message()
-	if !m.headers && !msg.IsJSONRPC() {
+	rpc := msg.IsJSONRPC()
+	if m.version == "" && !m.hasSession && m.method == "" && !rpc {
 		return nil
 	}
 	r := &plugin.MCPRequest{ProtocolVersion: m.version, HasSession: m.hasSession}
-	if msg.IsJSONRPC() {
+	if rpc {
 		r.Batch, r.Truncated = msg.Batch, msg.Truncated
+		r.Calls = make([]plugin.MCPCall, 0, len(msg.Calls))
 		for _, c := range msg.Calls {
 			r.Calls = append(r.Calls, plugin.MCPCall{Method: c.Method, ID: c.ID, Tool: c.Name, Unreadable: c.Unreadable})
 			r.Unreadable = r.Unreadable || c.Unreadable
 		}
 	}
 	// A body not read in full, or a method header it contradicts, hides what the server will run.
-	if m.unsent || (m.sawBody && (m.encoded || !msg.Complete || msg.Trailing || !msg.IsJSONRPC())) {
+	if unsent || (m.sawBody && (m.encoded || !msg.Complete || msg.Trailing || !rpc)) {
 		r.Unreadable = true
 	}
 	if m.method != "" && !methodsAre(r.Calls, m.method) {
@@ -79,10 +79,10 @@ func (m *mcpState) request() *plugin.MCPRequest {
 }
 
 // classify fixes the request's class once Classify has run: a request that carries a model is not MCP.
-func (m *mcpState) classify(hasModel bool) *plugin.MCPRequest {
+func (m *mcpState) classify(hasModel, unsent bool) *plugin.MCPRequest {
 	m.classified, m.req = true, nil
 	if !hasModel {
-		m.req = m.request()
+		m.req = m.request(unsent)
 	}
 	return m.req
 }
@@ -105,12 +105,13 @@ func methodsAre(calls []plugin.MCPCall, want string) bool {
 // record returns the record's MCP part, creating it from the request on the
 // first call; nil for a transaction that is not MCP.
 func (m *mcpState) record() *MCPRecord {
-	if m.rec != nil {
+	if m.recDone {
 		return m.rec
 	}
+	m.recDone = true
 	r := m.req
 	if !m.classified {
-		r = m.request()
+		r = m.request(false)
 	}
 	if r == nil {
 		return nil

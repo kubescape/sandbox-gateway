@@ -161,7 +161,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 	req := plugin.Request{
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,
 		Host: t.rec.Authority, Method: t.rec.Method, Path: t.rec.Path,
-		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.classify(cls.hasModel),
+		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.classify(cls.hasModel, t.bodyUnsent),
 		HostUnverified: t.rec.HostUnverified,
 	}
 	ev := s.cfg.Evaluator

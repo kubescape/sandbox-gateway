@@ -83,7 +83,6 @@ type Scanner struct {
 	msgAt   int     // stack depth of a message object: 1, or 2 in a batch
 	started bool
 	stopped bool // not JSON, or data after the outermost value
-	ended   bool // the outermost value ended; only whitespace may follow
 	msg     Message
 	cur     *Call
 	past    bool              // cur is a message past MaxCalls: read for RPC, not kept
@@ -102,7 +101,7 @@ func (s *Scanner) Write(p []byte) (int, error) {
 		if s.stopped {
 			break
 		}
-		if s.ended {
+		if s.msg.Complete {
 			s.trailing(c)
 			continue
 		}
@@ -124,15 +123,13 @@ func (s *Scanner) step(c byte) {
 		return
 	}
 	if s.inScalar {
-		if isDelim(c) {
-			s.endScalar()
-		} else {
+		if !isDelim(c) {
 			s.keep(c)
 			return
 		}
+		s.endScalar()
 	}
-	switch c {
-	case ' ', '\t', '\n', '\r':
+	if isSpace(c) {
 		return
 	}
 	if !s.started && (c == 0xEF || c == 0xBB || c == 0xBF) {
@@ -180,19 +177,17 @@ func (s *Scanner) step(c byte) {
 
 // trailing checks a byte after the outermost value: a streaming decoder may run a second value.
 func (s *Scanner) trailing(c byte) {
-	switch c {
-	case ' ', '\t', '\n', '\r':
-		return
+	if !isSpace(c) {
+		s.msg.Trailing, s.stopped = true, true
 	}
-	s.msg.Trailing, s.stopped = true, true
+}
+
+func isSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 func isDelim(c byte) bool {
-	switch c {
-	case ',', '}', ']', ' ', '\t', '\n', '\r', ':':
-		return true
-	}
-	return false
+	return isSpace(c) || c == ',' || c == '}' || c == ']' || c == ':'
 }
 
 func (s *Scanner) top() *frame {
@@ -243,11 +238,10 @@ func (s *Scanner) noteKey(key string) {
 	if slot == "" {
 		return
 	}
-	if first, ok := s.seen[slot]; ok && first != key {
-		s.cur.Unreadable = true
-	}
-	if _, ok := s.seen[slot]; !ok {
+	if first, ok := s.seen[slot]; !ok {
 		s.seen[slot] = key
+	} else if first != key {
+		s.cur.Unreadable = true
 	}
 }
 
@@ -382,6 +376,6 @@ func (s *Scanner) pop() {
 	}
 	s.stack = s.stack[:len(s.stack)-1]
 	if len(s.stack) == 0 {
-		s.msg.Complete, s.ended = true, true
+		s.msg.Complete = true
 	}
 }
