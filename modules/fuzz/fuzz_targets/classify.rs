@@ -1,9 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wire::{
-    Class, MAX_LEADING_CRLF, MAX_REQUEST_LINE, Proxy, classify, crlf_prefix, proxy_prefix,
-};
+use wire::{Class, MAX_LEADING_CRLF, MAX_REQUEST_LINE, Proxy, classify, crlf_prefix, proxy_prefix};
 
 /// PROXY headers the input is also checked behind: v1, v2, and both stacked.
 const HEADERS: [&[u8]; 3] = [

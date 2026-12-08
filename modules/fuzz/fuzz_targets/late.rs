@@ -42,7 +42,11 @@ fuzz_target!(|data: &[u8]| {
         let mut alone = FirstBytes::default();
         let mut behind = FirstBytes::default();
         assert_eq!(behind.feed(input), alone.feed(client), "behind {header:?}");
-        assert_eq!(behind.finish(), alone.finish(), "finished behind {header:?}");
+        assert_eq!(
+            behind.finish(),
+            alone.finish(),
+            "finished behind {header:?}"
+        );
     }
     let kept = &input[..input.len().min(MAX_FIRST_BYTES)];
     let whole = FirstBytes::default().feed(input);
