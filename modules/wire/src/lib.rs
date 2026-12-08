@@ -1,6 +1,7 @@
 //! Classifies a connection's first client bytes: TLS ClientHello, HTTP/1 request line or h2 preface.
 
 mod http;
+pub mod late;
 mod reader;
 mod tls;
 
@@ -49,6 +50,11 @@ pub fn crlf_prefix(buf: &[u8]) -> usize {
         .take(MAX_LEADING_CRLF.saturating_add(1))
         .take_while(|&&b| b == b'\r' || b == b'\n')
         .count()
+}
+
+/// Whether the first byte after any leading CR/LF starts a TLS handshake record.
+pub fn looks_tls(buf: &[u8]) -> bool {
+    buf.iter().find(|&&b| b != b'\r' && b != b'\n') == Some(&tls::HANDSHAKE)
 }
 
 /// Classifies the client's first bytes in linear time; after `Need(n)`, wait for `n` more bytes.

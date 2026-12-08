@@ -21,3 +21,10 @@ path = "fuzz_targets/classify.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "late"
+path = "fuzz_targets/late.rs"
+test = false
+doc = false
+bench = false

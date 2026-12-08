@@ -1,0 +1,271 @@
+#![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // panics are test failures here
+
+use super::*;
+use envoy_proxy_dynamic_modules_rust_sdk::network::{
+    MockEnvoyNetworkFilter, MockEnvoyNetworkFilterConfig,
+};
+use mockall::predicate::eq;
+use std::sync::{Arc, Mutex};
+
+const GO_PQ_H2: &[u8] = include_bytes!("../../../wire/testdata/go-pq-h2.bin");
+
+const TLS: EnvoyCounterId = EnvoyCounterId(0);
+const HTTP: EnvoyCounterId = EnvoyCounterId(1);
+const RESET: EnvoyCounterId = EnvoyCounterId(2);
+const SERVER_FIRST: EnvoyCounterId = EnvoyCounterId(3);
+
+fn filter(mode: Mode) -> LateBytes {
+    LateBytes::new(
+        mode,
+        Counters {
+            tls: TLS,
+            http: HTTP,
+            reset: RESET,
+            server_first: SERVER_FIRST,
+        },
+    )
+}
+
+/// What Envoy's read buffer holds; the test changes it between calls.
+#[derive(Clone)]
+struct ReadBuffer(Arc<Mutex<Vec<&'static [u8]>>>);
+
+impl ReadBuffer {
+    fn set(&self, chunks: &[&[u8]]) {
+        *self.0.lock().unwrap() = chunks
+            .iter()
+            .map(|c| &*Box::leak(c.to_vec().into_boxed_slice()))
+            .collect();
+    }
+}
+
+/// A mock connection from `pod` to `dst`:25 whose read buffer the returned handle sets.
+fn conn(pod: &str, dst: &str) -> (MockEnvoyNetworkFilter, ReadBuffer) {
+    let mut f = MockEnvoyNetworkFilter::new();
+    let buf = ReadBuffer(Arc::default());
+    let b = buf.clone();
+    f.expect_get_read_buffer_chunks().returning(move || {
+        let chunks = b.0.lock().unwrap().clone();
+        let total = chunks.iter().map(|c| c.len()).sum();
+        (chunks.into_iter().map(EnvoyBuffer::new).collect(), total)
+    });
+    let (pod, dst) = (pod.to_owned(), dst.to_owned());
+    f.expect_get_remote_address()
+        .returning(move || (pod.clone(), 40000));
+    f.expect_get_local_address()
+        .returning(move || (dst.clone(), 25));
+    (f, buf)
+}
+
+fn counted(f: &mut MockEnvoyNetworkFilter, id: EnvoyCounterId) {
+    f.expect_increment_counter()
+        .with(eq(id), eq(1))
+        .times(1)
+        .returning(|_, _| Ok(()));
+}
+
+fn flagged(f: &mut MockEnvoyNetworkFilter, proto: &'static str) {
+    f.expect_set_dynamic_metadata_string()
+        .withf(move |ns, k, v| ns == METADATA && k == "late_proto" && v == proto)
+        .times(1)
+        .return_const(());
+}
+
+fn reset(f: &mut MockEnvoyNetworkFilter, details: &'static str) {
+    counted(f, RESET);
+    f.expect_close_with_details()
+        .withf(move |t, d| *t == CloseType::AbortReset && d == details)
+        .times(1)
+        .return_const(());
+}
+
+#[test]
+fn config_is_the_mode() {
+    let mut c = MockEnvoyNetworkFilterConfig::new();
+    c.expect_define_counter()
+        .returning(|_| Ok(EnvoyCounterId(0)));
+    assert_eq!(Config::new(&mut c, b"audit").unwrap().mode, Mode::Audit);
+    assert_eq!(Config::new(&mut c, b"enforce").unwrap().mode, Mode::Enforce);
+    for bad in [&b""[..], b"Audit", b"enforce\n", b"{}"] {
+        assert!(Config::new(&mut c, bad).is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn audit_flags_a_late_hello_and_lets_it_through() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    counted(&mut f, TLS);
+    flagged(&mut f, "tls");
+    let mut l = filter(Mode::Audit);
+    assert_eq!(l.on_new_connection(&mut f), Status::Continue);
+    buf.set(&[GO_PQ_H2]);
+    assert_eq!(l.on_read(&mut f, GO_PQ_H2.len(), false), Status::Continue);
+    // Decided: later bytes are not looked at.
+    buf.set(&[b"GET / HTTP/1.1\r\n"]);
+    assert_eq!(l.on_read(&mut f, 16, false), Status::Continue);
+}
+
+#[test]
+fn audit_flags_a_hello_split_over_reads() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    counted(&mut f, TLS);
+    flagged(&mut f, "tls");
+    let mut l = filter(Mode::Audit);
+    l.on_new_connection(&mut f);
+    // Audit lets each piece through, so the buffer holds only the new bytes.
+    for piece in GO_PQ_H2.chunks(400) {
+        buf.set(&[piece]);
+        assert_eq!(l.on_read(&mut f, piece.len(), false), Status::Continue);
+    }
+}
+
+#[test]
+fn enforce_resets_a_late_request_line() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    counted(&mut f, HTTP);
+    flagged(&mut f, "http");
+    reset(&mut f, "late_bytes_http");
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    buf.set(&[b"\r\nGET /x HTTP/1.1\r\nHost: a\r\n\r\n"]);
+    assert_eq!(l.on_read(&mut f, 30, false), Status::StopIteration);
+}
+
+#[test]
+fn enforce_holds_a_split_hello_until_it_decides() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    counted(&mut f, TLS);
+    flagged(&mut f, "tls");
+    reset(&mut f, "late_bytes_tls");
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    buf.set(&[&GO_PQ_H2[..700]]);
+    assert_eq!(l.on_read(&mut f, 700, false), Status::StopIteration);
+    // Held bytes stay in Envoy's buffer: the next call sees them again, then the rest.
+    buf.set(&[&GO_PQ_H2[..700], &GO_PQ_H2[700..1200]]);
+    assert_eq!(l.on_read(&mut f, 1200, false), Status::StopIteration);
+    buf.set(&[&GO_PQ_H2[..700], &GO_PQ_H2[700..1200], &GO_PQ_H2[1200..]]);
+    assert_eq!(
+        l.on_read(&mut f, GO_PQ_H2.len(), false),
+        Status::StopIteration
+    );
+}
+
+#[test]
+fn enforce_releases_held_bytes_that_turn_out_other() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    buf.set(&[b"GE"]);
+    assert_eq!(l.on_read(&mut f, 2, false), Status::StopIteration);
+    buf.set(&[b"GE", b"T\r\n"]);
+    // No counter, no metadata, no close: the mock fails on any of them.
+    assert_eq!(l.on_read(&mut f, 5, false), Status::Continue);
+}
+
+#[test]
+fn other_first_bytes_pass_untouched_and_later_bytes_are_not_checked() {
+    for mode in [Mode::Audit, Mode::Enforce] {
+        let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+        let mut l = filter(mode);
+        l.on_new_connection(&mut f);
+        buf.set(&[b"*1\r\n$4\r\nPING\r\n"]);
+        assert_eq!(l.on_read(&mut f, 14, false), Status::Continue);
+        buf.set(&[GO_PQ_H2]);
+        assert_eq!(l.on_read(&mut f, GO_PQ_H2.len(), false), Status::Continue);
+    }
+}
+
+#[test]
+fn a_partial_hello_then_end_of_stream_is_tls() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    counted(&mut f, TLS);
+    flagged(&mut f, "tls");
+    reset(&mut f, "late_bytes_tls");
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    buf.set(&[&GO_PQ_H2[..100]]);
+    assert_eq!(l.on_read(&mut f, 100, true), Status::StopIteration);
+}
+
+#[test]
+fn a_server_that_speaks_first_is_learned_and_starttls_is_not_flagged() {
+    let (mut f, buf) = conn("10.9.0.1", "203.0.113.25");
+    counted(&mut f, SERVER_FIRST);
+    f.expect_set_dynamic_metadata_bool()
+        .withf(|ns, k, v| ns == METADATA && k == "server_first" && *v)
+        .times(1)
+        .return_const(());
+    let key = Key::new("10.9.0.1", "203.0.113.25", 25).unwrap();
+    assert!(!server_first::known(&key));
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    assert_eq!(l.on_write(&mut f, 0, false), Status::Continue);
+    assert!(!server_first::known(&key), "an empty write is not speaking");
+    assert_eq!(l.on_write(&mut f, 22, false), Status::Continue);
+    assert!(server_first::known(&key));
+    assert_eq!(l.on_write(&mut f, 40, false), Status::Continue);
+    // EHLO, STARTTLS, then the ClientHello the server agreed to: never flagged.
+    for b in [&b"EHLO pod\r\n"[..], b"STARTTLS\r\n", GO_PQ_H2] {
+        buf.set(&[b]);
+        assert_eq!(l.on_read(&mut f, b.len(), false), Status::Continue);
+    }
+}
+
+#[test]
+fn a_hello_as_the_first_client_bytes_is_flagged_even_after_a_greeting() {
+    let (mut f, buf) = conn("10.9.0.2", "203.0.113.25");
+    counted(&mut f, SERVER_FIRST);
+    f.expect_set_dynamic_metadata_bool().return_const(());
+    counted(&mut f, TLS);
+    flagged(&mut f, "tls");
+    let mut l = filter(Mode::Audit);
+    l.on_new_connection(&mut f);
+    l.on_write(&mut f, 22, false);
+    buf.set(&[GO_PQ_H2]);
+    assert_eq!(l.on_read(&mut f, GO_PQ_H2.len(), false), Status::Continue);
+}
+
+#[test]
+fn a_server_answering_the_client_is_not_server_first() {
+    let (mut f, buf) = conn("10.9.0.3", "203.0.113.25");
+    let mut l = filter(Mode::Audit);
+    l.on_new_connection(&mut f);
+    buf.set(&[b"PING\r\n"]);
+    l.on_read(&mut f, 6, false);
+    assert_eq!(l.on_write(&mut f, 7, false), Status::Continue);
+    assert!(!server_first::known(
+        &Key::new("10.9.0.3", "203.0.113.25", 25).unwrap()
+    ));
+}
+
+#[test]
+fn a_held_client_is_not_server_first_either() {
+    let (mut f, buf) = conn("10.9.0.4", "203.0.113.25");
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    buf.set(&[b"GE"]);
+    assert_eq!(l.on_read(&mut f, 2, false), Status::StopIteration);
+    l.on_write(&mut f, 22, false);
+    assert!(!server_first::known(
+        &Key::new("10.9.0.4", "203.0.113.25", 25).unwrap()
+    ));
+}
+
+#[cfg(feature = "panic-trigger")]
+#[test]
+fn a_panic_closes_only_its_connection() {
+    let mut c = MockEnvoyNetworkFilterConfig::new();
+    c.expect_define_counter()
+        .returning(|_| Ok(EnvoyCounterId(0)));
+    let config = Config::new(&mut c, b"enforce").unwrap();
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    f.expect_close()
+        .with(eq(CloseType::FlushWrite))
+        .times(1)
+        .return_const(());
+    let mut l = config.new_network_filter(&mut f);
+    l.on_new_connection(&mut f);
+    buf.set(&[crate::sniff::PANIC_TRIGGER]);
+    assert_eq!(l.on_read(&mut f, 21, false), Status::StopIteration);
+}

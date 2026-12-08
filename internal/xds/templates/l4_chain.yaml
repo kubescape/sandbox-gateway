@@ -5,8 +5,20 @@
 #
 # A connection with no recorded destination has nowhere to go: the ORIGINAL_DST cluster
 # refuses it and Envoy resets it. It cannot loop back into the listener.
-name: l4
+#
+# With the module this is l4-audit or l4-enforce, and late_bytes runs first in that mode.
+name: {{.Name}}
 filters:
+{{- if .LateBytes}}
+- name: {{.Module}}.{{.LateBytesFilter}}
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
+    dynamic_module_config: { name: {{.Module}}, do_not_close: true }
+    filter_name: {{.LateBytesFilter}}
+    filter_config:
+      "@type": type.googleapis.com/google.protobuf.StringValue
+      value: {{.LateBytes}}
+{{- end}}
 - name: envoy.filters.network.tcp_proxy
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
@@ -30,3 +42,8 @@ filters:
             flags: "%RESPONSE_FLAGS%"
             bytes_sent: "%BYTES_SENT%"
             bytes_received: "%BYTES_RECEIVED%"
+{{- if .LateBytes}}
+            # tls, http or h2c when the client's first bytes belonged on another chain.
+            late_proto: "%DYNAMIC_METADATA(sandbox_gateway:late_proto)%"
+            server_first: "%DYNAMIC_METADATA(sandbox_gateway:server_first)%"
+{{- end}}

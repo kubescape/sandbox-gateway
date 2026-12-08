@@ -9,7 +9,7 @@ scope: repo
 
 The gateway's own Envoy code is written in Rust and loaded as Envoy dynamic modules. It lives in `modules/`, a Cargo workspace, and ships in an image built from Envoy's official one (`build/envoy/Dockerfile`).
 
-The workspace holds two crates. `wire` classifies the first bytes a client sends. `filters` builds the module Envoy loads, `libsandbox_gateway.so`, with one listener filter so far: `sniff`, which uses `wire` to replace Envoy's `tls_inspector` and `http_inspector` on the redirect listener.
+The workspace holds two crates. `wire` classifies the first bytes a client sends. `filters` builds the module Envoy loads, `libsandbox_gateway.so`, with a listener filter and a network filter. `sniff` uses `wire` to replace Envoy's `tls_inspector` and `http_inspector` on the redirect listener. `late_bytes` runs on the L4 chains: it catches a TLS or HTTP client that `sniff` didn't see, and learns destinations whose server speaks first, so `sniff` stops waiting for them.
 
 ## Why Rust
 
@@ -21,9 +21,9 @@ A module runs inside Envoy, on traffic from the sandboxed pods. A panic that esc
 |---|---|
 | `modules/Cargo.toml` | The workspace. `[workspace.dependencies]` pins Envoy's Rust SDK (`envoy-proxy-dynamic-modules-rust-sdk`) to the git tag `v1.40.2`, the Envoy release the gateway runs. Module crates take it with `workspace = true`. |
 | `modules/rust-toolchain.toml` | Rust 1.97.1, the version Envoy v1.40.2 builds its own Rust with. |
-| `modules/filters` | The module, a `cdylib` named `sandbox_gateway`. Clippy denies indexing and unchecked arithmetic here too. The feature `panic-trigger` exists for the integration test only (see below). |
-| `modules/wire` | The classifier. No Envoy dependency, no `unsafe`, and clippy denies indexing and unchecked arithmetic in it, so out-of-bounds reads and overflows are compile errors rather than panics. |
-| `modules/fuzz` | The `cargo-fuzz` target `classify` and its seed corpus. A workspace of its own, since it builds with nightly and sanitizer flags. |
+| `modules/filters` | The module, a `cdylib` named `sandbox_gateway`: `sniff.rs`, `late_bytes.rs` and `server_first.rs` (the cache they share). Clippy denies indexing and unchecked arithmetic here too. The feature `panic-trigger` exists for the integration test only (see below). |
+| `modules/wire` | The classifier, and `wire::late`, which feeds it a connection's bytes as they arrive. No Envoy dependency, no `unsafe`, and clippy denies indexing and unchecked arithmetic in it, so out-of-bounds reads and overflows are compile errors rather than panics. |
+| `modules/fuzz` | The `cargo-fuzz` targets `classify` and `late`, and their seed corpora. A workspace of its own, since it builds with nightly and sanitizer flags. |
 | `build/envoy/Dockerfile` | `envoyproxy/envoy:v1.40.2` with every `lib*.so` the workspace builds under `/usr/local/lib/envoy/modules`, which is `ENVOY_DYNAMIC_MODULES_SEARCH_PATH`. The builder has clang and libclang, which the SDK's build script needs for bindgen. |
 
 ## The classifier
@@ -77,12 +77,43 @@ The node controller puts it on the redirect listener after `original_dst`, as `s
 - **TLS-looking first bytes don't reach L4.** A record the classifier refuses (not a ClientHello, malformed, a duplicate extension, more than 64 records) is closed. Envoy's `tls_inspector` sends such bytes to L4, which forwards them uninspected. This holds for bytes that arrive within the listener filter timeout only: a client that sends nothing for more than 1 s and then a ClientHello goes to L4, as it does with the stock inspectors.
 - **The listener filter timeout still applies** (`listener_filters_timeout` 1 s, `continue_on_listener_filters_timeout`). When it fires, Envoy goes on with what the filter has set so far; the filter gets no callback. A client that sent nothing goes to L4, as before. A client that started a TLS record already has transport protocol `tls`, so it goes to the TLS chain, not L4. It has no requested server name, though: the processor's Host check falls back to the DNS and destination check, and the access log shows `sni` null. The filter counts these in `sniff_tls_timeout` when it is dropped without a verdict; the count reaches Envoy's stats on the next accepted connection.
 - **HTTP past the classifier's limits goes to the HTTP chain, never L4.** Many servers take request lines over 8 KiB (Envoy's connection manager takes 60 KiB of headers by default), so sending such a line to L4 would skip `ext_proc` for that connection. On the HTTP chain the connection manager parses it with its own limits: within them the request goes through `ext_proc` as usual; past them it answers 431 or 400 itself and nothing reaches the upstream.
-- **Server-first destinations** still pay the 1 s wait. `known_server_first` in `sniff.rs` is where a cache of (pod, destination) pairs that the server spoke first on will let `on_accept` skip it; today it always says no.
+- **Server-first destinations** pay the 1 s wait once. In `on_accept`, `known_server_first` looks the pod's address and the original destination up in the server-first cache (see "Server-first learning"). A known pair skips the wait: the connection goes to L4 at once, counted in `sniff_l4`, and `late_bytes` checks its first bytes there.
 - **Counters**: `sniff_tls`, `sniff_http` (h2c included), `sniff_l4`, `sniff_tls_denied` and `sniff_tls_timeout`, under Envoy's dynamic-module stats namespace. Denied connections are logged at debug only, so a pod can't flood Envoy's log; the counter is the signal.
 
 **Panics.** The SDK catches a panic at every exported entry point, but on its own it returns `StopIteration` and leaves the socket open. Envoy would then send it on at the timeout. So each connection's filter is wrapped in the SDK's `CatchUnwind`, which closes that socket and poisons the filter; other connections and Envoy keep running. The `panic-trigger` feature makes a connection that starts with `SANDBOX-GATEWAY-PANIC` panic in `on_data`. The integration test's image is built with it, the shipped image without it, and the image job checks that the shipped `.so` doesn't contain the trigger bytes (`black_box` keeps them in the binary when the feature is on).
 
 **Turning it on.** The default, `-listener-filter=stock`, renders Envoy's `tls_inspector` and `http_inspector` with the same chains, matcher and timeout, and works on any Envoy image. The module needs the gateway's Envoy image: stock Envoy refuses a listener that names it, and the redirect listener would be missing while the health listener still answers. So `module` is opt-in. The chart runs stock `envoyproxy/envoy:v1.40.2` today; it switches to the gateway's Envoy image and `-listener-filter=module` together, once that image is published. Going back is `-listener-filter=stock`. The node controller logs the mode at start.
+
+## The late_bytes network filter
+
+The node controller puts it on the L4 chains when started with `-listener-filter=module`, as `sandbox_gateway.late_bytes`, before `tcp_proxy`. There are two such chains, `l4-audit` and `l4-enforce`, and the filter's config is the mode: the bytes `audit` or `enforce` (a `google.protobuf.StringValue`). It refuses any other config. The listener's matcher sends each pod's L4 connections to the chain of its mode, which comes from the node view's policies: a pod is enforced when any policy that applies to it is in enforce mode. A mode change moves the pod in the matcher, so it drains nothing; the chains themselves never change. See `docs/features/node-controller.md`.
+
+A connection lands on L4 when `sniff` saw bytes that are neither TLS nor HTTP, when the client sent nothing before the listener filter timeout, or when the server-first cache let it skip the wait. In the last two cases `sniff` never saw the client's bytes, and a TLS or HTTP client there would pass through `tcp_proxy` uninspected. `late_bytes` closes that gap. It feeds the client's bytes to `wire::late::FirstBytes`, which calls `wire::classify` until the first bytes decide (at most `MAX_FIRST_BYTES`, 16,708, the same bound as `sniff`'s peek). `FirstBytes` skips classifying while `classify`'s last `Need(n)` is not met, so a ClientHello read in small pieces costs linear time. The verdict:
+
+| First client bytes | `late_proto` | Audit | Enforce |
+|---|---|---|---|
+| A ClientHello, or bytes whose first byte after any CR/LF is 0x16 (a record the classifier refuses may still be one a TLS server takes) | `tls` | recorded, passed on | recorded, connection reset |
+| An HTTP/1 request line, after up to 16 CR/LF, or one past the classifier's limits | `http` | recorded, passed on | recorded, connection reset |
+| The HTTP/2 preface | `h2c` | recorded, passed on | recorded, connection reset |
+| Anything else | none | passed on | passed on |
+
+- **Only the client's first bytes are judged.** Once they decide, later bytes aren't looked at. A STARTTLS exchange (`EHLO`, `STARTTLS`, then a ClientHello after the server's answer) is not flagged, because its first bytes are `EHLO`. A ClientHello sent as the client's first bytes is flagged even after a server greeting.
+- **Recorded** means the dynamic metadata `sandbox_gateway:late_proto` is set, which the L4 access log prints as `late_proto`, and the counter `late_bytes_tls` or `late_bytes_http` (h2c included) goes up. The filter logs at debug only, so a pod can't flood Envoy's log; the access log line is written for every L4 connection anyway.
+- **Enforce holds undecided bytes.** While the first bytes could still become a ClientHello or a request line, the filter returns `StopIteration`, so `tcp_proxy` forwards none of them. When they decide, it resets the connection (`AbortReset`, details `late_bytes_tls` or `late_bytes_http`, counted in `late_bytes_reset`) or passes everything held on. A client that sends a partial request line (only token characters, no space or line end) and then waits for an answer hangs until `tcp_proxy`'s idle timeout. Real non-HTTP protocols send a space, a line end or a binary byte early, which decides.
+- **Audit never holds.** It keeps its own copy of the undecided bytes (up to `MAX_FIRST_BYTES`), lets each read through, and records the verdict when it comes.
+- **End of stream** decides with what came: a partial ClientHello counts as `tls`, anything else as other.
+- **Known gap: in enforce, the upstream connect happens.** `tcp_proxy` connects to the original destination when the connection is accepted, before any client byte arrives (server-first protocols need that). The reset comes later: no client byte reaches the upstream, but the TCP connection to it was made and is then closed. Holding the connect until the first bytes decide would make server-first protocols wait for a client that is waiting for them.
+- **Panics.** Each connection's filter is wrapped in the SDK's `CatchUnwind`: a panic closes that connection (`FlushWrite`) and poisons the filter. With the `panic-trigger` feature, client bytes that start with `SANDBOX-GATEWAY-PANIC` panic in `on_read`.
+- **Counters**: `late_bytes_tls`, `late_bytes_http`, `late_bytes_reset` and `late_bytes_server_first`. Both chains define the same names, so each counts across modes.
+
+## Server-first learning
+
+When the server writes before the client has sent anything, `late_bytes` sets `sandbox_gateway:server_first` (the access log's `server_first`), counts `late_bytes_server_first`, and stores the pair (pod address, original destination address and port) in the server-first cache, `server_first.rs`. `sniff` reads the same cache in `on_accept`. Both run in the one module Envoy loads (`do_not_close`), so the cache is shared by every worker and survives listener updates; it lives in memory and starts empty when Envoy restarts.
+
+- **Bounded.** At most 4,096 pairs (`CAP`). Each entry expires 10 minutes (`TTL`) after its server last spoke first; every server-first connection, skipped wait included, refreshes it. When full, expired pairs go first, then the one refreshed longest ago. A lookup takes a read lock. A store takes the write lock only when the entry has less than half its TTL left.
+- **Keys are per pod.** One pod's connections can only teach entries for its own address. A pod that fills the cache with its own server-first destinations only brings back the 1 s wait for others.
+- **Entries expire by TTL; the pod set is not pushed.** When a pod leaves, its entries stay until they expire. A pod that later gets the same address inherits at most a skipped wait for a destination that spoke first recently, and a TLS or HTTP client there still goes through `late_bytes`. Pushing the live pod set would need a channel from the node controller into the module. As filter config it would change the L4 chains on every pod change, and a changed chain drains its connections.
+- **Learning adds no bypass.** A skipped wait sends the connection to L4, where `late_bytes` judges the client's first bytes as on any L4 connection. A STARTTLS after a greeting passes without the cache too: a client that waits out the timeout gets the same L4 chain and the same verdict.
 
 ## Build, test and fuzz
 
@@ -108,12 +139,19 @@ docker run --rm -v "$PWD/modules:/src" -w /src rust:1.97.1-bookworm sh -c '
   cargo +nightly-2026-11-26 fuzz run classify /tmp/corpus fuzz/corpus/classify -- -max_total_time=300 -max_len=24576'
 ```
 
+The `late` target runs the same way with `fuzz/corpus/late`.
+
 A crash leaves its input in `modules/fuzz/artifacts/classify/`. To replay it: `cargo +nightly-2026-11-26 fuzz run classify <file>`.
 
-The fuzz target checks more than "no panic":
+The `classify` target checks more than "no panic":
 - It feeds the input the way a caller would, waiting for each `Need(n)`. The caller must reach the same verdict as a call on the whole input, and never wait past the end of a decided input.
 - For inputs up to 1 KiB it classifies every prefix. It finds the first prefix with a verdict, checks that no earlier `Need(n)` reaches past it, and that every later prefix gets the same verdict.
 - Longer inputs get the same check at 16 prefixes, against the input's length instead of the exact decision point.
+
+The `late` target takes its first byte as a seed for read sizes and the rest as the client's bytes:
+- One feed of the whole input decides exactly when `classify` does.
+- Reads of varying sizes reach the same verdict as one feed, and that verdict needs no byte past the read that decided it. A verdict sticks.
+- Bytes whose first byte after any CR/LF is 0x16 never end as other.
 
 To build the Envoy image (add `--build-arg MODULE_FEATURES=filters/panic-trigger` for a test image):
 
@@ -137,7 +175,21 @@ The tests split these into records of many sizes. They also build a Chrome-shape
 
 `.github/workflows/modules.yaml` runs on changes under `modules/` or `build/envoy/`:
 - **Rust fmt, clippy and tests**: `cargo fmt --check`, `cargo clippy -D warnings` with and without features, and `cargo test` with all features, on Rust 1.97.1. The job installs libclang for the SDK's bindgen.
-- **Fuzz classify**: 3 minutes per PR. A nightly run does 30 minutes.
-- **Envoy image with modules**: builds `build/envoy/Dockerfile` for amd64 and arm64, then runs the amd64 image: `envoy --version`, the module directory, `envoy --mode validate` on a listener with the `sniff` filter, and a check that the shipped module has no panic trigger. The modules compile in `ubuntu:22.04` pinned to the digest Envoy v1.40.2's image is built from. That makes them link against the glibc Envoy runs with (2.35). The image is built, not pushed.
+- **Fuzz classify** and **Fuzz late**: 3 minutes each per PR. A nightly run does 30 minutes each.
+- **Envoy image with modules**: builds `build/envoy/Dockerfile` for amd64 and arm64, then runs the amd64 image: `envoy --version`, the module directory, `envoy --mode validate` on a listener with the `sniff` filter and a chain with `late_bytes`, and a check that the shipped module has no panic trigger. The modules compile in `ubuntu:22.04` pinned to the digest Envoy v1.40.2's image is built from. That makes them link against the glibc Envoy runs with (2.35). The image is built, not pushed.
 
-The integration test (`test/integration/run.sh`, in `pr-created.yaml`) runs the gateway's Envoy image built with the panic trigger, and the node controller with `-listener-filter=module`. In both modes it checks that a 9 KiB request line reaches the HTTP chain and not L4 (the stock `http_inspector` reads up to 64 KiB). With the module only, it checks: CR/LF before a request line reaches the HTTP chain; a 1.6 KiB ClientHello split over four records and writes gets its leaf; a mixed-case SNI is logged lowercase and gets the same leaf as the lowercase name; a TLS record that is not a ClientHello is closed and not logged on L4; a ClientHello that stalls past the timeout is closed by the TLS chain's handshake timeout, not L4, and counted in `sniff_tls_timeout`; and a panic closes its own connection fast, while a held TLS connection and new calls keep working. `LISTENER_FILTER=stock test/integration/run.sh` runs the stock inspectors instead; it skips the module-only checks (CR/LF, malformed TLS, stalled hello, panic) and runs the rest, split hello and mixed-case SNI included.
+The integration test (`test/integration/run.sh`, in `pr-created.yaml`) runs the gateway's Envoy image built with the panic trigger, and the node controller with `-listener-filter=module`. In both modes it checks that a 9 KiB request line reaches the HTTP chain and not L4 (the stock `http_inspector` reads up to 64 KiB). With the module only, it checks: CR/LF before a request line reaches the HTTP chain; a 1.6 KiB ClientHello split over four records and writes gets its leaf; a mixed-case SNI is logged lowercase and gets the same leaf as the lowercase name; a TLS record that is not a ClientHello is closed and not logged on L4; a ClientHello that stalls past the timeout is closed by the TLS chain's handshake timeout, not L4, and counted in `sniff_tls_timeout`; and a panic closes its own connection fast, while a held TLS connection and new calls keep working. `LISTENER_FILTER=stock test/integration/run.sh` runs the stock inspectors instead; it skips the module-only checks (CR/LF, malformed TLS, stalled hello, panic, late bytes) and runs the rest, split hello and mixed-case SNI included.
+
+### Integration: late bytes
+
+`test/l4upstream` stands for the L4 destinations at a fixed address: a server-first service on port 25 (an SMTP-like greeting, STARTTLS included) and an echo on 6379. It logs the bytes it received on every connection. Three more pods in `test/integration/node.yaml` go there: `sf-pod` (audit) to port 25, `l4-audit-pod` (audit) and `l4-enforce-pod` (enforce) to 6379. With the module only:
+
+| Rule | Check |
+|---|---|
+| Server-first learning | the first connection to port 25 gets the greeting after 0.9 s or more (the listener filter timeout); the second in under 300 ms. Its access log line shows `l4-audit` and `server_first: true`, and `late_bytes_server_first` counts |
+| STARTTLS | greeting, `STARTTLS`, the answer, then a ClientHello: the upstream receives the hello, and the access log has no `late_proto` |
+| Echo untouched | `PING` from the audited and the enforced pod comes back, with no `late_proto`, on `l4-audit` and `l4-enforce` |
+| Audit | a ClientHello of about 1.6 KiB in four records, and a request line, each sent 1.5 s after connecting: both are echoed back, both are logged with `late_proto` `tls` and `http`, and the upstream receives bytes on both |
+| Enforce | the same from the enforced pod: both connections are reset with no byte read, both are logged with `late_proto` on `l4-enforce`, `late_bytes_reset` counts them, and the upstream logs connections (the known gap) that received 0 bytes |
+| Panic | a late `SANDBOX-GATEWAY-PANIC` is closed with no answer, Envoy logs the caught panic, and the next echo works |
+| A mode change drains nothing | an echo connection from the audited pod pings every 0.5 s while the node controller restarts on a view with that pod in enforce: `listener_in_place_updated` rises while the connection is open, `total_filter_chains_draining` is 0, every ping comes back. The pod's next late request is reset on `l4-enforce` |

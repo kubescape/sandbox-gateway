@@ -25,8 +25,9 @@ services:
       SANDBOX_GATEWAY_SOCKET_GID: "101"
     # No API server here: the node (its pods and their policy objects) is node.yaml.
     # Decrypted TLS requests go to the mock provider's cluster, not to the real hosts.
+    # IT_VIEW=node-flipped.yaml moves l4-audit-pod to enforce, for run.sh's mode change check.
     command: ["--dev-self-signed", "--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
-              "--node-name", "it-node", "--view-file", "/etc/it/node.yaml",
+              "--node-name", "it-node", "--view-file", "/etc/it/${IT_VIEW:-node.yaml}",
               "--tls-cluster", "mock_anthropic",
               # Small and fast on purpose, so run.sh can watch the rules work: leaves that
               # live 40 seconds, so they are renewed during the run, a short handshake
@@ -41,6 +42,7 @@ services:
     - run-gateway:/run/kubescape-sandbox
     - certs:/certs
     - ./node.yaml:/etc/it/node.yaml:ro
+    - ./generated/node-flipped.yaml:/etc/it/node-flipped.yaml:ro
     # The capture config the routes follow, written by run.sh; none at start, so every route streams.
     - ./generated/capture:/run/sandbox-gateway-capture:ro
     - envoy-admin:/run/sandbox-gateway
@@ -85,9 +87,18 @@ services:
       default:
         ipv4_address: 172.30.0.30
 
+  # The L4 destinations: a server-first service on :25 and an echo on :6379. Each logs the
+  # bytes it received per connection, so run.sh sees whether a client's bytes got through.
+  l4upstream:
+    image: sandbox-gateway/test-fixtures:${IT_TAG:-it}
+    command: ["l4upstream", "--server-first", ":25", "--echo", ":6379"]
+    networks:
+      default:
+        ipv4_address: 172.30.0.31
+
   # Stands in for the part of the redirect that tells Envoy where a connection was going
   # (test/origdst). No redirect runs here, so it fills the connection table for every
-  # port of the two pods' addresses. It attaches a BPF program at the cgroup root, hence
+  # ephemeral port of the pods' addresses. It attaches a BPF program at the cgroup root, hence
   # privileged and the host's cgroup namespace; the program only answers for sockets on
   # the gateway listener's port.
   origdst:
@@ -97,7 +108,7 @@ services:
     cgroup: host
     network_mode: none
     command: ["--pin", "/sys/fs/bpf/${IT_PROJECT:-sandbox-gateway-it}",
-              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080"]
+              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379"]
     volumes:
     - /sys/fs/cgroup:/sys/fs/cgroup
     - /sys/fs/bpf:/sys/fs/bpf
@@ -114,6 +125,7 @@ services:
       node-controller: { condition: service_started }
       processor: { condition: service_started }
       mock-anthropic: { condition: service_started }
+      l4upstream: { condition: service_started }
       origdst: { condition: service_started }
       admin-dir: { condition: service_completed_successfully }
     # Started the way the gateway starts it: run-envoy.sh sets the heap limit to 80% of the
@@ -183,6 +195,25 @@ services:
     networks:
       default:
         ipv4_address: 172.30.0.24
+
+  # The l4 pods: to the server-first port, and to the echo port in audit and in enforce.
+  client-sf:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.25
+
+  client-audit:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.26
+
+  client-enforce:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.27
 
   # An address that is no pod's in node.yaml.
   client-unknown:

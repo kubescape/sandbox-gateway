@@ -13,6 +13,8 @@ import (
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
@@ -124,6 +126,50 @@ func TestSelectedPodsReachTheRedirectListenerAndOnNodeSourcesTheHealthOne(t *tes
 	}
 	if len(got) != 5 {
 		t.Fatalf("health sources = %v", got)
+	}
+}
+
+// l4Chain is the L4 chain the egress matcher gives a source.
+func l4Chain(t *testing.T, l *listenerv3.Listener, source string) string {
+	t.Helper()
+	on := l.GetFilterChainMatcher().GetMatcherTree().GetExactMatchMap().GetMap()[source]
+	plain := on.GetMatcher().GetOnNoMatch().GetMatcher()
+	v := &wrapperspb.StringValue{}
+	if err := plain.GetOnNoMatch().GetAction().GetTypedConfig().UnmarshalTo(v); err != nil {
+		t.Fatalf("%s: %v", source, err)
+	}
+	return v.GetValue()
+}
+
+func TestAPodsModePicksItsL4ChainAndAChangeTouchesOnlyTheMatcher(t *testing.T) {
+	c, v, out := newController()
+	c.Config = xds.Config{ListenerFilter: xds.ListenerFilterModule}
+	enforced := pod("b", "10.0.0.2", "fd00::2")
+	enforced.Enforce = true
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1"), enforced}
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for src, want := range map[string]string{"10.0.0.1": xds.L4AuditChain, "10.0.0.2": xds.L4EnforceChain, "fd00::2": xds.L4EnforceChain} {
+		if got := l4Chain(t, out.egress, src); got != want {
+			t.Errorf("%s: %s, want %s", src, got, want)
+		}
+	}
+	before := out.egress
+	v.snap.Pods[0].Enforce = true
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := l4Chain(t, out.egress, "10.0.0.1"); got != xds.L4EnforceChain {
+		t.Fatalf("after the policy change: %s", got)
+	}
+	strip := func(l *listenerv3.Listener) *listenerv3.Listener {
+		c := proto.Clone(l).(*listenerv3.Listener)
+		c.FilterChainMatcher = nil
+		return c
+	}
+	if !proto.Equal(strip(before), strip(out.egress)) {
+		t.Fatal("a mode change must touch only the matcher, or Envoy drains chains")
 	}
 }
 

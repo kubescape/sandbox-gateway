@@ -2,9 +2,15 @@
 
 use envoy_proxy_dynamic_modules_rust_sdk::*;
 
+pub mod late_bytes;
+pub mod server_first;
 pub mod sniff;
 
-declare_all_init_functions!(init, listener: new_listener_filter_config);
+declare_all_init_functions!(
+    init,
+    listener: new_listener_filter_config,
+    network: new_network_filter_config,
+);
 
 fn init() -> bool {
     true
@@ -19,6 +25,20 @@ fn new_listener_filter_config<EC: EnvoyListenerFilterConfig, ELF: EnvoyListenerF
         sniff::NAME => sniff::Config::new(envoy, config).map(|c| Box::new(c) as _),
         _ => {
             envoy_log_error!("unknown listener filter {name:?}");
+            None
+        }
+    }
+}
+
+fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilter>(
+    envoy: &mut EC,
+    name: &str,
+    config: &[u8],
+) -> Option<Box<dyn NetworkFilterConfig<ENF>>> {
+    match name {
+        late_bytes::NAME => late_bytes::Config::new(envoy, config).map(|c| Box::new(c) as _),
+        _ => {
+            envoy_log_error!("unknown network filter {name:?}");
             None
         }
     }

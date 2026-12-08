@@ -1,5 +1,6 @@
 //! The `sniff` listener filter: sets what the chain matcher reads from a connection's first bytes, in place of tls_inspector and http_inspector.
 
+use crate::server_first::{self, Key};
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_on_listener_filter_status as Status;
 use envoy_proxy_dynamic_modules_rust_sdk::*;
 use std::sync::Arc;
@@ -156,9 +157,14 @@ impl Drop for Sniff {
     }
 }
 
-/// The server-first cache answers here; until it exists every connection waits for bytes.
-fn known_server_first<ELF: EnvoyListenerFilter>(_envoy: &ELF) -> bool {
-    false
+/// Whether `late_bytes` saw this pod's server at this destination speak first; such a connection skips the wait.
+fn known_server_first<ELF: EnvoyListenerFilter>(envoy: &ELF) -> bool {
+    let (Some((pod, _)), Some((dst, port))) =
+        (envoy.get_remote_address(), envoy.get_local_address())
+    else {
+        return false;
+    };
+    Key::new(&pod, &dst, port).is_some_and(|k| server_first::known(&k))
 }
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for Sniff {

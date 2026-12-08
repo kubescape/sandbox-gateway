@@ -2,13 +2,17 @@
 // With -hello it sends a hand-built TLS ClientHello carrying any SNI, an IP
 // literal included, which Go's TLS client never sends; -pad and -split make it
 // large and spread it over several records and writes. With -send or -hex it
-// writes other bytes, after -delay.
+// writes other bytes, after -delay. -starttls reads a greeting, asks for
+// STARTTLS and sends the ClientHello after the answer. -hold keeps an echo
+// connection open, checking each ping comes back.
 //
 // It prints one line: "<outcome> <elapsed ms> <bytes read>", where outcome is
-// serverhello, alert:<code> or closed.
+// serverhello, alert:<code> or closed; with -starttls, starttls; with -hold,
+// alive or broken, and the pings echoed in place of the bytes.
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -34,14 +38,25 @@ func main() {
 	gap := flag.Duration("gap", 20*time.Millisecond, "with -split, wait this long between writes")
 	delay := flag.Duration("delay", 0, "wait this long after connecting before sending")
 	timeout := flag.Duration("timeout", 15*time.Second, "give up reading after this long")
+	starttls := flag.Bool("starttls", false, "read a greeting, send STARTTLS, read the answer, then send a ClientHello")
+	hold := flag.Duration("hold", 0, "keep the connection this long, sending a ping every -ping-every that must be echoed")
+	pingEvery := flag.Duration("ping-every", 500*time.Millisecond, "with -hold, how often to ping")
 	flag.Parse()
+	if *starttls {
+		fmt.Println(startTLS(*addr, records(clientHello(*sni, *pad), *split), *timeout))
+		return
+	}
+	if *hold > 0 {
+		fmt.Println(holdEcho(*addr, *hold, *pingEvery))
+		return
+	}
 	if *hello {
 		for i := 0; i < *count; i++ {
 			name := *sni
 			if strings.Contains(name, "%d") {
 				name = fmt.Sprintf(name, i)
 			}
-			fmt.Println(probe(*addr, records(clientHello(name, *pad), *split), 0, *gap, *timeout))
+			fmt.Println(probe(*addr, records(clientHello(name, *pad), *split), *delay, *gap, *timeout))
 		}
 		return
 	}
@@ -91,6 +106,66 @@ func probe(addr string, writes [][]byte, delay, gap, timeout time.Duration) stri
 		return fmt.Sprintf("alert:%d %d %d", buf[6], ms, n)
 	}
 	return fmt.Sprintf("closed %d %d", ms, n)
+}
+
+func dial(addr string) net.Conn {
+	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	return c
+}
+
+// startTLS plays an SMTP client up to the TLS handshake: the server's greeting, STARTTLS, its answer, a ClientHello.
+func startTLS(addr string, hello [][]byte, timeout time.Duration) string {
+	start := time.Now()
+	c := dial(addr)
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(timeout))
+	r := bufio.NewReader(c)
+	n := 0
+	readLine := func() bool {
+		line, err := r.ReadString('\n')
+		n += len(line)
+		return err == nil
+	}
+	if !readLine() {
+		return fmt.Sprintf("closed %d %d", time.Since(start).Milliseconds(), n)
+	}
+	if _, err := io.WriteString(c, "STARTTLS\r\n"); err != nil || !readLine() {
+		return fmt.Sprintf("closed %d %d", time.Since(start).Milliseconds(), n)
+	}
+	for _, w := range hello {
+		if _, err := c.Write(w); err != nil {
+			return fmt.Sprintf("closed %d %d", time.Since(start).Milliseconds(), n)
+		}
+	}
+	// The stand-in server does no TLS: it only counts the bytes. Give them time to land.
+	time.Sleep(300 * time.Millisecond)
+	return fmt.Sprintf("starttls %d %d", time.Since(start).Milliseconds(), n)
+}
+
+// holdEcho keeps one connection for d, pinging every interval; every ping must come back.
+func holdEcho(addr string, d, interval time.Duration) string {
+	start := time.Now()
+	c := dial(addr)
+	defer func() { _ = c.Close() }()
+	ping := []byte("PING\r\n")
+	buf := make([]byte, len(ping))
+	pings := 0
+	for time.Since(start) < d {
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write(ping); err != nil {
+			return fmt.Sprintf("broken %d %d", time.Since(start).Milliseconds(), pings)
+		}
+		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != string(ping) {
+			return fmt.Sprintf("broken %d %d", time.Since(start).Milliseconds(), pings)
+		}
+		pings++
+		time.Sleep(interval)
+	}
+	return fmt.Sprintf("alive %d %d", time.Since(start).Milliseconds(), pings)
 }
 
 // clientHello builds a TLS 1.2 ClientHello handshake message with ECDHE-ECDSA

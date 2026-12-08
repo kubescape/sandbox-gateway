@@ -42,19 +42,20 @@ Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0
 
 ## The redirect listener
 
-`internal/xds` builds the listener `egress` on port 18443 (`-listener-port`). Its listener filters are `original_dst`, then Envoy's `tls_inspector` and `http_inspector` (`-listener-filter=stock`, the default). `-listener-filter=module` puts the module's `sniff` filter there instead, with everything else the same (see `docs/features/envoy-modules.md`). It needs the gateway's Envoy image: stock Envoy refuses that listener. The chart switches to that image and `-listener-filter=module` once the image is published. The node controller logs the mode at start. They wait up to 1 s (`-listener-filter-timeout`) for the client's first bytes; with `continue_on_listener_filters_timeout` a client that sends nothing in time goes on to the L4 chain with no bytes lost. Server-first protocols pay that wait on every connection for now.
+`internal/xds` builds the listener `egress` on port 18443 (`-listener-port`). Its listener filters are `original_dst`, then Envoy's `tls_inspector` and `http_inspector` (`-listener-filter=stock`, the default). `-listener-filter=module` puts the module's `sniff` filter there instead, with everything else the same (see `docs/features/envoy-modules.md`). It needs the gateway's Envoy image: stock Envoy refuses that listener. The chart switches to that image and `-listener-filter=module` once the image is published. The node controller logs the mode at start. They wait up to 1 s (`-listener-filter-timeout`) for the client's first bytes; with `continue_on_listener_filters_timeout` a client that sends nothing in time goes on to the L4 chain with no bytes lost. With the stock inspectors, server-first protocols pay that wait on every connection; with the module, once per pod and destination (see "Server-first learning" in `docs/features/envoy-modules.md`).
 
 Where the two differ: `sniff` drains CR/LF before an HTTP/1 request line and sends it to the HTTP chain (the stock inspectors send it to L4), and closes a connection whose bytes look like TLS but are not a ClientHello it accepts (the stock inspectors send it to L4, uninspected). A ClientHello that stalls past the timeout goes to the TLS chain with `sniff` (with no requested server name), and to L4 with the stock inspectors. With either, a client that sends nothing for more than the timeout and then a ClientHello goes to L4.
 
-It has three chains, rendered from `internal/xds/templates/`:
+It has three kinds of chain, rendered from `internal/xds/templates/`:
 
 | Chain | Gets | Then |
 |---|---|---|
 | `tls` (`tls_chain.yaml`) | every TLS ClientHello, whatever its SNI | TLS terminated with a leaf for the SNI, `ext_proc`, TLS to the original destination (`orig_dst_tls`) |
 | `http` (`http_chain.yaml`) | an HTTP/1 request line or the HTTP/2 preface, on any port | `ext_proc`, the original destination (`orig_dst`) |
 | `l4` (`l4_chain.yaml`) | everything else, and nothing before the timeout | `tcp_proxy` to the original destination (`orig_dst`) |
+| `l4-audit`, `l4-enforce` (`l4_chain.yaml`, module only) | the same, for a pod in audit or in enforce mode; they replace `l4` | the module's `late_bytes` filter in that mode, then `tcp_proxy` as above |
 
-A matcher (`filter_chain_matcher`) picks the chain. The first level is the source address: only a pod on this node that a policy object with an `http` section selects (see "Node view") reaches a chain; any other source gets none and is reset. Under it, transport protocol `tls` goes to `tls`; otherwise application protocol `'http/1.1'`, `'http/1.0'` or `'h2c'` goes to `http`; anything else to `l4`. Pod addresses are in the matcher and never in a chain, so pods coming and going change the matcher in place and drain nothing. The chains change only with a listener-wide setting, which means a restart.
+A matcher (`filter_chain_matcher`) picks the chain. The first level is the source address: only a pod on this node that a policy object with an `http` section selects (see "Node view") reaches a chain; any other source gets none and is reset. Under it, transport protocol `tls` goes to `tls`; otherwise application protocol `'http/1.1'`, `'http/1.0'` or `'h2c'` goes to `http`; anything else to `l4`. With the module, anything else goes to `l4-enforce` for a pod in enforce mode and to `l4-audit` otherwise (see "Node view"). Pod addresses and modes are in the matcher and never in a chain, so pods coming and going, or changing mode, change the matcher in place and drain nothing: the integration test holds an L4 connection open across a mode change. The chains change only with a listener-wide setting, which means a restart.
 
 The TLS chain:
 
@@ -329,6 +330,8 @@ Pods the view leaves out:
 - a pod on another node, a pod with no address yet, and a pod that has finished (its address may already belong to another pod);
 - a pod on the host network. Its connections carry the node's address, which every host process shares, so it never reaches the redirect listener.
 
+A pod is in enforce mode (`Pod.Enforce`) when any policy object that applies to it has `spec.mode: enforce`; otherwise it is audited. With the module, the mode picks the pod's L4 chain.
+
 `Snapshot.HTTP` holds the `http` sections of the policy objects that select at least one pod on the node, in namespace and name order. The routes read them (see "Body mode per route").
 
 `Snapshot.OnNode` lists the address of every pod on the node, selected or not. The health listener uses it to accept on-node sources only.
@@ -411,7 +414,8 @@ Pods the view leaves out:
 | The processor's bodies | `per-route` from the processor makes routes per route, no answer keeps it, `all` streams everything again; the health body says `per-route` or `all` (negative control: `all` is the default) |
 | The loop | routes follow the capture config and the node's policies; a burst of changes in one settle window is built once. Negative control: changes further apart are built apart |
 | The processor | a request whose `protocol_config` says `NONE` is decided at its headers, and `Classify` reads the unsent-body error (negative control: with no body it reads a plain end). Negative control: one that says `FULL_DUPLEX_STREAMED` waits for its body (and with the fix removed the first case is not decided at the headers) |
-| The node view | the http sections of the policies on the node, in name order. Negative controls: a policy for a pod on another node and one in mode `off` are left out |
+| The node view | the http sections of the policies on the node, in name order. Negative controls: a policy for a pod on another node and one in mode `off` are left out. A pod is enforced when any applying policy is in enforce mode; an enforce policy with no `http` section or in mode `off` does not count |
+| Modes in the listener | with the module, each pod's L4 traffic goes to the chain of its mode, an address listed in both modes is enforced, and a mode change leaves every chain equal (only the matcher changes) |
 
 `internal/extproc` checks that a policy swapped between a transaction's headers and its body leaves that transaction recorded in full, and that the next transaction uses the new policy.
 
@@ -423,7 +427,8 @@ Pods the view leaves out:
 | Refusals fail fast | a `.invalid` name, an IP-literal SNI and a ClientHello with no SNI each fail the handshake in under 1.5 s and are counted. Negative control: the same probe with a plain name gets a ServerHello |
 | A hung leaf is bounded | with the node controller paused, a new name's handshake ends after the 3 s `transport_socket_connect_timeout` |
 | Plain HTTP | a request from the second client goes through the `http` chain to the mock's HTTP port, and the processor records it |
-| L4 | bytes that are neither TLS nor HTTP go through the `l4` chain to the original destination, and so does a client that sends nothing before the listener filter timeout; a connection with no recorded destination is not forwarded |
+| L4 | bytes that are neither TLS nor HTTP go through the `l4` chain (with the module, the pod's mode chain) to the original destination, and so does a client that sends nothing before the listener filter timeout; a connection with no recorded destination is not forwarded |
+| Late bytes (module) | see "Integration" under the `late_bytes` filter in `docs/features/envoy-modules.md`: server-first learning, STARTTLS, late TLS and HTTP in audit and enforce, and a mode change that drains nothing |
 | Unknown sources get nothing | a client address that is no selected pod's is reset, on both listeners |
 | Leaves are renewed in place | past the first leaves' expiry a call still verifies, and `decryptValidUntil` has moved |
 | A restart keeps Envoy's names | a node-controller-only restart with a connection open: the connection still answers, and the names Envoy held are adopted with no handshake |

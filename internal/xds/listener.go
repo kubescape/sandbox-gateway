@@ -1,10 +1,11 @@
 // Package xds builds the listeners the node controller serves Envoy.
 //
-// The redirect listener has three chains: TLS, which terminates every
+// The redirect listener has three kinds of chain: TLS, which terminates every
 // ClientHello with a leaf minted for its SNI; plain HTTP; and L4 for the
 // rest. Which one a connection gets is decided by the listener's matcher:
 // first the source, which must be a pod on this node, then the protocol the
-// listener filters detected.
+// listener filters detected. With the module, L4 is two chains, one per
+// mode, and the source picks between them.
 //
 // Pod addresses live in the matcher and never in a chain. A change to the
 // matcher is applied in place and drains nothing; a change to a chain
@@ -43,6 +44,7 @@ import (
 	httpinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/http_inspector/v3"
 	originaldstv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/original_dst/v3"
 	tlsinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/dynamic_modules/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/cert_mappers/sni/v3"
@@ -61,6 +63,9 @@ const (
 	TLSChain       = "tls"
 	HTTPChain      = "http"
 	L4Chain        = "l4"
+	// L4AuditChain and L4EnforceChain replace L4Chain with the module, one per pod mode.
+	L4AuditChain   = "l4-audit"
+	L4EnforceChain = "l4-enforce"
 	HealthListener = "health"
 	HealthChain    = "health"
 )
@@ -73,10 +78,11 @@ const (
 	ListenerFilterModule = "module"
 )
 
-// The dynamic module Envoy loads from its module search path, and its listener filter.
+// The dynamic module Envoy loads from its module search path, its listener filter and its network filter.
 const (
-	moduleName  = "sandbox_gateway"
-	sniffFilter = "sniff"
+	moduleName      = "sandbox_gateway"
+	sniffFilter     = "sniff"
+	lateBytesFilter = "late_bytes"
 )
 
 // application protocols the listener filter sets, as the matcher input quotes them.
@@ -133,6 +139,13 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+// Source is a pod address the redirect listener accepts.
+type Source struct {
+	Addr netip.Addr
+	// Enforce picks the enforcing L4 chain; the stock listener has one L4 chain and ignores it.
+	Enforce bool
+}
+
 // StatPrefix is the stat prefix of a redirect listener chain.
 func StatPrefix(chain string) string { return "egress_" + chain }
 
@@ -141,19 +154,30 @@ var clusterName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // Egress builds the redirect listener. Only connections from sources reach a
 // chain; any other source is reset. The same sources always give an equal
-// listener, so an unchanged node pushes nothing.
-func (c Config) Egress(sources []netip.Addr) (*listenerv3.Listener, error) {
+// listener, so an unchanged node pushes nothing. A pod changing mode changes
+// only the matcher.
+func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
 	c = c.withDefaults()
 	if err := c.checkClusters(); err != nil {
 		return nil, err
 	}
+	type chainSpec struct{ file, name, cluster, lateBytes string }
+	specs := []chainSpec{
+		{"tls_chain.yaml", TLSChain, c.TLSCluster, ""},
+		{"http_chain.yaml", HTTPChain, c.PlainCluster, ""},
+	}
+	l4 := l4Chains{audit: L4Chain, enforce: L4Chain}
+	if c.ListenerFilter == ListenerFilterModule {
+		l4 = l4Chains{audit: L4AuditChain, enforce: L4EnforceChain}
+		specs = append(specs,
+			chainSpec{"l4_chain.yaml", L4AuditChain, c.PlainCluster, "audit"},
+			chainSpec{"l4_chain.yaml", L4EnforceChain, c.PlainCluster, "enforce"})
+	} else {
+		specs = append(specs, chainSpec{"l4_chain.yaml", L4Chain, c.PlainCluster, ""})
+	}
 	var chains []*listenerv3.FilterChain
-	for _, ch := range []struct{ file, name, cluster string }{
-		{"tls_chain.yaml", TLSChain, c.TLSCluster},
-		{"http_chain.yaml", HTTPChain, c.PlainCluster},
-		{"l4_chain.yaml", L4Chain, c.PlainCluster},
-	} {
-		fc, err := c.chain(ch.file, ch.name, ch.cluster)
+	for _, ch := range specs {
+		fc, err := c.chain(ch.file, ch.name, ch.cluster, ch.lateBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -189,7 +213,7 @@ func (c Config) Egress(sources []netip.Addr) (*listenerv3.Listener, error) {
 		}
 		filters = append(filters, &listenerv3.ListenerFilter{Name: f.name, ConfigType: &listenerv3.ListenerFilter_TypedConfig{TypedConfig: a}})
 	}
-	m, err := sourceMatcher(sources)
+	m, err := sourceMatcher(sources, l4)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +254,7 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 	if err := c.checkClusters(); err != nil {
 		return nil, err
 	}
-	fc, err := c.chain("health_chain.yaml", HealthChain, "")
+	fc, err := c.chain("health_chain.yaml", HealthChain, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -265,13 +289,16 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 	}, nil
 }
 
-func (c Config) chain(file, name, cluster string) (*listenerv3.FilterChain, error) {
+// chain renders a chain template; lateBytes is the late_bytes mode of an L4 chain, or empty.
+func (c Config) chain(file, name, cluster, lateBytes string) (*listenerv3.FilterChain, error) {
 	var buf bytes.Buffer
 	err := chainTemplates.ExecuteTemplate(&buf, file, struct {
 		Name, StatPrefix, Cluster, DefaultSecret, TLSConnectTimeout   string
 		ExtProcCluster, ProcessorHealthCluster, NodeControllerCluster string
+		Module, LateBytesFilter, LateBytes                            string
 	}{name, StatPrefix(name), cluster, ads.DefaultName, fmt.Sprintf("%.3fs", c.TLSConnectTimeout.Seconds()),
-		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster})
+		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster,
+		moduleName, lateBytesFilter, lateBytes})
 	if err != nil {
 		return nil, fmt.Errorf("xds: %s: %w", file, err)
 	}
@@ -307,9 +334,19 @@ func chainAction(chain string) (*matcherv3.Matcher_OnMatch, error) {
 	}}, nil
 }
 
+// l4Chains names the L4 chain of each pod mode.
+type l4Chains struct{ audit, enforce string }
+
+func (l l4Chains) of(enforce bool) string {
+	if enforce {
+		return l.enforce
+	}
+	return l.audit
+}
+
 // sourceMatcher builds the tree: the source must be one of sources, then
-// TLS goes to the TLS chain, HTTP to the HTTP chain and the rest to L4.
-func sourceMatcher(sources []netip.Addr) (*matcherv3.Matcher, error) {
+// TLS goes to the TLS chain, HTTP to the HTTP chain and the rest to the L4 chain of its mode.
+func sourceMatcher(sources []Source, l4 l4Chains) (*matcherv3.Matcher, error) {
 	source, err := input("source-ip", &networkinputsv3.SourceIPInput{})
 	if err != nil {
 		return nil, err
@@ -330,37 +367,51 @@ func sourceMatcher(sources []netip.Addr) (*matcherv3.Matcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	l4Action, err := chainAction(L4Chain)
-	if err != nil {
-		return nil, err
-	}
 	byApp := map[string]*matcherv3.Matcher_OnMatch{}
 	for _, p := range httpProtocols {
 		byApp[p] = httpAction
 	}
-	plain := &matcherv3.Matcher{
-		MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
-			Input:    application,
-			TreeType: &matcherv3.Matcher_MatcherTree_ExactMatchMap{ExactMatchMap: &matcherv3.Matcher_MatcherTree_MatchMap{Map: byApp}},
-		}},
-		OnNoMatch: l4Action,
-	}
-	byProtocol := &matcherv3.Matcher_OnMatch{OnMatch: &matcherv3.Matcher_OnMatch_Matcher{Matcher: &matcherv3.Matcher{
-		MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
-			Input: transport,
-			TreeType: &matcherv3.Matcher_MatcherTree_ExactMatchMap{ExactMatchMap: &matcherv3.Matcher_MatcherTree_MatchMap{
-				Map: map[string]*matcherv3.Matcher_OnMatch{"tls": tlsAction},
+	// The protocol subtree, one per mode; they differ only in the L4 chain.
+	byProtocol := map[bool]*matcherv3.Matcher_OnMatch{}
+	for _, enforce := range []bool{false, true} {
+		l4Action, err := chainAction(l4.of(enforce))
+		if err != nil {
+			return nil, err
+		}
+		plain := &matcherv3.Matcher{
+			MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
+				Input:    application,
+				TreeType: &matcherv3.Matcher_MatcherTree_ExactMatchMap{ExactMatchMap: &matcherv3.Matcher_MatcherTree_MatchMap{Map: byApp}},
 			}},
-		}},
-		OnNoMatch: &matcherv3.Matcher_OnMatch{OnMatch: &matcherv3.Matcher_OnMatch_Matcher{Matcher: plain}},
-	}}}
+			OnNoMatch: l4Action,
+		}
+		byProtocol[enforce] = &matcherv3.Matcher_OnMatch{OnMatch: &matcherv3.Matcher_OnMatch_Matcher{Matcher: &matcherv3.Matcher{
+			MatcherType: &matcherv3.Matcher_MatcherTree_{MatcherTree: &matcherv3.Matcher_MatcherTree{
+				Input: transport,
+				TreeType: &matcherv3.Matcher_MatcherTree_ExactMatchMap{ExactMatchMap: &matcherv3.Matcher_MatcherTree_MatchMap{
+					Map: map[string]*matcherv3.Matcher_OnMatch{"tls": tlsAction},
+				}},
+			}},
+			OnNoMatch: &matcherv3.Matcher_OnMatch{OnMatch: &matcherv3.Matcher_OnMatch_Matcher{Matcher: plain}},
+		}}}
+	}
+	// An address listed twice in different modes is enforced.
+	enforced := map[string]bool{}
+	for _, s := range sources {
+		key := s.Addr.Unmap().String()
+		enforced[key] = enforced[key] || s.Enforce
+	}
 	byAddr := map[string]*matcherv3.Matcher_OnMatch{}
-	for _, a := range sources {
-		byAddr[a.Unmap().String()] = byProtocol
+	for key, enforce := range enforced {
+		byAddr[key] = byProtocol[enforce]
 	}
 	if len(byAddr) == 0 {
 		// An exact map needs an entry. This one is the unspecified address,
 		// which is never a connection's source; it maps to L4 only.
+		l4Action, err := chainAction(l4.of(true))
+		if err != nil {
+			return nil, err
+		}
 		byAddr["0.0.0.0"] = l4Action
 	}
 	return &matcherv3.Matcher{

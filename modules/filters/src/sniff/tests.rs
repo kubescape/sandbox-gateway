@@ -313,9 +313,20 @@ fn filter_sends_other_bytes_on_untouched() {
     assert_eq!(sniff().on_data(&mut f, 0), Status::Continue);
 }
 
+/// A mock socket from `pod` to `dst`:25.
+fn accepted(pod: &str, dst: &str) -> MockEnvoyListenerFilter {
+    let mut f = MockEnvoyListenerFilter::new();
+    let (pod, dst) = (pod.to_owned(), dst.to_owned());
+    f.expect_get_remote_address()
+        .returning(move || Some((pod.clone(), 40000)));
+    f.expect_get_local_address()
+        .returning(move || Some((dst.clone(), 25)));
+    f
+}
+
 #[test]
 fn filter_waits_for_bytes_and_peeks_max_read() {
-    let mut f = MockEnvoyListenerFilter::new();
+    let mut f = accepted("10.0.0.1", "203.0.113.25");
     let mut s = sniff();
     assert_eq!(s.on_accept(&mut f), Status::StopIteration);
     assert_eq!(
@@ -356,13 +367,32 @@ fn a_partial_hello_cut_by_the_timeout_is_counted_on_the_next_accept() {
     assert_eq!(http.on_data(&mut h, 0), Status::StopIteration);
     drop(http);
     // The next accept flushes exactly one.
-    let mut next = MockEnvoyListenerFilter::new();
+    let mut next = accepted("10.0.0.1", "203.0.113.25");
     counted(&mut next, TLS_TIMEOUT, 1);
     assert_eq!(
         sniff_with(timeouts.clone()).on_accept(&mut next),
         Status::StopIteration
     );
     assert_eq!(timeouts.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_known_server_first_pair_skips_the_wait() {
+    let key = crate::server_first::Key::new("10.8.0.1", "203.0.113.25", 25).unwrap();
+    crate::server_first::learn(key);
+    let mut f = accepted("10.8.0.1", "203.0.113.25");
+    counted(&mut f, L4, 1);
+    assert_eq!(sniff().on_accept(&mut f), Status::Continue);
+    // Another pod, or the same pod to another destination, still waits.
+    for (pod, dst) in [("10.8.0.2", "203.0.113.25"), ("10.8.0.1", "203.0.113.26")] {
+        let mut g = accepted(pod, dst);
+        assert_eq!(sniff().on_accept(&mut g), Status::StopIteration);
+    }
+    // No address to look up: wait.
+    let mut h = MockEnvoyListenerFilter::new();
+    h.expect_get_remote_address().returning(|| None);
+    h.expect_get_local_address().returning(|| None);
+    assert_eq!(sniff().on_accept(&mut h), Status::StopIteration);
 }
 
 #[test]
