@@ -5,7 +5,7 @@
 // writes other bytes, after -delay.
 //
 // It prints one line: "<outcome> <elapsed ms> <bytes read>", where outcome is
-// serverhello, alert:<code> or closed.
+// serverhello, alert:<code> or closed. With -micros the elapsed time is in µs.
 package main
 
 import (
@@ -34,6 +34,7 @@ func main() {
 	gap := flag.Duration("gap", 20*time.Millisecond, "with -split, wait this long between writes")
 	delay := flag.Duration("delay", 0, "wait this long after connecting before sending")
 	timeout := flag.Duration("timeout", 15*time.Second, "give up reading after this long")
+	flag.BoolVar(&micros, "micros", false, "print the elapsed time in microseconds, not milliseconds")
 	flag.Parse()
 	if *hello {
 		for i := 0; i < *count; i++ {
@@ -56,6 +57,16 @@ func main() {
 	fmt.Println(probe(*addr, [][]byte{payload}, *delay, 0, *timeout))
 }
 
+// micros prints elapsed times in µs.
+var micros bool
+
+func elapsed(start time.Time) int64 {
+	if micros {
+		return time.Since(start).Microseconds()
+	}
+	return time.Since(start).Milliseconds()
+}
+
 func probe(addr string, writes [][]byte, delay, gap, timeout time.Duration) string {
 	start := time.Now()
 	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
@@ -73,13 +84,13 @@ func probe(addr string, writes [][]byte, delay, gap, timeout time.Duration) stri
 			continue
 		}
 		if _, err := c.Write(w); err != nil {
-			return fmt.Sprintf("closed %d 0", time.Since(start).Milliseconds())
+			return fmt.Sprintf("closed %d 0", elapsed(start))
 		}
 	}
 	_ = c.SetReadDeadline(time.Now().Add(timeout))
 	buf := make([]byte, 4096)
 	n, err := io.ReadAtLeast(c, buf, 6)
-	ms := time.Since(start).Milliseconds()
+	ms := elapsed(start)
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
 		return fmt.Sprintf("timeout %d %d", ms, n)

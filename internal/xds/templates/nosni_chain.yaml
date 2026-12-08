@@ -1,0 +1,8 @@
+# One chain per original destination that sent a ClientHello with no SNI. The sniff filter
+# names such a connection after its destination ({{.ServerName}}); the matcher sends that
+# name here. The leaf is minted for the same name, with an IP SAN for the destination.
+name: {{.Name}}
+transport_socket_connect_timeout: {{.TLSConnectTimeout}}
+{{template "downstream_tls" .}}
+filters:
+{{template "hcm" .}}

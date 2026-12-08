@@ -52,7 +52,7 @@ func TestEgressGolden(t *testing.T) {
 		{ListenerFilterStock, "testdata/egress.golden.json"},
 		{ListenerFilterModule, "testdata/egress-module.golden.json"},
 	} {
-		l, err := Config{ListenerFilter: c.filter}.Egress(pods())
+		l, err := Config{ListenerFilter: c.filter}.Egress(pods(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,18 +88,18 @@ func filterNames(l *listenerv3.Listener) []string {
 
 func TestTheModuleReplacesBothInspectors(t *testing.T) {
 	// The default is stock: today's listener, which any Envoy image accepts.
-	def, err := Config{}.Egress(pods())
+	def, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stockGolden, err := Config{ListenerFilter: ListenerFilterStock}.Egress(pods())
+	stockGolden, err := Config{ListenerFilter: ListenerFilterStock}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !proto.Equal(def, stockGolden) {
 		t.Fatal("the default listener must be the stock one")
 	}
-	module, err := Config{ListenerFilter: ListenerFilterModule}.Egress(pods())
+	module, err := Config{ListenerFilter: ListenerFilterModule}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestTheModuleReplacesBothInspectors(t *testing.T) {
 	if cfg.GetFilterConfig() != nil {
 		t.Fatal("sniff takes no config: the module refuses any")
 	}
-	stock, err := Config{ListenerFilter: ListenerFilterStock}.Egress(pods())
+	stock, err := Config{ListenerFilter: ListenerFilterStock}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,17 +132,17 @@ func TestTheModuleReplacesBothInspectors(t *testing.T) {
 	if !proto.Equal(strip(module), strip(stock)) {
 		t.Fatal("the two modes differ outside the listener filters")
 	}
-	if _, err := (Config{ListenerFilter: "inspector"}).Egress(pods()); err == nil {
+	if _, err := (Config{ListenerFilter: "inspector"}).Egress(pods(), nil); err == nil {
 		t.Fatal("an unknown listener filter must be refused")
 	}
 }
 
 func TestSameSourcesGiveAnEqualListener(t *testing.T) {
-	a, err := Config{}.Egress(pods())
+	a, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := Config{}.Egress(addrs("fd00::1", "10.0.0.1", "10.0.0.2"))
+	b, err := Config{}.Egress(addrs("fd00::1", "10.0.0.1", "10.0.0.2"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func chainNames(l *listenerv3.Listener) []string {
 }
 
 func TestThreeChainsWithNoMatchOfTheirOwn(t *testing.T) {
-	l, err := Config{}.Egress(pods())
+	l, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func chainOf(t *testing.T, l *listenerv3.Listener, on *matcherv3.Matcher_OnMatch
 }
 
 func TestTheMatcherPicksTheChainByProtocol(t *testing.T) {
-	l, err := Config{}.Egress(pods())
+	l, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,11 +244,11 @@ func TestTheMatcherPicksTheChainByProtocol(t *testing.T) {
 }
 
 func TestSourceChangesTouchOnlyTheMatcher(t *testing.T) {
-	before, err := Config{}.Egress(pods())
+	before, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, err := Config{}.Egress(addrs("10.0.0.1", "10.0.0.7"))
+	after, err := Config{}.Egress(addrs("10.0.0.1", "10.0.0.7"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestSourceChangesTouchOnlyTheMatcher(t *testing.T) {
 }
 
 func TestNoSourcesStillBuilds(t *testing.T) {
-	l, err := Config{}.Egress(nil)
+	l, err := Config{}.Egress(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,7 @@ func TestNoSourcesStillBuilds(t *testing.T) {
 }
 
 func TestTheTLSChainMintsOnDemandAndBoundsTheHandshake(t *testing.T) {
-	l, err := Config{}.Egress(pods())
+	l, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestTheTLSChainMintsOnDemandAndBoundsTheHandshake(t *testing.T) {
 }
 
 func TestTimeoutsAreConfigurable(t *testing.T) {
-	l, err := Config{TLSConnectTimeout: 2500 * time.Millisecond, ListenerFilterTimeout: 800 * time.Millisecond}.Egress(pods())
+	l, err := Config{TLSConnectTimeout: 2500 * time.Millisecond, ListenerFilterTimeout: 800 * time.Millisecond}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +344,7 @@ func TestTimeoutsAreConfigurable(t *testing.T) {
 }
 
 func TestEveryConnectionGoesToItsOriginalDestination(t *testing.T) {
-	l, err := Config{}.Egress(pods())
+	l, err := Config{}.Egress(pods(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

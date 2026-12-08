@@ -449,3 +449,88 @@ func TestAFloodOfUniqueHostsDoesNotEvictAHotEntry(t *testing.T) {
 		t.Fatalf("%d lookups; flood-0 should have been evicted", dns.calls)
 	}
 }
+
+func TestTheHostRuleOnANoSNIChain(t *testing.T) {
+	const name = "ip-203-0-113-5-p443.nosni.invalid"
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"example.org": addrs("203.0.113.5")}}
+	strict := newHostCache(dns.resolve, nil)
+	named := newHostCache(dns.resolve, nil)
+	named.noSNINamedHost = true
+	for _, tc := range []struct {
+		name, authority, dst string
+		strict, named        bool
+	}{
+		{"Host is the destination IP", "203.0.113.5", "203.0.113.5:443", false, false},
+		{"Host is the destination IP with a port", "203.0.113.5:443", "203.0.113.5:443", false, false},
+		{"Host is another IP", "198.51.100.9", "203.0.113.5:443", true, true},
+		// A named Host goes upstream as the SNI and the certificate is checked against it.
+		{"Host is a name, even one resolving to the destination", "example.org", "203.0.113.5:443", true, false},
+		{"empty Host", "", "203.0.113.5:443", true, true},
+		{"IPv6 Host and destination", "[2001:db8::5]", "[2001:db8::5]:443", false, false},
+		{"IP Host, no destination", "203.0.113.5", "", true, true},
+	} {
+		if got := strict.hostUnverified(context.Background(), tc.authority, name, tc.dst); got != tc.strict {
+			t.Errorf("strict, %s: unverified = %v, want %v", tc.name, got, tc.strict)
+		}
+		if got := named.hostUnverified(context.Background(), tc.authority, name, tc.dst); got != tc.named {
+			t.Errorf("named Host allowed, %s: unverified = %v, want %v", tc.name, got, tc.named)
+		}
+	}
+	if dns.calls != 0 {
+		t.Fatalf("%d lookups: the no-SNI rule never resolves", dns.calls)
+	}
+	// Negative control: the same Host with a real SNI is checked against the SNI.
+	if strict.hostUnverified(context.Background(), "203.0.113.5", "api.example.com", "203.0.113.5:443") != true {
+		t.Fatal("an IP Host on an SNI connection passed")
+	}
+}
+
+func tlsAttrs(src, dst, sni string) map[string]*structpb.Struct {
+	s, _ := structpb.NewStruct(map[string]any{"source.address": src, "destination.address": dst, "connection.requested_server_name": sni})
+	return map[string]*structpb.Struct{"envoy.filters.http.ext_proc": s}
+}
+
+func TestANoSNIConnectionIsRecordedAsHavingNoSNI(t *testing.T) {
+	f := allowAll()
+	_, h := start(t, Config{Evaluator: f})
+	send := func(authority, sni string) {
+		t.Helper()
+		st := h.stream(t)
+		must(t, st.Send(&extprocv3.ProcessingRequest{
+			Attributes: tlsAttrs(testSource, "203.0.113.5:443", sni),
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", authority)}}}))
+		if r := recv(t, st); r.GetImmediateResponse() == nil {
+			sendBody(t, st, reqBody, true)
+			recv(t, st)
+		}
+		must(t, st.CloseSend())
+	}
+	send("203.0.113.5", "ip-203-0-113-5-p443.nosni.invalid")
+	rec := h.waitRecords(t, 1)[0]
+	if !rec.NoSNI || rec.HostUnverified || rec.C7().Gateway["no_sni"] != true {
+		t.Fatalf("no_sni %v, host_unverified %v, verdict record %v", rec.NoSNI, rec.HostUnverified, rec.C7().Gateway["no_sni"])
+	}
+	send("example.org", "ip-203-0-113-5-p443.nosni.invalid")
+	if rec = h.waitRecords(t, 2)[1]; !rec.NoSNI || !rec.HostUnverified || !f.lastRequest().HostUnverified {
+		t.Fatalf("a named Host on a no-SNI chain: no_sni %v, host_unverified %v", rec.NoSNI, rec.HostUnverified)
+	}
+	// Negative control: a real SNI is not "no SNI".
+	send("api.example.com", "api.example.com")
+	if rec = h.waitRecords(t, 3)[2]; rec.NoSNI || rec.HostUnverified {
+		t.Fatalf("an SNI connection: no_sni %v, host_unverified %v", rec.NoSNI, rec.HostUnverified)
+	}
+	if _, ok := rec.C7().Gateway["no_sni"]; ok {
+		t.Fatal("no_sni in the verdict record of an SNI connection")
+	}
+}
+
+func TestTheNamedHostSwitchReachesTheHostCheck(t *testing.T) {
+	s := New(Config{NoSNINamedHost: true})
+	if !s.hosts.noSNINamedHost {
+		t.Fatal("NoSNINamedHost did not reach the host check")
+	}
+	if New(Config{}).hosts.noSNINamedHost {
+		t.Fatal("named Hosts allowed by default")
+	}
+}

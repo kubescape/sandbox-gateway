@@ -17,6 +17,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/kubescape/sandbox-gateway/pkg/capture"
 	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
@@ -64,8 +65,14 @@ func TestRoutesGolden(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if len(rcs) != 2 || rcs[0].GetName() != "egress_tls" || rcs[1].GetName() != "egress_http" {
+		if len(rcs) != 3 || rcs[0].GetName() != "egress_tls" || rcs[1].GetName() != "egress_http" || rcs[2].GetName() != "egress_nosni" {
 			t.Fatalf("%s: route configurations %v", c.name, rcs)
+		}
+		// The no-SNI chains route as the TLS chain does; only the name and cluster may differ.
+		nosniRC := proto.Clone(rcs[2]).(*routev3.RouteConfiguration)
+		nosniRC.Name = rcs[0].GetName()
+		if !proto.Equal(nosniRC, rcs[0]) {
+			t.Fatalf("%s: egress_nosni routes differ from egress_tls's", c.name)
 		}
 		raw, err := protojson.Marshal(rcs[0])
 		if err != nil {

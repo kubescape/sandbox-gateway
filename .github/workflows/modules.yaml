@@ -59,7 +59,7 @@ jobs:
 
   # A few minutes per PR, half an hour nightly. A crash prints the input as Base64.
   fuzz:
-    name: Fuzz classify
+    name: Fuzz classify and nosni
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -75,6 +75,10 @@ jobs:
         env:
           SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && '1800' || '180' }}
         run: cargo "+$FUZZ_TOOLCHAIN" fuzz run classify -- -max_total_time="$SECONDS_TO_RUN" -max_len=24576 -timeout=10
+      - name: Fuzz nosni
+        env:
+          SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && '300' || '60' }}
+        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run nosni -- -max_total_time="$SECONDS_TO_RUN" -max_len=256 -timeout=10
 
   image:
     name: Envoy image with modules (amd64, arm64)
@@ -121,6 +125,10 @@ jobs:
                   "@type": type.googleapis.com/envoy.extensions.filters.listener.dynamic_modules.v3.DynamicModuleListenerFilter
                   dynamic_module_config: { name: sandbox_gateway, do_not_close: true }
                   filter_name: sniff
+                  # The settings the node controller sends with no-SNI chains on.
+                  filter_config:
+                    "@type": type.googleapis.com/google.protobuf.StringValue
+                    value: '{"nosni":{"cluster":"c","timeout_ms":750,"cache_ms":10000}}'
               filter_chains:
               - filters:
                 - name: tcp

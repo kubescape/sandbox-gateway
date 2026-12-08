@@ -7,7 +7,7 @@ scope: repo
 
 # Node controller
 
-The node controller is the gateway's control process on one node. It serves Envoy its listeners, the routes of its two HTTP chains and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the listeners and routes are built by `internal/xds`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`.
+The node controller is the gateway's control process on one node. It serves Envoy its listeners, the routes of its two HTTP chains and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the listeners and routes are built by `internal/xds`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`; the chains for ClientHellos with no SNI are `internal/nosni`.
 
 The plan the node controller was built from is `docs/superpowers/plans/2026-11-24-node-controller.md`.
 
@@ -46,32 +46,70 @@ Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0
 
 Where the two differ: `sniff` drains CR/LF before an HTTP/1 request line and sends it to the HTTP chain (the stock inspectors send it to L4), and closes a connection whose bytes look like TLS but are not a ClientHello it accepts (the stock inspectors send it to L4, uninspected). A ClientHello that stalls past the timeout goes to the TLS chain with `sniff` (with no requested server name), and to L4 with the stock inspectors. With either, a client that sends nothing for more than the timeout and then a ClientHello goes to L4.
 
-It has three chains, rendered from `internal/xds/templates/`:
+It has three chains, plus one per no-SNI destination, rendered from `internal/xds/templates/`:
 
 | Chain | Gets | Then |
 |---|---|---|
 | `tls` (`tls_chain.yaml`) | every TLS ClientHello, whatever its SNI | TLS terminated with a leaf for the SNI, `ext_proc`, TLS to the original destination (`orig_dst_tls`) |
 | `http` (`http_chain.yaml`) | an HTTP/1 request line or the HTTP/2 preface, on any port | `ext_proc`, the original destination (`orig_dst`) |
 | `l4` (`l4_chain.yaml`) | everything else, and nothing before the timeout | `tcp_proxy` to the original destination (`orig_dst`) |
+| `nosni` (`nosni_chain.yaml`) | with no-SNI chains on, only the bare name `nosni.invalid`, which no connection carries | keeps the `egress_nosni` routes subscribed; see "No SNI" |
+| `nosni-<destination>` (`nosni_chain.yaml`) | with the module only: a ClientHello with no SNI to that original destination | TLS terminated with a leaf whose IP SAN is the destination, `ext_proc`, TLS to the original destination (`orig_dst_tls`); see "No SNI" |
 
-A matcher (`filter_chain_matcher`) picks the chain. The first level is the source address: only a pod on this node that a policy object with an `http` section selects (see "Node view") reaches a chain; any other source gets none and is reset. Under it, transport protocol `tls` goes to `tls`; otherwise application protocol `'http/1.1'`, `'http/1.0'` or `'h2c'` goes to `http`; anything else to `l4`. Pod addresses are in the matcher and never in a chain, so pods coming and going change the matcher in place and drain nothing. The chains change only with a listener-wide setting, which means a restart.
+A matcher (`filter_chain_matcher`) picks the chain. The first level is the source address: only a pod on this node that a policy object with an `http` section selects (see "Node view") reaches a chain; any other source gets none and is reset. Under it, transport protocol `tls` goes to `tls`, unless the requested server name is a no-SNI chain's made-up name (an exact match on the server name), which goes to that chain; otherwise application protocol `'http/1.1'`, `'http/1.0'` or `'h2c'` goes to `http`; anything else to `l4`. Pod addresses are in the matcher and never in a chain, so pods coming and going change the matcher in place and drain nothing. The chains change only with a listener-wide setting, which means a restart, and when a no-SNI chain is added or released. That adds or removes one chain and its matcher entry and leaves every other chain as it was, so Envoy updates the listener in place and drains nothing else.
 
 The TLS chain:
 
-- picks its certificate with `on_demand_secret` and the `sni` mapper, over the ADS stream. A ClientHello with no SNI asks for the mapper's `default_value`, `no-sni.refused.invalid`, which the node controller always refuses, so that handshake fails at once;
+- picks its certificate with `on_demand_secret` and the `sni` mapper, over the ADS stream. A ClientHello with no SNI asks for the mapper's `default_value`, `no-sni.refused.invalid`, which the node controller always refuses, so that handshake fails at once. That is what happens with the stock inspectors, with `-nosni-chain-cap=0`, and to a ClientHello that stalls past the listener filter timeout; otherwise the module gives it a no-SNI chain;
 - has `transport_socket_connect_timeout` (5 s, `-tls-connect-timeout`). Envoy has no other bound on a handshake waiting for its leaf: `initial_fetch_timeout` only warns;
 - turns off both session-resumption modes, which on-demand secrets need;
 - re-originates TLS with `auto_sni`, which takes the name from the `Host`, and sends no SNI for an IP `Host`. The upstream certificate is checked against the same name, or the IP by exact match.
 
-Both HTTP chains share one connection manager (`hcm.yaml`):
+The HTTP chains share one connection manager (`hcm.yaml`):
 
 - `ext_proc` in `FULL_DUPLEX_STREAMED` mode with `failure_mode_allow: false` and `message_timeout: 15s`, passing `source.address`, `destination.address`, `connection.requested_server_name` and `request.protocol`;
-- routes over RDS (`rds`, route configuration `egress_tls` or `egress_http`, on the same ADS stream, `initial_fetch_timeout: 0s`), so a route change replaces no chain; see "Body mode per route";
+- routes over RDS (`rds`, route configuration `egress_tls`, `egress_http` or, on every no-SNI chain, `egress_nosni`, on the same ADS stream, `initial_fetch_timeout: 0s`), so a route change replaces no chain; see "Body mode per route";
 - one virtual host for every `Host`; policy runs on the `Host` in the processor;
 - `accept-encoding: identity` on the upstream request of a streamed route only, after `ext_proc`, and `alt-svc` removed from responses;
 - the remote address from the socket (`use_remote_address`, `skip_xff_append`), and WebSocket upgrades allowed.
 
 The listener never parses PROXY protocol: the pod writes the first bytes of the connection, and the pod's identity is keyed on the remote address.
+
+## No SNI: a chain per destination
+
+A ClientHello with no SNI (a client that dials an IP literal) gives Envoy's on-demand certificate no name to pick a leaf by. With `-listener-filter=module`, the `sniff` filter gives such a connection a chain of its own, keyed on its original destination. The node controller side is `internal/nosni`; the filter side is in `docs/features/envoy-modules.md`.
+
+1. The filter names the connection after its original destination: `ip-a-b-c-d-pPORT.nosni.invalid`, or `ip6-<RFC 5952 address, ':' as '-'>-pPORT.nosni.invalid`. The IPv6 form waits for the listener to take IPv6. An IPv4-mapped address takes the IPv4 form. Both sides make the same names: `modules/wire/testdata/nosni-names.txt` holds vectors that both test suites read.
+2. If the filter confirmed that destination's chain in the last 10 s, it sets the name and the connection goes on. Otherwise it holds the socket and posts `{"destination":"ip:port"}` to `POST /v1/nosni-chains` on the node controller: cluster `node_controller`, the gateway socket. The callout is bounded by 3/4 of the listener filter timeout (750 ms), so the filter decides before Envoy's timeout sends the connection on unnamed.
+3. The node controller adds the destination's chain, sets the listeners, and answers 200 once Envoy has ACKed a listener version that holds it. It answers 429 at the cap or the mint rate limit, 400 for a bad destination, and 503 when Envoy did not accept the chain in time. The wait for the ACK is the callout bound less 250 ms, so 500 ms by default.
+4. On 200 the filter sets the name and continues, and the held socket matches the new chain. On anything else, or no answer in time, the filter closes the socket.
+
+**The chain.** It is rendered from `nosni_chain.yaml` and named `nosni-` plus the first label of the made-up name. The matcher picks it by the made-up name. Its certificate is on demand with the `static_name` mapper, from a secret named after the made-up name. The minter mints that secret with an IP SAN for the destination and no DNS SAN, so a client that dialed the IP verifies it.
+
+Its connection manager is the TLS chain's, but with stat prefix and route configuration `egress_nosni`. That route configuration has the same routes as `egress_tls`, but it always goes to `orig_dst_tls`, even when `-tls-cluster` points the TLS chain at a mock: the upstream certificate check is part of the host rule. Envoy re-originates TLS with `auto_sni`:
+- an IP `Host` sends no SNI, and the certificate is checked against the IP by exact match, so a `Host` that names another IP fails with 503;
+- a named `Host` is sent as the SNI, and the certificate is checked against it.
+
+**The warm chain.** With no-SNI chains on, the listener always has one more chain, `nosni`, which the matcher reaches only by the bare suffix `nosni.invalid`. The filter never makes that name and closes a ClientHello that sends it, and the minter refuses its secret. It is there so that Envoy is subscribed to `egress_nosni` from the start. Without it, the first real chain is also the first to name `egress_nosni`: Envoy ACKs that listener, then warms it until the routes arrive, and the held connection goes on to the old chains and fails its handshake. The integration test caught exactly that on the first connection. With the routes already held, Envoy applies a new chain in place, before it ACKs.
+
+The processor's host rule for these connections (Host must be the destination IP, unless `-nosni-named-host`) is in `docs/features/processor.md`.
+
+**Rules.**
+- **Cap.** At most 64 destinations (`-nosni-chain-cap`). Past it a new destination is refused with 429 and counted in `RefusedOverCap`, and the filter closes the connection at once. Existing chains keep working. `-nosni-chain-cap=0` turns the path off: the filter gets no callout settings, and such a handshake fails as it does with the stock inspectors.
+- **Mint rate limit.** A new destination takes a token from the node's mint bucket (`-mint-rate`). It waits for one at most until the callout would give up, then is refused with 429. Its leaf then takes no token and no slot under `-name-cap`, since the chain already paid for both. The leaf is still cached, renewed and released like any other.
+- **Coalesced pushes.** Every push re-sends the whole listener. New destinations asked for within 10 ms go in one push, and those asked for while a push waits for Envoy's ACK go in the next. Concurrent asks for one destination share its push and its token.
+- **Idle release.** A chain not asked for in 10 minutes (`-nosni-idle-after`) is released, and the next listener leaves it out. The filter asks again for a destination at most 10 s after it last confirmed it, and only when a new connection comes, so a chain stays as long as new connections arrive. A connection that stays open longer than the idle time to a destination with no new connections is drained when its chain goes. That is a known gap: a usage signal from the access log could keep the chain.
+- **Adding drains nothing.** Adding a chain adds one chain and one matcher entry, and every other chain is unchanged, so Envoy updates the listener in place and drains no connection. The integration test holds 20 connections across an add. Removing a chain drains that chain only.
+- **The namespace.** Only these chains mint under `.nosni.invalid`. The minter refuses such a name unless it is the exact spelling `nosni.Name` gives and its chain exists. The filter closes a ClientHello that sends a name under `.nosni.invalid` itself (counted in `sniff_tls_denied`), so no client SNI reaches a no-SNI chain.
+
+  One gap remains: a ClientHello that stalls past the listener filter timeout reaches the TLS chain with no server name set, and the `sni` mapper there asks for the SNI in the handshake. If that SNI is the made-up name of an existing chain, its leaf is served. Nothing is gained by that. The leaf names an address the client did not connect to, the processor checks the connection's real destination, and only names that already have a chain can be asked for. The SDS ask carries no chain, so the minter cannot tell the two apart.
+- **A node controller restart** loses the set. The first listener it pushes has no no-SNI chains, so their connections are drained. For up to 10 s the filter may still name a destination whose chain is gone, and that handshake fails; after that the filter asks again.
+
+The debug page shows `nosni`: `Chains`, `Cap`, `Added`, `Reused`, `RefusedOverCap`, `RefusedRate`, `RefusedBad`, `Failed` (not accepted in time) and `Released`. Envoy counts `sniff_nosni` (connections named), `sniff_nosni_callout`, `sniff_nosni_refused` and the histogram `sniff_nosni_callout_ms`.
+
+**Measured** on the integration stack (Docker on a laptop, Envoy 1.40.2), as the time from connect to ServerHello: the first connection to a destination took 26 ms, callout, push and ACK included; the next 20 had a median of 0.52 ms. A destination past the cap was closed in 1 ms. One run; confirm on a real cluster.
+
+**What the chart needs:** `-nosni-chain-cap` and `-nosni-idle-after` as values, set with `-listener-filter=module`. Each chain costs Envoy a filter chain, a connection manager and a leaf (about 27 KiB for the leaf alone), and every push re-sends all of them, so the cap bounds both memory and push size.
 
 ### The original destination
 
@@ -120,13 +158,13 @@ For the Envoy container of the gateway DaemonSet, the chart must set a memory li
 
 ## Reconcile
 
-`internal/controller` rebuilds the routes and both listeners when the node view changes (pods or policy objects), when the capture config changes, and every 30 seconds, and hands them to the ADS server, which pushes only what changed. Changes that land within 100 ms of each other are built once. The routes are set before the listeners, which name them. Nothing is built before the node view has synced: a listener from half a view would reset pods it does not know yet. Certificates are not part of the loop.
+`internal/controller` rebuilds the routes and both listeners when the node view changes (pods or policy objects), when the capture config changes, and every 30 seconds, and hands them to the ADS server, which pushes only what changed. Changes that land within 100 ms of each other are built once. The routes are set before the listeners, which name them. Nothing is built before the node view has synced: a listener from half a view would reset pods it does not know yet. Certificates are not part of the loop. A new no-SNI chain runs the same build at once, outside the loop's timing, and one build runs at a time.
 
 ## ADS
 
 `internal/ads.Server` serves the delta Aggregated Discovery Service; the state-of-the-world transport is refused.
 
-- **Listeners.** Each listener has a version, the hash of its encoding. A stream gets the listeners whose version differs from what it holds and `removed_resources` for any it holds that are gone. A reconnecting Envoy sends the versions it holds in `initial_resource_versions`, so nothing it already has is sent again; when it already holds every current listener, that counts as accepted, since no ACK will come. For routes, which go only to subscribed names, that holds only once Envoy holds every current route configuration; a reconnect holding `egress_tls` alone is not an acceptance of the set. ACKs and NACKs are tracked by nonce; a NACK is logged with its reason and Envoy keeps the last listeners it accepted.
+- **Listeners.** Each listener has a version, the hash of its encoding. A stream gets the listeners whose version differs from what it holds and `removed_resources` for any it holds that are gone. A reconnecting Envoy sends the versions it holds in `initial_resource_versions`, so nothing it already has is sent again; when it already holds every current listener, that counts as accepted, since no ACK will come. For routes, which go only to subscribed names, that holds only once Envoy holds every current route configuration; a reconnect holding `egress_tls` alone is not an acceptance of the set. ACKs and NACKs are tracked by nonce; a NACK is logged with its reason and Envoy keeps the last listeners it accepted. Each listener version set gets a sequence number, and `WaitListenersAcked` returns once Envoy accepted that version or a later one, or fails once such a version was refused. A new no-SNI chain waits on it.
 - **Routes.** The same, for the route configurations, except that a stream gets only the names Envoy subscribed to (Envoy subscribes when a listener names them over `rds`). A route NACK is tracked apart from a listener NACK (`/stats`, `routes`) and kicks the reconcile loop. Each push pass takes one snapshot of every kind under one lock and pushes routes, then listeners, from it. The reconcile loop sets routes before listeners, so a pushed listener never comes ahead of the routes set before it, and a host that newly needs its body is never briefly headers-only. (Reading each kind on its own let a pass push the old routes and then a listener set a moment later.)
 - **Secrets.** Every name Envoy asks for gets an answer: a leaf, or the name in `removed_resources`, which fails that handshake at once. A refusal is not cached by Envoy; it asks again on the next connection. A stream that ends while a name waits has no one left to answer.
 - **Reconnects.** Names Envoy held on the old stream arrive in `initial_resource_versions`. They are adopted without the rate limit, since they were admitted once. A name whose version is current is not sent again. One held from before a node controller restart is minted again and pushed. Names Envoy was still waiting for are asked again in the subscribe list and go through the normal path. Adoption stops as soon as the stream closes.
@@ -136,7 +174,7 @@ For the Envoy container of the gateway DaemonSet, the chart must set a memory li
 
 `internal/ads.Minter` decides which names get a leaf.
 
-- **Any SNI.** A name is minted if it is a hostname outside the reserved `.invalid` domain. That keeps the no-SNI default and the synthetic namespace the listener filter will use (`*.nosni.invalid`) out of reach of the SNI path. Names under `svc` and `cluster.local`, and those names themselves, are refused too, because the operator's intermediate may not sign them. In-cluster traffic is redirected like any other egress, so TLS to such a name fails at the handshake. Short in-cluster names (`my-svc`, `my-svc.ns`) cannot be told apart from other hostnames by the SNI alone, so they are minted. The refused ones are counted as `RefusedInCluster`, apart from the other refused names (`RefusedName`), on the debug page only for now. An IP literal sent as SNI is refused: leaves with an IP SAN come only from the SNI-less path. (`ca.Authority` mints an IP SAN for an IP name, for that path.) A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
+- **Any SNI.** A name is minted if it is a hostname outside the reserved `.invalid` domain. That keeps the no-SNI default out of reach of the SNI path. A made-up no-SNI name (`*.nosni.invalid`) is minted only while its chain exists, with an IP SAN (see "No SNI"). Names under `svc` and `cluster.local`, and those names themselves, are refused too, because the operator's intermediate may not sign them. In-cluster traffic is redirected like any other egress, so TLS to such a name fails at the handshake. Short in-cluster names (`my-svc`, `my-svc.ns`) cannot be told apart from other hostnames by the SNI alone, so they are minted. The refused ones are counted as `RefusedInCluster`, apart from the other refused names (`RefusedName`), on the debug page only for now. An IP literal sent as SNI is refused: leaves with an IP SAN come only from the SNI-less path. (`ca.Authority` mints an IP SAN for an IP name and for a made-up no-SNI name.) A name is cached under the spelling Envoy asked for; two spellings that differ in case share one leaf.
 - **Cap.** At most 5000 names are cached (`-name-cap`), new names in flight included. A new name past the cap is refused and counted in `refusedOverCap`; cached names keep working.
 - **Global mint rate limit.** New names take a token from one node-wide bucket: 100 per second (`-mint-rate`), burst 50 (`-mint-burst`). A name that finds no token waits for one, up to 1.5 s (`-mint-max-delay`). One whose wait would be longer is refused at once, without waiting first. Both the delayed and the refused names count in `mintRateLimited`. Cached names, renewals and adopted names never take a token. The ask is one SNI with no pod, so the limit cannot be per pod: one pod can use up the node's budget, and new names then fail their handshake for every pod on the node while cached names keep working.
 - **One mint per name.** Concurrent asks for the same new name share one mint.
@@ -259,7 +297,9 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-listener-port`, `-health-port` | 18443, 18444 | the redirect and health listeners |
 | `-listener-filter-timeout` | 1s | wait for a client's first bytes before L4 |
 | `-listener-filter` | `stock` | protocol detection: `stock` (Envoy's inspectors) or `module` (the `sniff` filter; needs the gateway's Envoy image) |
-| `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS chain |
+| `-tls-connect-timeout` | 5s | `transport_socket_connect_timeout` on the TLS and no-SNI chains |
+| `-nosni-chain-cap` | 64 | with `-listener-filter=module`: most destinations with a no-SNI chain; 0 turns no-SNI chains off |
+| `-nosni-idle-after` | 10m | release a no-SNI chain not asked for in this long; negative never releases |
 | `-tls-cluster` | `orig_dst_tls` | the bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock |
 | `-processor-health-socket` | `/run/kubescape-sandbox/processor-health.sock` | read for the node status |
 | `-report-receiver-url` | | base URL (https) the capture config is downloaded from; empty turns the download off |
@@ -355,6 +395,21 @@ Pods the view leaves out:
 | Routes | nothing before Envoy asks; only subscribed names; ACK tracked and a NACK kept apart from the listeners'. Negative control: a change to an unsubscribed name sends nothing |
 | A route change pushes no listener | after a route change only a route response comes. Negative control: a listener change pushes the listener |
 | Routes across a reconnect | held route versions are not sent again. Negative control: a stale one is |
+| The wait for Envoy | `WaitListenersAcked` returns on the ACK of the version waited for or a later one, fails on a NACK of it, and times out with no answer; a reconnect holding every listener answers it too |
+| No-SNI leaves | a made-up name is refused until its chain exists, then minted with the destination's IP SAN and no DNS SAN, taking no token and no cap slot; other spellings are refused even when the hook says yes. `Admit` shares the mint bucket and refuses at once when the token would come after the caller's deadline |
+
+`internal/nosni` checks the chains with a fake Envoy that ACKs after a delay, under `-race`. Every test below was run once with the code it checks broken, and failed:
+
+| Rule | Check |
+|---|---|
+| Names | the shared vectors (`modules/wire/testdata/nosni-names.txt`) give the same names in Go and Rust; `Parse` takes only the exact spelling `Name` gives. Fuzzed: `FuzzParse`, `FuzzName`, `FuzzParseRequest` |
+| Add waits for Envoy | a new chain returns only after Envoy accepted it; a known one returns at once with no push |
+| Coalescing | 40 asks for 20 new destinations make at most 3 pushes (broken: 20); asks that come while a push waits for its ACK go in one next push |
+| Cap, rate limit, failures | past the cap a new chain is refused and others keep working; a refused token drops the chain unpushed; a chain Envoy does not accept in time, or a failed push, is dropped and the next listener is asked for; a chain waiting for its token is not in the listener |
+| Idle release | a chain not asked for in `IdleAfter` goes, one asked for again stays, and its leaf may no longer be minted |
+| The HTTP answer | 200 with the name, 429 at the cap or rate limit, 400 for a bad body, 503 when Envoy does not accept it |
+
+`internal/xds/nosni_test.go`: each destination gets a chain with its own `static_name` secret and the TLS chain's connection manager (stat prefix and routes `egress_nosni`); the matcher sends only the made-up name to it (SNI traffic to the same IP goes to `tls`); adding a chain leaves every other chain and the sniff filter's config unchanged, so Envoy updates in place; the sniff filter gets its callout settings only with no-SNI chains on. `internal/extproc`: the host rule on a no-SNI chain, with and without `-nosni-named-host`, makes no lookup, and the record says `no_sni`.
 
 `internal/intermediate` runs the client against an `httptest` issuer that signs the way the operator does and serves TLS from a root-signed leaf. Each security check has a negative control: the test case that must fail when that check is removed was run with the check removed, and failed.
 
@@ -420,7 +475,7 @@ Pods the view leaves out:
 | Rule | Check |
 |---|---|
 | Any SNI is decrypted | a call to a random `*.example.org` name verifies against the gateway root only, completes, and the minted count grows |
-| Refusals fail fast | a `.invalid` name, an IP-literal SNI and a ClientHello with no SNI each fail the handshake in under 1.5 s and are counted. Negative control: the same probe with a plain name gets a ServerHello |
+| Refusals fail fast | a `.invalid` name, an IP-literal SNI and, with the stock inspectors, a ClientHello with no SNI each fail the handshake in under 1.5 s and are counted. Negative control: the same probe with a plain name gets a ServerHello |
 | A hung leaf is bounded | with the node controller paused, a new name's handshake ends after the 3 s `transport_socket_connect_timeout` |
 | Plain HTTP | a request from the second client goes through the `http` chain to the mock's HTTP port, and the processor records it |
 | L4 | bytes that are neither TLS nor HTTP go through the `l4` chain to the original destination, and so does a client that sends nothing before the listener filter timeout; a connection with no recorded destination is not forwarded |
@@ -440,6 +495,12 @@ Pods the view leaves out:
 | Slow header answers | with the processor answering request headers after 1 s (`-fault-delay-request-headers`), a headers-only request gets `200`. Negative control: without `message_timeout` it got `504` (measured before the setting was added) |
 | First match in Envoy | `hostPrefix: api.` full before `host: api.anthropic.com` headers: Envoy streams `api.anthropic.com` (the negative control above) |
 | A 253-character rule host | Envoy accepts the routes (no route NACK) |
+| No SNI, first and later connections | the first ClientHello with no SNI to the mock's TLS address waits for one callout and gets a ServerHello; 20 more get one with no callout (the callout counter does not move). The run prints both times |
+| No SNI, the leaf | curl to `https://172.30.0.30/` through the gateway verifies the leaf's IP SAN against the gateway root; the request goes through `nosni-ip-172-30-0-30-p443` to the original destination over TLS, and the record says `no_sni` |
+| No SNI, the host rule | a `Host` naming another IP gets 503 (`CERTIFICATE_VERIFY_FAILED` upstream) and is `host_unverified`; a named `Host` the upstream certificate holds gets 200 but stays `host_unverified` with `-nosni-named-host` off. The upstream is the mock with a leaf from a CA Envoy trusts in place of the system bundle |
+| No SNI, SNI to the same IP | an SNI call to the same destination stays on `tls`; a ClientHello that sends a made-up name itself is closed |
+| No SNI, adding drains nothing | 20 no-SNI connections held open while another destination's chain is added all answer afterwards, and `listener_in_place_updated` rises. The last check of the run is the negative control: a changed chain cuts a live stream |
+| No SNI, the cap | with `-nosni-chain-cap 2`, a third destination is closed in under 900 ms, counted, and the existing chains keep working |
 | Processor limits | with `-max-pod-requests=1`, then `-max-node-requests=1`: a second inference request while a slow one holds the slot gets Anthropic's 529 `overloaded_error` and the slow one completes; the health path stays 200; the node is overloaded for the node limit only; the next request goes through |
 
 Not covered here: the rate limit (the unit tests cover it).

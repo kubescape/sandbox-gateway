@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kubescape/sandbox-gateway/internal/ca"
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 )
 
 // DefaultName is the name Envoy asks for when a ClientHello has no SNI. It is
@@ -57,7 +58,11 @@ type MinterConfig struct {
 	// ReadmitWithin lets a name released as idle this long ago come back
 	// without a rate-limit token. Default 24h.
 	ReadmitWithin time.Duration
-	Now           func() time.Time
+	// NoSNIChain reports whether a made-up no-SNI name (nosni.Name) has a chain. Only such a
+	// name is minted under nosni.Suffix, with an IP SAN, and it takes no token or cap slot: its
+	// chain took those. Nil refuses every one.
+	NoSNIChain func(name string) bool
+	Now        func() time.Time
 	// Sleep waits d or until ctx ends. Tests replace it.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
@@ -174,7 +179,7 @@ func inCluster(name string) bool {
 
 // Mintable reports whether name may ever get a leaf on the SNI path: a
 // hostname outside the neverMinted domains. An IP literal is refused;
-// IP-SAN leaves come only from the SNI-less path.
+// IP-SAN leaves come only from the SNI-less path (NoSNIChain).
 func Mintable(name string) bool {
 	if !validHostname(name) {
 		return false
@@ -225,7 +230,14 @@ func (m *Minter) Adopt(ctx context.Context, name string) (ca.Leaf, error) {
 }
 
 func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, error) {
-	if !Mintable(name) {
+	capped := true
+	if nosni.IsName(name) {
+		if _, ok := nosni.Parse(name); !ok || m.cfg.NoSNIChain == nil || !m.cfg.NoSNIChain(name) {
+			m.refusedName.Add(1)
+			return ca.Leaf{}, ErrRefusedName
+		}
+		limited, capped = false, false
+	} else if !Mintable(name) {
 		if validHostname(name) && inCluster(name) {
 			m.refusedInCluster.Add(1)
 			return ca.Leaf{}, ErrInClusterName
@@ -257,7 +269,7 @@ func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, e
 				return ca.Leaf{}, ctx.Err()
 			}
 		}
-		if len(m.names)+m.inFlight >= m.cfg.Cap {
+		if capped && len(m.names)+m.inFlight >= m.cfg.Cap {
 			m.mu.Unlock()
 			m.refusedOverCap.Add(1)
 			return ca.Leaf{}, ErrOverCap
@@ -275,6 +287,36 @@ func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, e
 	}
 }
 
+// Admit takes a token from the mint rate limit for a new no-SNI chain, waiting as Get would,
+// but never past ctx's deadline.
+func (m *Minter) Admit(ctx context.Context) error {
+	return m.take(ctx)
+}
+
+// take reserves a rate-limit token and waits for it, at most MaxDelay and never past ctx's deadline.
+func (m *Minter) take(ctx context.Context) error {
+	wait, ok := m.lim.reserve(m.cfg.Now())
+	if ok && wait > 0 {
+		if d, has := ctx.Deadline(); has && m.cfg.Now().Add(wait).After(d) {
+			m.lim.cancel()
+			ok = false
+		}
+	}
+	if !ok {
+		m.rateLimited.Add(1)
+		m.refusedRate.Add(1)
+		return ErrRateLimited
+	}
+	if wait > 0 {
+		m.rateLimited.Add(1)
+		if err := m.cfg.Sleep(ctx, wait); err != nil {
+			m.lim.cancel()
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Minter) mint(ctx context.Context, name string, limited bool, done chan struct{}) (leaf ca.Leaf, err error) {
 	cached := false
 	defer func() {
@@ -289,18 +331,8 @@ func (m *Minter) mint(ctx context.Context, name string, limited bool, done chan 
 		m.mu.Unlock()
 	}()
 	if limited {
-		wait, ok := m.lim.reserve(m.cfg.Now())
-		if !ok {
-			m.rateLimited.Add(1)
-			m.refusedRate.Add(1)
-			return ca.Leaf{}, ErrRateLimited
-		}
-		if wait > 0 {
-			m.rateLimited.Add(1)
-			if err := m.cfg.Sleep(ctx, wait); err != nil {
-				m.lim.cancel()
-				return ca.Leaf{}, err
-			}
+		if err := m.take(ctx); err != nil {
+			return ca.Leaf{}, err
 		}
 	}
 	leaf, err = m.leaves.Leaf(name)

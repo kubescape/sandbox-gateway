@@ -1,6 +1,7 @@
 //! Classifies a connection's first client bytes: TLS ClientHello, HTTP/1 request line or h2 preface.
 
 mod http;
+pub mod nosni;
 mod reader;
 mod tls;
 

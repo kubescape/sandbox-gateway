@@ -39,8 +39,10 @@ type Controller struct {
 	// NodeAddrs returns the node's own addresses, for the health listener's
 	// on-node check. Nil means none beyond the pods' and loopback.
 	NodeAddrs func() []netip.Addr
-	Config    xds.Config
-	Log       *slog.Logger
+	// NoSNI returns the destinations that get a no-SNI chain. Nil means none.
+	NoSNI  func() []netip.AddrPort
+	Config xds.Config
+	Log    *slog.Logger
 	// Every is how often the loop runs with nothing to react to. Default 30s.
 	Every time.Duration
 	// Settle is how long the loop waits after a change for more of them.
@@ -49,6 +51,8 @@ type Controller struct {
 
 	kickOnce sync.Once
 	kick     chan struct{}
+	// mu serializes Reconcile: the loop and a no-SNI chain add both run it.
+	mu sync.Mutex
 
 	// Reconciles counts completed runs; Errors the ones that failed; RouteFallbacks the stream-all routes set instead.
 	Reconciles, Errors, RouteFallbacks atomic.Int64
@@ -113,6 +117,8 @@ func (c *Controller) Run(ctx context.Context) {
 // hands them to XDS. Before the view has synced it does nothing: a listener
 // built from half a view would reset pods it does not know yet.
 func (c *Controller) Reconcile(_ context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if !c.View.Synced() {
 		return nil
 	}
@@ -127,7 +133,11 @@ func (c *Controller) Reconcile(_ context.Context) error {
 	}
 	// Routes first: the listeners name them. A route failure never holds back the listeners.
 	routes, routesChanged, routeErr := c.setRoutes(in)
-	egress, err := c.Config.Egress(pods)
+	var noSNI []netip.AddrPort
+	if c.NoSNI != nil {
+		noSNI = c.NoSNI()
+	}
+	egress, err := c.Config.Egress(pods, noSNI)
 	if err != nil {
 		return err
 	}
@@ -146,7 +156,7 @@ func (c *Controller) Reconcile(_ context.Context) error {
 		return err
 	}
 	if changed {
-		c.Log.Info("listeners updated", "pods", len(snap.Pods), "on_node", len(snap.OnNode))
+		c.Log.Info("listeners updated", "pods", len(snap.Pods), "on_node", len(snap.OnNode), "nosni_chains", len(noSNI))
 	}
 	if routesChanged {
 		c.Log.Info("routes updated", "routes", len(routes[0].GetVirtualHosts()[0].GetRoutes()), "capture_config_known", in.Capture != nil, "policies", len(snap.HTTP))

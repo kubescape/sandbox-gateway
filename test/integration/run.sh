@@ -160,9 +160,12 @@ envoylog access '"sni":"any-' tls-access.json
 grep -q '"chain":"tls"' generated/tls-access.json
 
 echo "--- refused names fail the handshake at once"
-# A name under .invalid, an IP literal as SNI, and a ClientHello with no SNI (the sni
-# mapper's default). The node controller answers each with a refusal.
-for sni in "x.refused.invalid" "203.0.113.7" ""; do
+# A name under .invalid and an IP literal as SNI; with the stock inspectors also a ClientHello
+# with no SNI (the sni mapper's default). The node controller answers each with a refusal. The
+# module gives a ClientHello with no SNI a chain of its own (checked below).
+refused=("x.refused.invalid" "203.0.113.7")
+[ "${LISTENER_FILTER:-module}" = module ] || refused+=("")
+for sni in "${refused[@]}"; do
   out=$(raw client --hello --sni "$sni")
   echo "sni=${sni:-<none>}: $out"
   echo "$out" | grep -Eq '^(alert:[0-9]+|closed) '
@@ -173,7 +176,7 @@ out=$(raw client --hello --sni "ok-$RANDOM.example.org")
 echo "sni=ok: $out"
 echo "$out" | grep -q '^serverhello '
 ncstats | grep -Eo '"RefusedName":[0-9]+' | tee generated/refused-name.txt
-grep -Eq '"RefusedName":([3-9]|[1-9][0-9]+)' generated/refused-name.txt
+grep -Eq "\"RefusedName\":([${#refused[@]}-9]|[1-9][0-9]+)" generated/refused-name.txt
 
 echo "--- a handshake whose leaf never comes ends at transport_socket_connect_timeout (3s)"
 "${COMPOSE[@]}" pause node-controller >/dev/null
@@ -293,6 +296,116 @@ if module_only; then
   "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -q 'caught panic: sniff: panic trigger'
   [ "$(l4count 172.30.0.22)" = "$before" ]
   "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
+fi
+
+# A module counter's value, 0 when Envoy has not created it yet.
+modstat() { local v; v=$(envoystat "$1" | grep -Eo "$1: [0-9]+" | awk '{print $2}' | tail -1); echo "${v:-0}"; }
+# curl as it-pod to the mock's TLS address, through the gateway: "<status> <ssl_verify_result>".
+curlnosni() { "${COMPOSE[@]}" run --rm -T --no-deps curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' \
+  --cacert /certs/ca.crt --connect-to 172.30.0.30:443:envoy:18443 -X POST \
+  -d '{"model":"nosni","stream":true,"max_tokens":8,"messages":[]}' "$@" https://172.30.0.30/v1/messages 2>&1 | tail -1; }
+echo "--- no SNI: the first connection to a destination waits for its chain, later ones do not"
+if module_only; then
+  callouts=$(modstat sniff_nosni_callout)
+  first=$(raw client --hello --sni "" --micros)
+  echo "first: $first"
+  echo "$first" | grep -q '^serverhello '
+  [ "$(modstat sniff_nosni_callout)" = $((callouts + 1)) ]
+  raw client --hello --sni "" --micros --count 20 > generated/nosni-later.txt
+  [ "$(grep -c '^serverhello ' generated/nosni-later.txt)" = 20 ]
+  later=$(awk '{print $2}' generated/nosni-later.txt | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
+  echo "first ServerHello after $(ms "$first") us, the next 20: median $later us"
+  # Negative control for the cache: the 20 later connections asked nothing.
+  [ "$(modstat sniff_nosni_callout)" = $((callouts + 1)) ]
+  [ "$later" -lt "$(ms "$first")" ]
+  [ "$later" -lt 5000 ]
+  envoystat sniff_nosni_callout_ms | grep -Eo 'sniff_nosni_callout_ms: .*' | head -1 || true
+  ncstats | grep -Eo '"nosni":\{[^}]*\}' | tee generated/nosni-stats.txt
+  grep -q '"Chains":1' generated/nosni-stats.txt
+  grep -q '"Added":1' generated/nosni-stats.txt
+fi
+
+echo "--- no SNI: curl verifies the leaf's IP SAN, and the request goes to the original destination"
+if module_only; then
+  out=$(curlnosni)
+  echo "$out"
+  [ "$out" = "200 0" ]
+  envoylog access '"authority":"172.30.0.30"' nosni-access.json
+  grep -q '"chain":"nosni-ip-172-30-0-30-p443"' generated/nosni-access.json
+  grep -q '"sni":"ip-172-30-0-30-p443.nosni.invalid"' generated/nosni-access.json
+  grep -q '"upstream_host":"172.30.0.30:443"' generated/nosni-access.json
+  sleep 1
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"172.30.0.30"' | tail -1 | tee generated/nosni-record.json
+  grep -q '"no_sni":true' generated/nosni-record.json
+  if grep -q '"host_unverified":true' generated/nosni-record.json; then
+    echo "FAIL: Host is the destination IP, yet unverified"; exit 1
+  fi
+fi
+
+echo "--- no SNI: a Host naming another IP fails the upstream certificate check (503)"
+if module_only; then
+  out=$(curlnosni -H 'Host: 198.51.100.7')
+  echo "$out"
+  [ "$out" = "503 0" ]
+  envoylog access '"authority":"198.51.100.7"' nosni-wrong-ip.json
+  grep -q 'CERTIFICATE_VERIFY_FAILED' generated/nosni-wrong-ip.json
+  sleep 1
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"198.51.100.7"' | tail -1 | grep -q '"host_unverified":true'
+  # A named Host is sent upstream as the SNI and checked: it passes there, and stays
+  # unverified for policy, since -nosni-named-host is off.
+  out=$(curlnosni -H 'Host: mock-internal')
+  echo "named Host: $out"
+  [ "$out" = "200 0" ]
+  sleep 1
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"mock-internal"' | tail -1 | grep -q '"host_unverified":true'
+fi
+
+echo "--- no SNI: SNI traffic to the same destination stays on the TLS chain"
+if module_only; then
+  n=$RANDOM
+  "${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
+    --host "same-ip-$n.example.org" --wait 0 | tail -1 | grep -q '"stop_reason":"end_turn"'
+  envoylog access "\"sni\":\"same-ip-$n.example.org\"" same-ip-access.json
+  grep -q '"chain":"tls"' generated/same-ip-access.json
+  grep -q '"orig_dst":"172.30.0.30:443"' generated/same-ip-access.json
+  # A ClientHello that sends a made-up name itself is closed, never put on that chain.
+  denied=$(modstat sniff_tls_denied)
+  out=$(raw client --hello --sni "ip-172-30-0-30-p443.nosni.invalid")
+  echo "made-up SNI: $out"
+  echo "$out" | grep -q '^closed '
+  [ "$(modstat sniff_tls_denied)" -gt "$denied" ]
+fi
+
+echo "--- no SNI: 20 open connections survive another destination's chain being added"
+if module_only; then
+  in_place=$(modstat listener_manager.listener_in_place_updated)
+  "${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt \
+    --host 172.30.0.30 --count 20 --hold 8s > generated/hold-nosni.txt 2>/dev/null &
+  hold=$!
+  sleep 4
+  out=$(raw client-nosni-a --hello --sni "")
+  echo "new destination 172.30.0.30:8443: $out"
+  echo "$out" | grep -q '^serverhello '
+  wait "$hold" || true
+  sort generated/hold-nosni.txt | uniq -c | head -3
+  [ "$(grep -c '^alive .* 172.30.0.30$' generated/hold-nosni.txt)" = 20 ]
+  echo "in_place_updated: $in_place -> $(modstat listener_manager.listener_in_place_updated)"
+  [ "$(modstat listener_manager.listener_in_place_updated)" -gt "$in_place" ]
+  ncstats | grep -Eo '"nosni":\{[^}]*\}' | grep -q '"Chains":2'
+fi
+
+echo "--- no SNI: past the chain cap a new destination is closed at once; the others keep working"
+if module_only; then
+  refused_before=$(modstat sniff_nosni_refused)
+  out=$(raw client-nosni-b --hello --sni "")
+  echo "third destination: $out"
+  echo "$out" | grep -q '^closed '
+  [ "$(ms "$out")" -lt 900 ] # the filter closed it, not the listener filter timeout
+  [ "$(modstat sniff_nosni_refused)" = $((refused_before + 1)) ]
+  ncstats | grep -Eo '"nosni":\{[^}]*\}' | tee generated/nosni-cap.txt
+  grep -q '"RefusedOverCap":1' generated/nosni-cap.txt
+  grep -q '"Chains":2' generated/nosni-cap.txt
+  raw client --hello --sni "" | grep -q '^serverhello '
 fi
 
 echo "--- a connection with no recorded destination is not forwarded"

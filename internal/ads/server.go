@@ -89,6 +89,47 @@ type kind struct {
 	rejected  string
 	rejectMsg string
 	pushes    *atomic.Int64
+	// seq numbers each version set, so a wait can ask for "this one or a later one".
+	seq                   uint64
+	ackedSeq, rejectedSeq uint64
+	answered              chan struct{} // closed and remade on every ACK or NACK
+}
+
+// ErrListenersRejected is a listener version at or past the one waited for that Envoy refused.
+var ErrListenersRejected = errors.New("ads: envoy rejected the listeners")
+
+func newKind(what string, wildcard bool, pushes *atomic.Int64) *kind {
+	return &kind{what: what, wildcard: wildcard, res: map[string]*discoveryv3.Resource{}, pushes: pushes,
+		answered: make(chan struct{})}
+}
+
+// setLocked takes a new version and numbers it.
+func (k *kind) setLocked(version string) {
+	k.version = version
+	k.seq++
+}
+
+// ackLocked records that an Envoy holds version, numbered seq.
+func (k *kind) ackLocked(version string, seq uint64) {
+	k.acked = version
+	if seq > k.ackedSeq {
+		k.ackedSeq = seq
+	}
+	k.wakeLocked()
+}
+
+// rejectLocked records that an Envoy refused version, numbered seq.
+func (k *kind) rejectLocked(version, msg string, seq uint64) {
+	k.rejected, k.rejectMsg = version, msg
+	if seq > k.rejectedSeq {
+		k.rejectedSeq = seq
+	}
+	k.wakeLocked()
+}
+
+func (k *kind) wakeLocked() {
+	close(k.answered)
+	k.answered = make(chan struct{})
 }
 
 // New returns a server that mints through minter.
@@ -103,8 +144,8 @@ func New(minter *Minter, log *slog.Logger) *Server {
 		kick:    make(chan struct{}, 1),
 	}
 	s.kinds = map[string]*kind{
-		ListenerTypeURL: {what: "listeners", wildcard: true, res: map[string]*discoveryv3.Resource{}, pushes: &s.Stats.ListenerPush},
-		RouteTypeURL:    {what: "routes", res: map[string]*discoveryv3.Resource{}, pushes: &s.Stats.RoutePush},
+		ListenerTypeURL: newKind("listeners", true, &s.Stats.ListenerPush),
+		RouteTypeURL:    newKind("routes", false, &s.Stats.RoutePush),
 	}
 	return s
 }
@@ -136,10 +177,43 @@ func set[T namedMsg](s *Server, typeURL string, msgs []T) (bool, error) {
 	if version == k.version {
 		return false, nil
 	}
-	k.res, k.version = byName, version
+	k.res = byName
+	k.setLocked(version)
 	close(s.changed)
 	s.changed = make(chan struct{})
 	return true, nil
+}
+
+// ListenerSeq returns the sequence number of the listener version set last; 0 before any.
+func (s *Server) ListenerSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.kinds[ListenerTypeURL].seq
+}
+
+// WaitListenersAcked returns once an Envoy accepted the listener version numbered seq or a later
+// one. It fails when such a version was refused, or when ctx ends first.
+func (s *Server) WaitListenersAcked(ctx context.Context, seq uint64) error {
+	if seq == 0 {
+		return errors.New("ads: no listener version to wait for")
+	}
+	for {
+		s.mu.Lock()
+		k := s.kinds[ListenerTypeURL]
+		acked, rejected, answered := k.ackedSeq, k.rejectedSeq, k.answered
+		s.mu.Unlock()
+		switch {
+		case acked >= seq:
+			return nil
+		case rejected >= seq:
+			return ErrListenersRejected
+		}
+		select {
+		case <-answered:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // RoutesRejected reports whether an Envoy refused exactly these route configurations last.
@@ -279,11 +353,11 @@ type stream struct {
 
 // sentState is what one stream holds of one kind.
 type sentState struct {
-	versions map[string]string // name -> version sent
-	nonces   map[string]string // response nonce -> kind version
-	subs     map[string]bool   // names subscribed to; unused for a wildcard kind
-	held     bool              // versions came from Envoy's initial_resource_versions
-	asked    bool              // Envoy asked for this kind on this stream
+	versions map[string]string      // name -> version sent
+	nonces   map[string]sentVersion // response nonce -> kind version
+	subs     map[string]bool        // names subscribed to; unused for a wildcard kind
+	held     bool                   // versions came from Envoy's initial_resource_versions
+	asked    bool                   // Envoy asked for this kind on this stream
 }
 
 // DeltaAggregatedResources serves one stream.
@@ -292,7 +366,7 @@ func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryServ
 	defer cancel()
 	st := &stream{s: s, gs: gs, ctx: ctx, leaves: map[string]string{}, sent: map[string]*sentState{}}
 	for typeURL := range s.kinds {
-		st.sent[typeURL] = &sentState{versions: map[string]string{}, nonces: map[string]string{}, subs: map[string]bool{}}
+		st.sent[typeURL] = &sentState{versions: map[string]string{}, nonces: map[string]sentVersion{}, subs: map[string]bool{}}
 	}
 	s.mu.Lock()
 	s.streams[st] = struct{}{}
@@ -332,7 +406,7 @@ func (s *Server) DeltaAggregatedResources(gs discoveryv3.AggregatedDiscoveryServ
 		changed := s.changed
 		snap := make(map[string]kindSnap, len(s.kinds))
 		for typeURL, k := range s.kinds {
-			snap[typeURL] = kindSnap{k: k, version: k.version, res: k.res, wildcard: k.wildcard}
+			snap[typeURL] = kindSnap{k: k, version: k.version, seq: k.seq, res: k.res, wildcard: k.wildcard}
 		}
 		s.mu.Unlock()
 		for _, typeURL := range []string{RouteTypeURL, ListenerTypeURL} {
@@ -379,7 +453,8 @@ func (st *stream) onRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 	st.mu.Lock()
 	ss := st.sent[req.GetTypeUrl()]
 	ss.asked = true
-	version := ss.nonces[req.GetResponseNonce()]
+	sent := ss.nonces[req.GetResponseNonce()]
+	version := sent.version
 	delete(ss.nonces, req.GetResponseNonce())
 	if req.GetResponseNonce() == "" && len(req.GetInitialResourceVersions()) > 0 {
 		for name, v := range req.GetInitialResourceVersions() {
@@ -404,7 +479,7 @@ func (st *stream) onRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 	k := s.kinds[req.GetTypeUrl()]
 	if d := req.GetErrorDetail(); d != nil {
 		s.Stats.Nacks.Add(1)
-		k.rejected, k.rejectMsg = version, d.GetMessage()
+		k.rejectLocked(version, d.GetMessage(), sent.seq)
 		s.log.Error("envoy rejected the "+k.what, "version", version, "error", d.GetMessage())
 		if s.OnReject != nil {
 			go s.OnReject(req.GetTypeUrl())
@@ -413,8 +488,14 @@ func (st *stream) onRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 	}
 	s.Stats.Acks.Add(1)
 	if version != "" {
-		k.acked = version
+		k.ackLocked(version, sent.seq)
 	}
+}
+
+// sentVersion is the kind version a response carried, and its sequence number.
+type sentVersion struct {
+	version string
+	seq     uint64
 }
 
 // push sends what differs from what this stream holds, once Envoy asked for the kind.
@@ -422,6 +503,7 @@ func (st *stream) onRequest(req *discoveryv3.DeltaDiscoveryRequest) {
 type kindSnap struct {
 	k        *kind
 	version  string
+	seq      uint64
 	res      map[string]*discoveryv3.Resource
 	wildcard bool
 }
@@ -453,7 +535,7 @@ func (st *stream) push(typeURL string, snap kindSnap) error {
 			ss.held = false
 			s.mu.Lock()
 			if k.version == version {
-				k.acked = version
+				k.ackLocked(version, snap.seq)
 			}
 			s.mu.Unlock()
 		}
@@ -471,7 +553,7 @@ func (st *stream) push(typeURL string, snap kindSnap) error {
 	for _, n := range resp.RemovedResources {
 		delete(ss.versions, n)
 	}
-	ss.nonces[resp.GetNonce()] = version
+	ss.nonces[resp.GetNonce()] = sentVersion{version, snap.seq}
 	k.pushes.Add(1)
 	return nil
 }

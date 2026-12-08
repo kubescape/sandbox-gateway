@@ -1,16 +1,21 @@
 // Package gatewaysock is the node controller's HTTP interface on its unix
 // socket.
 //
-//	GET  /healthz/certs  whether the node can decrypt, and until when
+//	GET  /healthz/certs     whether the node can decrypt, and until when
+//	POST /v1/nosni-chains   a chain for a destination's ClientHellos with no SNI (package nosni)
 //
 // node-agent does not read it from this socket: Envoy's health listener
-// routes its /healthz/certs path here.
+// routes its /healthz/certs path here. Only Envoy's sniff filter posts to
+// /v1/nosni-chains; the health listener routes no other path here, so pods
+// cannot reach it.
 package gatewaysock
 
 import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/kubescape/sandbox-gateway/internal/nosni"
 )
 
 // Certs is the body of GET /healthz/certs.
@@ -30,12 +35,17 @@ type Certs struct {
 type Handler struct {
 	// Certs returns the certificate state for GET /healthz/certs.
 	Certs func() Certs
+	// NoSNIChains answers POST /v1/nosni-chains; nil leaves it unrouted.
+	NoSNIChains http.Handler
 }
 
 // Mux returns the routes.
 func (h *Handler) Mux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz/certs", h.certs)
+	if h.NoSNIChains != nil {
+		mux.Handle("POST "+nosni.Path, h.NoSNIChains)
+	}
 	return mux
 }
 
