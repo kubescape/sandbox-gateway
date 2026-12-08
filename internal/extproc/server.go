@@ -726,6 +726,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		// Classify gets an empty body and frames are never fed.
 		noBody := v.RequestHeaders.GetEndOfStream() || t.rec.WebSocket != nil || t.rec.HeadersOnly
 		t.bodyUnsent = t.rec.HeadersOnly && !v.RequestHeaders.GetEndOfStream() && t.rec.WebSocket == nil
+		t.mcp.unsent = t.bodyUnsent
 		if blocked := s.startEvaluation(t, noBody); blocked != nil {
 			return blocked, nil
 		}

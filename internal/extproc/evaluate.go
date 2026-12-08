@@ -161,7 +161,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 	req := plugin.Request{
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,
 		Host: t.rec.Authority, Method: t.rec.Method, Path: t.rec.Path,
-		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.request(),
+		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.classify(cls.hasModel),
 		HostUnverified: t.rec.HostUnverified,
 	}
 	ev := s.cfg.Evaluator
@@ -238,7 +238,7 @@ func (s *Server) block(t *txn, v plugin.Verdict) *extprocv3.ProcessingResponse {
 		body    []byte
 	}
 	ev, provider := s.cfg.Evaluator, t.rec.Provider
-	mcpReq := t.mcp.request()
+	mcpReq := t.mcp.req // the class decide gave it; nil when Classify never returned
 	a, err := run(s.calls, t.ctx, callbackBudget, func(context.Context) answer {
 		if d, ok := ev.(plugin.MCPDenier); ok && mcpReq != nil {
 			st, h, b := d.MCPDenyResponse(*mcpReq, v)

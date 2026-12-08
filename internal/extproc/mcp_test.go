@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
@@ -242,5 +243,51 @@ func TestModelRecordHasNoMCP(t *testing.T) {
 	}
 	if _, ok := rec.C7().Attrs()["gateway.mcp_server"]; ok {
 		t.Fatal("mcp_server attribute on a model request")
+	}
+}
+
+// On a headers-only route an MCP request with a body is Unreadable, not read as empty; one with no body is not.
+func TestMCPHeadersOnlyRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		eos        bool
+		unreadable bool
+	}{
+		{"body not sent", false, true},
+		{"no body", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, h := start(t, Config{Evaluator: allowAll()})
+			must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+				ProtocolConfig: &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE},
+				Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: tc.eos,
+					Headers: hdrs(":method", "POST", ":path", "/mcp", ":authority", "mcp.example.com", "mcp-protocol-version", "2025-06-18")}}}))
+			recv(t, st)
+			if got := h.eval.lastRequest().MCP; got == nil || len(got.Calls) != 0 || got.Unreadable != tc.unreadable {
+				t.Fatalf("MCP = %+v", got)
+			}
+		})
+	}
+}
+
+// A request that carries a model is a model request whatever its headers: Evaluate,
+// the deny and the record all see it as one.
+func TestModelRequestWithMCPHeaderIsNotMCP(t *testing.T) {
+	ev := &mcpEval{fakeEval: enforceDeny()}
+	st, h := start(t, Config{Evaluator: ev})
+	sendHeaders(t, st, "mcp-protocol-version", "2025-06-18", "mcp-session-id", "s-1")
+	sendBody(t, st, reqBody, true)
+	if got := immediateBody(recv(t, st)); got != fakeDenyBody(fakeRuleID) {
+		t.Fatalf("deny body = %s", got)
+	}
+	if got := ev.lastRequest(); got.MCP != nil || !got.HasModel {
+		t.Fatalf("Evaluate got MCP %+v, has model %v", got.MCP, got.HasModel)
+	}
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; rec.MCP != nil {
+		t.Fatalf("MCP record on a model request: %+v", rec.MCP)
+	}
+	if len(ev.got) != 0 {
+		t.Fatalf("MCPDenyResponse called %d times", len(ev.got))
 	}
 }

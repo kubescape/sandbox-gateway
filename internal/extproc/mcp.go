@@ -33,7 +33,10 @@ type mcpState struct {
 	method     string // the Mcp-Method header
 	encoded    bool   // the request body has a Content-Encoding the scanner cannot read
 	sawBody    bool
+	unsent     bool // the request has a body this route does not send
 	body       jsonrpc.Scanner
+	classified bool               // classify has run; req is the request's class from then on
+	req        *plugin.MCPRequest // what Evaluate got: nil for a model request
 	rec        *MCPRecord
 }
 
@@ -66,13 +69,22 @@ func (m *mcpState) request() *plugin.MCPRequest {
 		}
 	}
 	// A body not read in full, or a method header it contradicts, hides what the server will run.
-	if m.sawBody && (m.encoded || !msg.Complete || msg.Trailing || !msg.IsJSONRPC()) {
+	if m.unsent || (m.sawBody && (m.encoded || !msg.Complete || msg.Trailing || !msg.IsJSONRPC())) {
 		r.Unreadable = true
 	}
 	if m.method != "" && !methodsAre(r.Calls, m.method) {
 		r.Unreadable = true
 	}
 	return r
+}
+
+// classify fixes the request's class once Classify has run: a request that carries a model is not MCP.
+func (m *mcpState) classify(hasModel bool) *plugin.MCPRequest {
+	m.classified, m.req = true, nil
+	if !hasModel {
+		m.req = m.request()
+	}
+	return m.req
 }
 
 // methodsAre reports whether calls hold a method and every method is want.
@@ -96,7 +108,10 @@ func (m *mcpState) record() *MCPRecord {
 	if m.rec != nil {
 		return m.rec
 	}
-	r := m.request()
+	r := m.req
+	if !m.classified {
+		r = m.request()
+	}
 	if r == nil {
 		return nil
 	}
