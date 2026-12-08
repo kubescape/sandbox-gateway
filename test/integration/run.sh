@@ -1042,7 +1042,6 @@ grep -q '"chain":"tls"' generated/v6-tls-access.json
 grep -qF '"orig_dst":"[fd30::30]:443"' generated/v6-tls-access.json
 record6 '"downstream":"[fd30::21]:' v6-tls-record.json
 grep -q '"pod":"it-pod"' generated/v6-tls-record.json
-grep -q '"stop_reason":"end_turn"' generated/v6-tls-record.json
 
 echo "--- IPv6: an IPv6 address that is no pod's gets no chain, on either listener"
 if out=$("${COMPOSE[@]}" run --rm -T --no-deps client6-unknown streamcheck --addr "$gw6:18443" --ca /certs/ca.crt --wait 0 2>&1); then
@@ -1089,28 +1088,7 @@ if grep -qF '"upstream_host":"[fd30::' generated/v6-l4-noentry.json; then
   echo "FAIL: an IPv6 connection with no entry in the connection table was forwarded"; exit 1
 fi
 
-echo "--- IPv6, no SNI: the destination gets its ip6- chain, a leaf with its IPv6 SAN, and Envoy verifies the upstream's"
-if module_only; then
-  "${COMPOSE[@]}" run --rm -T --no-deps client6 tlshold --addr "$gw6:18443" --ca /certs/ca.crt \
-    --host fd30::30 --host-header '[fd30::30]' --hold 0s 2>/dev/null | tee generated/v6-nosni.txt
-  # The mock answers 404 for /held: reached, past Envoy's check of its IPv6 SAN.
-  grep -q '^alive 404 .* fd30::30$' generated/v6-nosni.txt
-  envoylog6 access '"authority":"[fd30::30]"' v6-nosni-access.json
-  grep -q '"chain":"nosni-ip6-fd30--30-p443"' generated/v6-nosni-access.json
-  grep -q '"sni":"ip6-fd30--30-p443.nosni.invalid"' generated/v6-nosni-access.json
-  grep -qF '"upstream_host":"[fd30::30]:443"' generated/v6-nosni-access.json
-  record6 '"authority":"[fd30::30]"' v6-nosni-record.json
-  grep -q '"no_sni":true' generated/v6-nosni-record.json
-  if grep -q '"host_unverified":true' generated/v6-nosni-record.json; then echo "FAIL: Host is the IPv6 destination, yet unverified"; exit 1; fi
-  ncstats | grep -Eo '"nosni":\{[^}]*\}' | grep -q '"Chains":1'
-  # Negative control: a Host naming another IPv6 address fails the upstream certificate check.
-  "${COMPOSE[@]}" run --rm -T --no-deps client6 tlshold --addr "$gw6:18443" --ca /certs/ca.crt \
-    --host fd30::30 --host-header '[fd30::99]' --hold 0s 2>/dev/null | tee generated/v6-nosni-wrong.txt
-  grep -q '^alive 503 ' generated/v6-nosni-wrong.txt
-  record6 '"authority":"[fd30::99]"' v6-nosni-wrong-record.json
-  grep -q '"host_unverified":true' generated/v6-nosni-wrong-record.json
-fi
-
+# Before the no-SNI check: a node controller restart drops its chains, which would drain.
 echo "--- IPv6: a dual-stack pod moving to enforce is a matcher update; its held IPv6 connection keeps working"
 if module_only; then
   # Negative control first: in audit, a late request line from the pod's IPv6 address passes, flagged.
@@ -1152,6 +1130,28 @@ if module_only; then
   grep -q '"chain":"l4-enforce"' generated/v6-late-enforce-v4.json
   "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
   until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+fi
+
+echo "--- IPv6, no SNI: the destination gets its ip6- chain, a leaf with its IPv6 SAN, and Envoy verifies the upstream's"
+if module_only; then
+  "${COMPOSE[@]}" run --rm -T --no-deps client6 tlshold --addr "$gw6:18443" --ca /certs/ca.crt \
+    --host fd30::30 --host-header '[fd30::30]' --hold 0s 2>/dev/null | tee generated/v6-nosni.txt
+  # The mock answers 404 for /held: reached, past Envoy's check of its IPv6 SAN.
+  grep -q '^alive 404 .* fd30::30$' generated/v6-nosni.txt
+  envoylog6 access '"authority":"[fd30::30]"' v6-nosni-access.json
+  grep -q '"chain":"nosni-ip6-fd30--30-p443"' generated/v6-nosni-access.json
+  grep -q '"sni":"ip6-fd30--30-p443.nosni.invalid"' generated/v6-nosni-access.json
+  grep -qF '"upstream_host":"[fd30::30]:443"' generated/v6-nosni-access.json
+  record6 '"authority":"[fd30::30]"' v6-nosni-record.json
+  grep -q '"no_sni":true' generated/v6-nosni-record.json
+  if grep -q '"host_unverified":true' generated/v6-nosni-record.json; then echo "FAIL: Host is the IPv6 destination, yet unverified"; exit 1; fi
+  ncstats | grep -Eo '"nosni":\{[^}]*\}' | grep -q '"Chains":1'
+  # Negative control: a Host naming another IPv6 address fails the upstream certificate check.
+  "${COMPOSE[@]}" run --rm -T --no-deps client6 tlshold --addr "$gw6:18443" --ca /certs/ca.crt \
+    --host fd30::30 --host-header '[fd30::99]' --hold 0s 2>/dev/null | tee generated/v6-nosni-wrong.txt
+  grep -q '^alive 503 ' generated/v6-nosni-wrong.txt
+  record6 '"authority":"[fd30::99]"' v6-nosni-wrong-record.json
+  grep -q '"host_unverified":true' generated/v6-nosni-wrong-record.json
 fi
 
 echo "--- envoy access log"

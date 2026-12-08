@@ -411,11 +411,13 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 
 // bindAddress is every address on port: [::] taking IPv4 too, whose clients Envoy reports unmapped, as a.b.c.d.
 func (c Config) bindAddress(port uint32) *corev3.Address {
-	sa := &corev3.SocketAddress{Address: "::", Ipv4Compat: true, PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: port}}
+	addr, compat := "::", true
 	if c.IPv4Only {
-		sa = &corev3.SocketAddress{Address: "0.0.0.0", PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: port}}
+		addr, compat = "0.0.0.0", false
 	}
-	return &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: sa}}
+	return &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
+		Address: addr, Ipv4Compat: compat, PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: port},
+	}}}
 }
 
 // chainData is what differs between the chains a template renders.

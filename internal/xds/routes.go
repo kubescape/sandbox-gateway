@@ -278,7 +278,7 @@ func policyPattern(entry string) (hostPattern, bool) {
 	return hostPattern{twoDots: prefix + strings.Join(labels, `\.`)}, true
 }
 
-// normalizeHost drops a port and a trailing dot and lowers the case, as capture does.
+// normalizeHost drops a port and a trailing dot and lowers the case, as capture does; IP literals stay as written, since they stream every route.
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(h)
 	if host, _, err := net.SplitHostPort(h); err == nil {
