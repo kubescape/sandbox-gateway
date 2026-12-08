@@ -33,9 +33,11 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"sigs.k8s.io/yaml"
 
+	"github.com/kubescape/sandbox-gateway/internal/accesslog"
 	"github.com/kubescape/sandbox-gateway/internal/ads"
 
 	// The chain templates name these extensions by type URL.
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
 	dynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/dynamic_modules/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
@@ -105,9 +107,13 @@ type Config struct {
 	// ListenerFilter detects the protocol: ListenerFilterStock (default) or
 	// ListenerFilterModule.
 	ListenerFilter string
+	// AccessLogFlushInterval is how often a long HTTP stream is logged before it ends; at least 1ms. Default 1m.
+	AccessLogFlushInterval time.Duration
 	// Clusters defined in Envoy's bootstrap.
 	ExtProcCluster, TLSCluster, PlainCluster      string
 	ProcessorHealthCluster, NodeControllerCluster string
+	// AccessLogCluster is the node controller's access log service.
+	AccessLogCluster string
 }
 
 func (c Config) withDefaults() Config {
@@ -126,6 +132,9 @@ func (c Config) withDefaults() Config {
 	if c.ListenerFilter == "" {
 		c.ListenerFilter = ListenerFilterStock
 	}
+	if c.AccessLogFlushInterval <= 0 {
+		c.AccessLogFlushInterval = time.Minute
+	}
 	def := func(v *string, d string) {
 		if *v == "" {
 			*v = d
@@ -136,6 +145,7 @@ func (c Config) withDefaults() Config {
 	def(&c.PlainCluster, "orig_dst")
 	def(&c.ProcessorHealthCluster, "processor_health")
 	def(&c.NodeControllerCluster, "node_controller")
+	def(&c.AccessLogCluster, "access_log")
 	return c
 }
 
@@ -160,6 +170,10 @@ func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
 	c = c.withDefaults()
 	if err := c.checkClusters(); err != nil {
 		return nil, err
+	}
+	// Envoy refuses a flush interval under 1ms, and it would render as 0.000s.
+	if c.AccessLogFlushInterval < time.Millisecond {
+		return nil, fmt.Errorf("xds: access log flush interval %v is under 1ms", c.AccessLogFlushInterval)
 	}
 	type chainSpec struct{ file, name, cluster, lateBytes string }
 	specs := []chainSpec{
@@ -234,8 +248,11 @@ func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
 	}, nil
 }
 
+// HTTPLog is the log name of the HTTP chains' access log.
+const HTTPLog = "egress_http"
+
 func (c Config) checkClusters() error {
-	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster} {
+	for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster} {
 		if !clusterName.MatchString(cl) {
 			return fmt.Errorf("xds: %q is not a cluster name", cl)
 		}
@@ -295,9 +312,11 @@ func (c Config) chain(file, name, cluster, lateBytes string) (*listenerv3.Filter
 	err := chainTemplates.ExecuteTemplate(&buf, file, struct {
 		Name, StatPrefix, Cluster, DefaultSecret, TLSConnectTimeout   string
 		ExtProcCluster, ProcessorHealthCluster, NodeControllerCluster string
+		AccessLogCluster, AccessLogFlushInterval, HTTPLog, ChainTag   string
 		Module, LateBytesFilter, LateBytes                            string
-	}{name, StatPrefix(name), cluster, ads.DefaultName, fmt.Sprintf("%.3fs", c.TLSConnectTimeout.Seconds()),
+	}{name, StatPrefix(name), cluster, ads.DefaultName, seconds(c.TLSConnectTimeout),
 		c.ExtProcCluster, c.ProcessorHealthCluster, c.NodeControllerCluster,
+		c.AccessLogCluster, seconds(c.AccessLogFlushInterval), HTTPLog, accesslog.ChainTag,
 		moduleName, lateBytesFilter, lateBytes})
 	if err != nil {
 		return nil, fmt.Errorf("xds: %s: %w", file, err)
@@ -315,6 +334,8 @@ func (c Config) chain(file, name, cluster, lateBytes string) (*listenerv3.Filter
 	}
 	return fc, nil
 }
+
+func seconds(d time.Duration) string { return fmt.Sprintf("%.3fs", d.Seconds()) }
 
 func input(name string, msg proto.Message) (*xdscorev3.TypedExtensionConfig, error) {
 	a, err := anypb.New(msg)

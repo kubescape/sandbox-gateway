@@ -113,7 +113,7 @@ func TestTheBootstrapHasTheClustersTheChainsName(t *testing.T) {
 		}
 	}
 	c := Config{}.withDefaults()
-	for _, want := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster, "xds"} {
+	for _, want := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster, "xds"} {
 		if !have[want] {
 			t.Errorf("the bootstrap has no cluster %q", want)
 		}

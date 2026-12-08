@@ -12,13 +12,18 @@ import (
 	"time"
 
 	matcherv3 "github.com/cncf/xds/go/xds/type/matcher/v3"
+	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	datav3 "github.com/envoyproxy/go-control-plane/envoy/data/accesslog/v3"
+	grpcaccesslogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	dynamicmodulelistenerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/dynamic_modules/v3"
 	dynamicmodulenetworkv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/dynamic_modules/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/kubescape/sandbox-gateway/internal/accesslog"
 	"github.com/kubescape/sandbox-gateway/internal/ads"
 )
 
@@ -546,5 +551,91 @@ func TestHealthListener(t *testing.T) {
 	again, _ := Config{}.Health(addrs("192.168.1.10", "10.0.0.6", "10.0.0.5"))
 	if !proto.Equal(l, again) {
 		t.Fatal("order of the sources must not change the listener")
+	}
+}
+
+// Every HTTP stream is logged to the node controller with its chain, and a long one before it ends.
+func TestTheRedirectListenerLogsToTheAccessLogService(t *testing.T) {
+	c := Config{AccessLogFlushInterval: 90 * time.Second}
+	l, err := c.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcLog := func(where string, logs []*accesslogv3.AccessLog, cfg interface {
+		proto.Message
+		GetCommonConfig() *grpcaccesslogv3.CommonGrpcAccessLogConfig
+	}, wantName string) {
+		t.Helper()
+		for _, al := range logs {
+			if al.GetTypedConfig().MessageIs(cfg) {
+				if err := al.GetTypedConfig().UnmarshalTo(cfg); err != nil {
+					t.Fatal(err)
+				}
+				cc := cfg.GetCommonConfig()
+				if cc.GetLogName() != wantName || cc.GetGrpcService().GetEnvoyGrpc().GetClusterName() != (Config{}).withDefaults().AccessLogCluster {
+					t.Errorf("%s: log %q to %q", where, cc.GetLogName(), cc.GetGrpcService().GetEnvoyGrpc().GetClusterName())
+				}
+				tags := cc.GetCustomTags()
+				if len(tags) != 1 || tags[0].GetTag() != accesslog.ChainTag || tags[0].GetValue() != "%FILTER_CHAIN_NAME%" {
+					t.Errorf("%s: custom tags %v", where, tags)
+				}
+				return
+			}
+		}
+		t.Errorf("%s: no %T access log", where, cfg)
+	}
+	// No listener TCP log yet: Envoy never drops TCP entries, so an old bootstrap without the cluster would grow memory.
+	if len(l.GetAccessLog()) != 0 {
+		t.Errorf("the listener has access logs %v", l.GetAccessLog())
+	}
+	n := 0
+	for _, fc := range l.GetFilterChains() {
+		for _, f := range fc.GetFilters() {
+			var hcm hcmv3.HttpConnectionManager
+			if f.GetTypedConfig().UnmarshalTo(&hcm) != nil {
+				continue
+			}
+			n++
+			grpcLog(fc.GetName(), hcm.GetAccessLog(), &grpcaccesslogv3.HttpGrpcAccessLogConfig{}, HTTPLog)
+			if got := hcm.GetAccessLogOptions().GetAccessLogFlushInterval().AsDuration(); got != 90*time.Second {
+				t.Errorf("chain %s: access_log_flush_interval %v", fc.GetName(), got)
+			}
+			// The stdout line stays one per request.
+			for _, al := range hcm.GetAccessLog() {
+				if al.GetName() == "envoy.access_loggers.stdout" {
+					f := al.GetFilter().GetLogTypeFilter()
+					if !f.GetExclude() || !slices.Contains(f.GetTypes(), datav3.AccessLogType_DownstreamPeriodic) {
+						t.Errorf("chain %s: stdout logs periodic entries", fc.GetName())
+					}
+				}
+			}
+		}
+	}
+	if n < 2 {
+		t.Fatalf("%d HTTP connection managers, want the TLS and HTTP chains", n)
+	}
+	if h, err := c.Health(nil); err != nil || len(h.GetAccessLog()) != 0 {
+		t.Errorf("the health listener logs nothing to the node controller: %v, %v", h.GetAccessLog(), err)
+	}
+}
+
+// Envoy refuses a flush interval under 1ms, which would NACK every listener update.
+func TestAFlushIntervalUnderAMillisecondIsRefused(t *testing.T) {
+	for _, d := range []time.Duration{time.Nanosecond, 999 * time.Microsecond} {
+		if _, err := (Config{AccessLogFlushInterval: d}).Egress(pods()); err == nil {
+			t.Errorf("%v: accepted", d)
+		}
+	}
+	// Negative control: 1ms is Envoy's floor and renders as 0.001s.
+	l, err := Config{AccessLogFlushInterval: time.Millisecond}.Egress(pods())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hcm hcmv3.HttpConnectionManager
+	if err := l.GetFilterChains()[0].GetFilters()[0].GetTypedConfig().UnmarshalTo(&hcm); err != nil {
+		t.Fatal(err)
+	}
+	if got := hcm.GetAccessLogOptions().GetAccessLogFlushInterval().AsDuration(); got != time.Millisecond {
+		t.Fatalf("flush interval %v, want 1ms", got)
 	}
 }
