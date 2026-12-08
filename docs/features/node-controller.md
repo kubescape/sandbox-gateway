@@ -7,7 +7,7 @@ scope: repo
 
 # Node controller
 
-The node controller is the gateway's control process on one node. It serves Envoy its listeners, the routes of its two HTTP chains and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the listeners and routes are built by `internal/xds`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`.
+The node controller is the gateway's control process on one node. It serves Envoy its listeners, the routes of its two HTTP chains and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the listeners and routes are built by `internal/xds`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`; the access log service is `internal/accesslog`.
 
 The plan the node controller was built from is `docs/superpowers/plans/2026-11-24-node-controller.md`.
 
@@ -19,6 +19,7 @@ Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds the clusters, the ADS config
 |---|---|---|---|
 | `/run/kubescape-sandbox/xds.sock` | node controller (gRPC) | Envoy | delta ADS: listeners, routes and leaf certificates on one stream |
 | `/run/kubescape-sandbox/gateway.sock` | node controller (HTTP) | Envoy | `GET /healthz/certs` for the health listener |
+| `/run/kubescape-sandbox/access-log.sock` | node controller (gRPC) | Envoy | the access log service: the HTTP chains' logs |
 | `/run/kubescape-sandbox/processor-health.sock` | processor (HTTP) | Envoy | `GET /healthz/processor` for the health listener |
 | `/run/kubescape-sandbox/extproc.sock` | processor | Envoy | `ext_proc` |
 | `/run/sandbox-gateway/envoy-admin.sock` | Envoy | node controller | server info and overload gauges for the node status |
@@ -36,7 +37,7 @@ Envoy waits for its first listeners without a timeout (`initial_fetch_timeout: 0
 - `memory_allocator_manager` releases up to 100 MiB of freed memory a second. tcmalloc keeps freed pages otherwise, so memory freed by released names would stay in the pod's RSS.
 - The overload manager watches the heap (`fixed_heap`, read every 250 ms). At 90% of `max_heap_size_bytes` `shrink_heap` gives memory back; at 98% `stop_accepting_requests` answers new requests on the redirect listener with `503 envoy overloaded`. Nothing refuses connections: a refused connection fails the pod's call with no answer at all. See "Overload" below.
 - Envoy must be started with `deploy/envoy/run-envoy.sh`, never with `envoy -c` on the file itself. The script reads the container's memory limit from its cgroup (`memory.max`, or v1 `memory.limit_in_bytes`), writes the bootstrap with `max_heap_size_bytes` at 80% of it (`ENVOY_HEAP_PERCENT`, a whole number from 1 to 99) to `/run/sandbox-gateway/envoy.yaml`, and execs Envoy on that, passing its arguments on. The value in the file is a placeholder: with it, a container limit near or under 1 GiB gets Envoy OOM-killed before overload fires, the probes fail and the gate opens. With no memory limit the script refuses to start unless `ENVOY_MAX_HEAP_BYTES` is set; a value at or over the memory limit is refused too. The Envoy container therefore must have a memory limit. `internal/xds/bootstrap_test.go` runs the script against fake cgroups.
-- Clusters: `orig_dst_tls` (`ORIGINAL_DST`, upstream TLS against the system bundle, `auto_sni` and `auto_san_validation`), `orig_dst` (`ORIGINAL_DST`, plain), `xds`, `ext_proc`, `processor_health`, `node_controller`. There is no dynamic forward proxy: the upstream is always the original destination, never one picked from the `Host` or the SNI.
+- Clusters: `orig_dst_tls` (`ORIGINAL_DST`, upstream TLS against the system bundle, `auto_sni` and `auto_san_validation`), `orig_dst` (`ORIGINAL_DST`, plain), `xds`, `ext_proc`, `processor_health`, `node_controller`, `access_log` (HTTP/2, its own socket, so a burst of log entries never shares a connection with the ADS stream). There is no dynamic forward proxy: the upstream is always the original destination, never one picked from the `Host` or the SNI.
 
 `internal/xds/bootstrap_test.go` parses and validates the file and checks these settings and that every cluster a chain names exists.
 
@@ -72,6 +73,20 @@ Both HTTP chains share one connection manager (`hcm.yaml`):
 - the remote address from the socket (`use_remote_address`, `skip_xff_append`), and WebSocket upgrades allowed.
 
 The listener never parses PROXY protocol: the pod writes the first bytes of the connection, and the pod's identity is keyed on the remote address.
+
+### The access log
+
+Envoy sends the access log of both HTTP chains' connection manager (`http_grpc`, log name `egress_http`) to the node controller over its gRPC access log service (`access_log` cluster, `-access-log-listen`). A request is logged when it ends, and every minute while it streams (`access_log_options.access_log_flush_interval`, `-access-log-flush-interval`, at least 1ms: Envoy refuses less, so the node controller refuses it at start).
+
+Each entry carries the source, the requested server name (`tls_properties.tls_sni_hostname`, which Envoy fills from the requested server name), the filter chain (custom tag `chain`, `%FILTER_CHAIN_NAME%`), the upstream TLS failure reason, the bytes received and the response flags. `internal/accesslog` reads them into an `Entry`. When the SNI-less path adds its synthetic `*.nosni.invalid` names, they will arrive the same way and be touched like any other name.
+
+The listener itself logs nothing yet. A listener-level `tcp_grpc` log would also see failed handshakes and their downstream failure reason, which the failure reports need. But Envoy has no drop path for TCP entries: with a bootstrap that lacks the `access_log` cluster (an older chart), Envoy still accepts the listener and its buffer of TCP entries grows with every closed connection. It comes back with the failure reports, together with a guard against that skew. The receiver already reads TCP entries.
+
+Today the node controller uses one field: every entry with a server name calls `Minter.Touch`, so a name in use is not released as idle (see "Minting"). Touch matches any spelling: the module lowercases the requested server name, while Envoy asks for the leaf as the client sent it. `Server.OnEntry` is where per-pod failure reports will read the other fields.
+
+Envoy must never wait on the node controller: a gRPC access log stream that stops reading backs up in Envoy. So the receiver only parses and queues. One worker drains a queue of 4096 entries and touches each name once per batch it drains, so a busy name costs one minter lock per batch, not per request; an entry that finds the queue full is dropped and counted. A message over 1 MiB ends its stream; Envoy opens a new one on its next flush (it flushes at 16 KiB or every second). The counters are on the debug server's `/stats` under `access_log`: `streams` (open now), `messages`, `entries`, `touched`, `dropped`, `queued`.
+
+Why the periodic flush: a connection manager logs a request only when it ends, so without it a stream open for longer than the idle time would never touch its name. `access_log_flush_interval` is the connection manager's (a listener log has no periodic option), checked against the 1.40.2 source (`conn_manager_impl.cc` logs `DownstreamPeriodic` on a timer while the request is incomplete). The stdout log filters out `DownstreamPeriodic`, so it stays one line per request. `flush_access_log_on_new_request` is not set: a request's end entry already touches, and the start entry would double the traffic. A connection held open with no request in flight logs nothing until it closes; its name can be released meanwhile, which only costs a fresh mint on the next handshake (open connections keep their TLS context). The node controller warns at start when `-access-log-flush-interval` is not under half of `-idle-after`.
 
 ### The original destination
 
@@ -140,7 +155,7 @@ For the Envoy container of the gateway DaemonSet, the chart must set a memory li
 - **Cap.** At most 5000 names are cached (`-name-cap`), new names in flight included. A new name past the cap is refused and counted in `refusedOverCap`; cached names keep working.
 - **Global mint rate limit.** New names take a token from one node-wide bucket: 100 per second (`-mint-rate`), burst 50 (`-mint-burst`). A name that finds no token waits for one, up to 1.5 s (`-mint-max-delay`). One whose wait would be longer is refused at once, without waiting first. Both the delayed and the refused names count in `mintRateLimited`. Cached names, renewals and adopted names never take a token. The ask is one SNI with no pod, so the limit cannot be per pod: one pod can use up the node's budget, and new names then fail their handshake for every pod on the node while cached names keep working.
 - **One mint per name.** Concurrent asks for the same new name share one mint.
-- **Idle release.** A name not asked for or touched (`Minter.Touch`) for 20 minutes (`-idle-after`) is released with `removed_resources` on every stream that holds it, and its leaf is dropped. Connections already open keep working, since each socket keeps its own TLS context. Each name's deadline is moved by up to 25% either way, fixed per name by a hash, so names admitted together (a reconnect adopting thousands at once) are released over a spread of sweeps, not in one. A name released as idle within the last 24 hours is minted again without a rate-limit token, like an adopted name; the set of such names holds at most the cap, oldest dropped first. A name released longer ago takes a token. Envoy asks for a name once and never again while it holds it, so with no usage signal a busy name is also released after the idle time and costs one fresh mint the next handshake.
+- **Idle release.** A name not asked for or touched (`Minter.Touch`) for 20 minutes (`-idle-after`) is released with `removed_resources` on every stream that holds it, and its leaf is dropped. Connections already open keep working, since each socket keeps its own TLS context. Each name's deadline is moved by up to 25% either way, fixed per name by a hash, so names admitted together (a reconnect adopting thousands at once) are released over a spread of sweeps, not in one. A name released as idle within the last 24 hours is minted again without a rate-limit token, like an adopted name; the set of such names holds at most the cap, oldest dropped first. A name released longer ago takes a token. Envoy asks for a name once and never again while it holds it, so the usage signal comes from the access log: every entry that names it touches it (see "The access log"). A connection idle with no request in flight does not, so its name can still be released; that costs one fresh mint on the next handshake.
 
 ## Certificates
 
@@ -250,6 +265,8 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-name-cap` | 5000 | names with a cached leaf |
 | `-mint-rate`, `-mint-burst`, `-mint-max-delay` | 100, 50, 1.5s | the global mint rate limit; a negative rate turns it off |
 | `-idle-after` | 20m | idle release; negative never releases |
+| `-access-log-listen` | `unix:///run/kubescape-sandbox/access-log.sock` | the access log service |
+| `-access-log-flush-interval` | 1m | how often a long HTTP stream is logged before it ends; at least 1ms, and keep it under half of `-idle-after` |
 | `-leaf-ttl`, `-renew-every` | 1h, 1m | leaves |
 | `-issuer-url` | | base URL of the operator's signing endpoint (https); see "The intermediate from the operator" |
 | `-issuer-token` | `/var/run/secrets/sandbox-gateway/token` | projected token, audience `sandbox-gateway.kubescape.io` |
@@ -269,7 +286,7 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-stream-all-bodies` | off | stream every request body, whatever the processor declares |
 | `-capture-config-interval` | 5m | how often the capture config is downloaded |
 | `-view-file` | | pods and policy objects from a YAML file, for test stacks; no status object is written |
-| `-debug-addr` | off | `/stats` and `/debug/vars`, no authentication |
+| `-debug-addr` | off | `/stats`, `/debug/vars` and `/names` (the cached names), no authentication |
 
 Sockets are created with mode 0660. `SANDBOX_GATEWAY_SOCKET_GID` sets their group, so Envoy can connect.
 
@@ -344,6 +361,7 @@ Pods the view leaves out:
 | Every ask is answered | eleven names at once under a cap of 3 and a rate limit: each gets a leaf or a refusal; the no-SNI default, a `.invalid` name and an IP literal are refused. Negative control: with a leaf source that never returns, the same collector reports silence |
 | The rate limit delays, then refuses | with one token left, one name gets its leaf after the wait and the next is refused at once, without waiting. Negative control: with no limit all three are minted at once |
 | The cap refuses and counts | a name past the cap is refused and counted, and refused again when asked again; cached names keep working. Negative control: once a name goes idle the slot frees and the new name is minted |
+| Touch in any case | a name touched in another case keeps every cached spelling, and an uncached name is a no-op; the idle name next to them is released |
 | Idle release | an idle name goes out in `removed_resources`, a touched one stays, and a released name asked again gets a new leaf. 1,000 names adopted together are not all released in the nominal sweep (negative control: with no jitter they are); a released name comes back without a token while a new name is refused (negative control), and one released past the window takes a token |
 | `nodeController.up` | true only while a stream is open |
 | Renewal | nothing is pushed before half the leaf's life; past it the new leaf is pushed with a later expiry |
@@ -355,6 +373,17 @@ Pods the view leaves out:
 | Routes | nothing before Envoy asks; only subscribed names; ACK tracked and a NACK kept apart from the listeners'. Negative control: a change to an unsubscribed name sends nothing |
 | A route change pushes no listener | after a route change only a route response comes. Negative control: a listener change pushes the listener |
 | Routes across a reconnect | held route versions are not sent again. Negative control: a stale one is |
+
+`internal/accesslog` runs the receiver over a real gRPC transport (bufconn), with `-race`. Each test was run once with the code it checks broken, and failed:
+
+| Rule | Check |
+|---|---|
+| Touch | HTTP and TCP entries over two messages (the second with no identifier): each server name is touched, a `.invalid` one included, an entry with none is not, and source, chain, failure reasons, bytes and flags are read |
+| Bounds | with no worker and a queue of 3, 100 entries: the stream is answered at once (Recv never waits), 97 are dropped and counted, and the 3 queued are touched once the worker runs |
+| Message bound | a message over 1 MiB fails its stream; the next stream works |
+| Busy vs idle | a real `ads.Minter`: one entry a minute for an hour keeps a name past the 20-minute idle time, and the name next to it with none is released |
+
+`internal/xds` checks that both connection managers log to `access_log` as `egress_http` with the chain tag and the configured flush interval, that stdout excludes periodic entries, that neither listener has a listener-level log (negative control: the listener `tcp_grpc` log put back fails it), and that a flush interval under 1ms is refused while 1ms renders as 1ms (negative control: without the check, 1ns and 999µs are accepted).
 
 `internal/intermediate` runs the client against an `httptest` issuer that signs the way the operator does and serves TLS from a root-signed leaf. Each security check has a negative control: the test case that must fail when that check is removed was run with the check removed, and failed.
 
@@ -440,6 +469,8 @@ Pods the view leaves out:
 | Slow header answers | with the processor answering request headers after 1 s (`-fault-delay-request-headers`), a headers-only request gets `200`. Negative control: without `message_timeout` it got `504` (measured before the setting was added) |
 | First match in Envoy | `hostPrefix: api.` full before `host: api.anthropic.com` headers: Envoy streams `api.anthropic.com` (the negative control above) |
 | A 253-character rule host | Envoy accepts the routes (no route NACK) |
+| The access log | after the first TLS call the node controller's `access_log` counters show touched entries and none dropped |
+| A busy name is kept | with `-idle-after 5s` and sweeps every second: a name whose one connection streams for 10 s stays cached throughout, while a name with one handshake is released. Negative control: with `-access-log-flush-interval 1h` the same stream's name is released mid-stream |
 | Processor limits | with `-max-pod-requests=1`, then `-max-node-requests=1`: a second inference request while a slow one holds the slot gets Anthropic's 529 `overloaded_error` and the slow one completes; the health path stays 200; the node is overloaded for the node limit only; the next request goes through |
 
 Not covered here: the rate limit (the unit tests cover it).
