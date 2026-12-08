@@ -13,3 +13,5 @@ modules/fuzz/coverage/
 /streamcheck
 /mock-anthropic
 /l4upstream
+/node-controller
+/processor
