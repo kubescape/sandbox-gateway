@@ -29,6 +29,9 @@
 # TLS-looking bytes that are not a ClientHello and a ClientHello that stalls never reach L4,
 # and a panic closes only its own connection.
 #
+# Late bytes on the L4 chains, module only: server-first learning, STARTTLS, late TLS and HTTP
+# in audit and in enforce, echo untouched, a panic, and a mode change that drains nothing.
+#
 # SDK=1 runs the SDK job instead: the processor removes the first tool or
 # function call of each response (-remove-first-tool), and the Python and Node
 # provider SDKs stream three scenarios through Envoy, trusting only the gateway
@@ -50,6 +53,10 @@ cleanup() {
 trap cleanup EXIT
 
 ./make-envoy-config.sh
+# The node with l4-audit-pod in enforce, for the mode change check (IT_VIEW).
+sed 's/mode: audit # run.sh flips this/mode: enforce/' node.yaml > generated/node-flipped.yaml
+grep -q 'name: l4-flip' generated/node-flipped.yaml
+! grep -q 'run.sh flips this' generated/node-flipped.yaml
 mkdir -p generated/capture
 rm -f generated/capture/config.json # no capture config at start: every route streams
 "${COMPOSE[@]}" build
@@ -110,7 +117,7 @@ envoystat() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget -unix /ru
 # Waits until the node controller's stats match a pattern, up to 60 seconds.
 until_stats() { for _ in $(seq 1 60); do ncstats | grep -Eq "$1" && return 0; sleep 1; done; echo "timed out waiting for: $1"; ncstats; return 1; }
 # A raw probe from a client container: rawconn's line, "<outcome> <ms> <bytes>".
-raw() { local svc=$1; shift; "${COMPOSE[@]}" run --rm -T --no-deps "$svc" rawconn --addr envoy:18443 "$@" 2>&1 | grep -E '^(serverhello|alert|closed|timeout)' || true; }
+raw() { local svc=$1; shift; "${COMPOSE[@]}" run --rm -T --no-deps "$svc" rawconn --addr envoy:18443 "$@" 2>&1 | grep -E '^(serverhello|alert|closed|timeout|starttls|alive|broken)' || true; }
 # The last Envoy log line of a kind that matches a pattern, waiting for it: a connection
 # is logged when it closes, which can trail the client's exit.
 envoylog() { for _ in $(seq 1 20); do "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep "\"kind\":\"$1\"" | grep -E "$2" | tail -1 > "generated/$3" || true; [ -s "generated/$3" ] && break; sleep 1; done; cat "generated/$3"; }
@@ -118,6 +125,14 @@ envoylog() { for _ in $(seq 1 20); do "${COMPOSE[@]}" logs --no-color --no-log-p
 ms() { echo "$1" | awk '{print $2}'; }
 # L4 connections Envoy has logged from a source address.
 l4count() { "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"l4"' | grep -c "\"downstream\":\"$1:" || true; }
+# The L4 access log line of the next connection from a source after $2 of them, waiting for it.
+l4next() {
+  for _ in $(seq 1 20); do [ "$(l4count "$1")" -gt "$2" ] && break; sleep 0.5; done
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"l4"' | grep "\"downstream\":\"$1:" | tail -1 > "generated/$3" || true
+  cat "generated/$3"; [ "$(l4count "$1")" -gt "$2" ]
+}
+# Prints the value of one Envoy counter or gauge.
+counter() { envoystat "$1" | sed -E 's/^[0-9]{3} //' | grep -E "^$1: " | awk '{print $2}' | tail -1 || true; }
 # Checks of what only the module does; with LISTENER_FILTER=stock they are skipped.
 module_only() { [ "${LISTENER_FILTER:-module}" = module ] || { echo "skipped: module only"; return 1; }; }
 echo "--- run-envoy.sh sets the heap limit from the container's memory limit"
@@ -206,7 +221,7 @@ echo "--- bytes that are neither TLS nor HTTP go through the L4 chain"
 out=$(raw client --send 'SSH-2.0-integration\r\n')
 echo "$out"
 envoylog l4 '"downstream":"172.30.0.21' l4-immediate.json
-grep -q '"chain":"l4"' generated/l4-immediate.json
+grep -Eq '"chain":"l4(-enforce)?"' generated/l4-immediate.json
 grep -q '"upstream_host":"172.30.0.30:443"' generated/l4-immediate.json
 echo "--- a client that sends nothing in time goes to L4 after the listener filter timeout"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -c '"kind":"l4"' > generated/l4-count.txt || true
@@ -388,6 +403,201 @@ echo "$first -> $later"
 ncstats | grep -Eo '"renewed":[0-9]+' | tee generated/renewed.txt
 grep -Eq '"renewed":[1-9]' generated/renewed.txt
 
+# After the renewal check: the mode change below restarts the node controller, which mints leaves anew.
+# Lines l4upstream logged for a service, as JSON.
+upstreamlog() { "${COMPOSE[@]}" logs --no-color --no-log-prefix l4upstream | grep "\"service\":\"$1\"" || true; }
+# The lines a service logged after the first $2, once there are $3 more.
+upstreamnew() {
+  for _ in $(seq 1 20); do [ "$(upstreamlog "$1" | wc -l)" -ge $(( $2 + $3 )) ] && break; sleep 0.5; done
+  upstreamlog "$1" | tail -n "+$(( $2 + 1 ))"
+}
+
+echo "--- late bytes: a server-first destination waits once, then is learned"
+if module_only; then
+  n=$(l4count 172.30.0.25)
+  first=$(raw client-sf)
+  second=$(raw client-sf)
+  echo "first: $first"; echo "second: $second"
+  echo "$first" | grep -Eq '^closed [0-9]+ [1-9]'
+  echo "$second" | grep -Eq '^closed [0-9]+ [1-9]'
+  # The first pays the listener filter timeout (1s); the second skips it.
+  [ "$(ms "$first")" -ge 900 ]
+  [ "$(ms "$second")" -lt 300 ]
+  l4next 172.30.0.25 "$((n + 1))" sf-access.json
+  grep -q '"chain":"l4-audit"' generated/sf-access.json
+  grep -q '"server_first":true' generated/sf-access.json
+  envoystat late_bytes_server_first | tee generated/sf-stat.txt
+  grep -Eq 'late_bytes_server_first: [1-9]' generated/sf-stat.txt
+fi
+
+echo "--- late bytes: a STARTTLS after the server's greeting is not flagged"
+if module_only; then
+  n=$(l4count 172.30.0.25)
+  sf=$(upstreamlog server-first | wc -l)
+  out=$(raw client-sf --starttls --sni "starttls.example.org" --pad 200)
+  echo "$out"
+  echo "$out" | grep -q '^starttls '
+  # STARTTLS and the ClientHello after it reached the upstream.
+  upstreamnew server-first "$sf" 1 | tail -1 | tee generated/starttls-upstream.json
+  grep -Eq '"received":[1-9][0-9]{2,}' generated/starttls-upstream.json
+  l4next 172.30.0.25 "$n" starttls-access.json
+  grep -q '"server_first":true' generated/starttls-access.json
+  grep -q '"late_proto":null' generated/starttls-access.json
+fi
+
+echo "--- late bytes: echo passes untouched in audit and in enforce"
+if module_only; then
+  for src in 26:client-audit:l4-audit 27:client-enforce:l4-enforce; do
+    IFS=: read -r ip svc chain <<< "$src"
+    n=$(l4count "172.30.0.$ip")
+    out=$(raw "$svc" --send 'PING\r\n')
+    echo "$svc: $out"
+    echo "$out" | grep -q '^closed [0-9]* 6$'
+    l4next "172.30.0.$ip" "$n" "echo-$chain.json"
+    grep -q "\"chain\":\"$chain\"" "generated/echo-$chain.json"
+    grep -q '"late_proto":null' "generated/echo-$chain.json"
+  done
+fi
+
+late_get='GET /late HTTP/1.1\r\nHost: late.example.org\r\n\r\n'
+echo "--- late bytes: audit flags a late ClientHello and a late request line, and lets them through"
+if module_only; then
+  echoes=$(upstreamlog echo | wc -l)
+  n=$(l4count 172.30.0.26)
+  out=$(raw client-audit --hello --sni "late.example.org" --pad 1500 --split 512 --delay 1500ms)
+  echo "hello: $out"
+  echo "$out" | grep -Eq '^closed [0-9]+ [1-9]'
+  l4next 172.30.0.26 "$n" late-tls-audit.json
+  grep -q '"chain":"l4-audit"' generated/late-tls-audit.json
+  grep -q '"late_proto":"tls"' generated/late-tls-audit.json
+  out=$(raw client-audit --delay 1500ms --send "$late_get")
+  echo "get: $out"
+  echo "$out" | grep -Eq '^closed [0-9]+ [1-9]'
+  l4next 172.30.0.26 "$((n + 1))" late-http-audit.json
+  grep -q '"late_proto":"http"' generated/late-http-audit.json
+  upstreamnew echo "$echoes" 2 | tee generated/late-audit-upstream.jsonl
+  [ "$(grep -cE '"received":[1-9]' generated/late-audit-upstream.jsonl)" = 2 ]
+fi
+
+echo "--- late bytes: enforce resets a late ClientHello and a late request line; the upstream gets 0 bytes"
+if module_only; then
+  echoes=$(upstreamlog echo | wc -l)
+  n=$(l4count 172.30.0.27)
+  out=$(raw client-enforce --hello --sni "late.example.org" --pad 1500 --split 512 --delay 1500ms)
+  echo "hello: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next 172.30.0.27 "$n" late-tls-enforce.json
+  grep -q '"chain":"l4-enforce"' generated/late-tls-enforce.json
+  grep -q '"late_proto":"tls"' generated/late-tls-enforce.json
+  out=$(raw client-enforce --delay 1500ms --send "$late_get")
+  echo "get: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next 172.30.0.27 "$((n + 1))" late-http-enforce.json
+  grep -q '"late_proto":"http"' generated/late-http-enforce.json
+  # tcp_proxy had connected upstream (the known gap), but no client byte got there.
+  upstreamnew echo "$echoes" 2 | tee generated/late-enforce-upstream.jsonl
+  [ "$(wc -l < generated/late-enforce-upstream.jsonl)" -ge 2 ]
+  if grep -qE '"received":[1-9]' generated/late-enforce-upstream.jsonl; then
+    echo "FAIL: a reset connection's bytes reached the upstream"; exit 1
+  fi
+  envoystat late_bytes_reset | tee generated/reset-stat.txt
+  grep -Eq 'late_bytes_reset: [2-9]' generated/reset-stat.txt
+fi
+
+echo "--- late bytes: a learned pair, then TLS from an enforced pod: reset once, then the TLS chain"
+if module_only; then
+  learn=$(raw client-sf-enforce)
+  echo "learn: $learn"
+  echo "$learn" | grep -Eq '^closed [0-9]+ [1-9]'
+  n=$(l4count 172.30.0.28)
+  sni="learned-$RANDOM.example.org"
+  out=$(raw client-sf-enforce --hello --sni "$sni")
+  echo "tls on the learned pair: $out"
+  # Reset; the server's greeting may reach the client first.
+  echo "$out" | grep -q '^closed '
+  l4next 172.30.0.28 "$n" learned-reset.json
+  grep -q '"chain":"l4-enforce"' generated/learned-reset.json
+  grep -q '"late_proto":"tls"' generated/learned-reset.json
+  # The verdict forgot the pair: the next ClientHello is routed by sniff and gets its leaf.
+  out=$(raw client-sf-enforce --hello --sni "$sni")
+  echo "tls again: $out"
+  echo "$out" | grep -q '^serverhello '
+fi
+
+echo "--- late bytes: enforce holds undecided bytes for 3 s, then decides"
+if module_only; then
+  # A four-letter-word-like line with no end is passed on after the hold and echoed back.
+  out=$(raw client-enforce --delay 1500ms --send 'ruokok' --timeout 10s)
+  echo "ruokok: $out"
+  echo "$out" | grep -q '^closed [0-9]* 6$'
+  [ "$(ms "$out")" -ge 4000 ]
+  [ "$(ms "$out")" -lt 8000 ]
+  # A request line cut after its method is HTTP: reset when the hold runs out.
+  out=$(raw client-enforce --delay 1500ms --send 'GET /cut' --timeout 10s)
+  echo "cut request line: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  [ "$(ms "$out")" -ge 4000 ]
+  [ "$(ms "$out")" -lt 8000 ]
+  # A method, a pause past the hold, then the rest of the line: still reset; the upstream gets only "GET".
+  echoes=$(upstreamlog echo | wc -l)
+  n=$(l4count 172.30.0.27)
+  out=$(raw client-enforce --delay 1500ms --send 'GET' --then ' / HTTP/1.1\r\nHost: late.example.org\r\n\r\n' --gap 3500ms --timeout 10s)
+  echo "method, pause, rest of the line: $out"
+  echo "$out" | grep -Eq '^closed [0-9]+ [0-3]$'
+  l4next 172.30.0.27 "$n" split-line.json
+  grep -q '"late_proto":"http"' generated/split-line.json
+  upstreamnew echo "$echoes" 1 | tee generated/split-line-upstream.jsonl
+  grep -q '"received":3,' generated/split-line-upstream.jsonl
+fi
+
+echo "--- late bytes: 0x16 that is not a TLS record (a MongoDB message) is neither closed nor flagged"
+if module_only; then
+  n=$(l4count 172.30.0.26)
+  out=$(raw client-audit --hex 160100002a000000)
+  echo "$out"
+  echo "$out" | grep -q '^closed [0-9]* 8$'
+  l4next 172.30.0.26 "$n" mongo.json
+  grep -q '"late_proto":null' generated/mongo.json
+fi
+
+echo "--- late bytes: a panic in the filter closes its own connection; Envoy keeps working"
+if module_only; then
+  out=$(raw client-audit --delay 1500ms --send 'SANDBOX-GATEWAY-PANIC\r\n')
+  echo "$out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep -q 'caught panic: late_bytes: panic trigger'
+  raw client-audit --send 'PING\r\n' | grep -q '^closed [0-9]* 6$'
+fi
+
+echo "--- late bytes: a pod moving to enforce is a matcher update; a held connection keeps working"
+if module_only; then
+  in_place=$(counter listener_manager.listener_in_place_updated)
+  "${COMPOSE[@]}" run --rm -T --no-deps client-audit rawconn --addr envoy:18443 --hold 30s > generated/hold-mode.txt 2>&1 &
+  hold=$!
+  sleep 2
+  IT_VIEW=node-flipped.yaml "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+  for _ in $(seq 1 40); do [ "$(counter listener_manager.listener_in_place_updated)" -gt "$in_place" ] && break; sleep 0.5; done
+  echo "in_place_updated: $in_place -> $(counter listener_manager.listener_in_place_updated)"
+  [ "$(counter listener_manager.listener_in_place_updated)" -gt "$in_place" ]
+  kill -0 "$hold" 2>/dev/null || { cat generated/hold-mode.txt; echo "FAIL: the held connection ended before the update landed"; exit 1; }
+  draining=$(counter listener_manager.total_filter_chains_draining)
+  echo "filter chains draining: $draining"
+  [ "$draining" = 0 ]
+  wait "$hold" || true
+  cat generated/hold-mode.txt
+  grep -q '^alive ' generated/hold-mode.txt
+  # The held connection stayed on l4-audit; the pod's next late request lands on l4-enforce and is reset.
+  n=$(l4count 172.30.0.26)
+  out=$(raw client-audit --delay 1500ms --send "$late_get")
+  echo "after the change: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next 172.30.0.26 "$n" late-flipped.json
+  grep -q '"chain":"l4-enforce"' generated/late-flipped.json
+  grep -q '"late_proto":"http"' generated/late-flipped.json
+  "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+  until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+fi
+
 echo "--- a node controller restart keeps the connections Envoy holds, and adopts its names"
 "${COMPOSE[@]}" run --rm -T --no-deps client tlshold --addr envoy:18443 --ca /certs/ca.crt --host api.anthropic.com --hold 15s > generated/hold-restart.txt 2>/dev/null &
 hold=$!
@@ -510,8 +720,6 @@ shed max-node-requests node_limit true
 "${COMPOSE[@]}" up -d --force-recreate --no-deps processor >/dev/null 2>&1
 
 echo "--- body mode per route: a capture config change is an RDS update, and a live stream survives it"
-# Prints the value of one Envoy counter.
-counter() { envoystat "$1" | sed -E 's/^[0-9]{3} //' | grep -E "^$1: " | awk '{print $2}' | tail -1 || true; }
 until_stats '"routes":\{"acked":"[0-9a-f]+"'
 # The processor declares it needs only the bodies the policies show; until then every route streams.
 until_stats '"processor_bodies":"per-route"'

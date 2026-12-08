@@ -1,7 +1,7 @@
 [package]
 name = "filters"
 version = "0.1.0"
-description = "The gateway's Envoy dynamic module: the sniff listener filter."
+description = "The gateway's Envoy dynamic module: the sniff listener filter and the late_bytes network filter."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -1,5 +1,6 @@
 //! The `sniff` listener filter: sets what the chain matcher reads from a connection's first bytes, in place of tls_inspector and http_inspector.
 
+use crate::server_first::{self, Key};
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_on_listener_filter_status as Status;
 use envoy_proxy_dynamic_modules_rust_sdk::*;
 use std::sync::Arc;
@@ -69,14 +70,13 @@ pub fn decide(buf: &[u8]) -> Verdict {
         Class::Need(_) if buf.len() < MAX_READ => Verdict::Wait {
             tls: buf.first() == Some(&TLS_HANDSHAKE),
         },
-        Class::Need(_) | Class::Other if looks_tls(buf) => Verdict::Deny,
+        // looks_tls needs these bytes before it can tell.
+        Class::Other if buf.len() < MAX_READ && wire::tls_pending(buf) => {
+            Verdict::Wait { tls: false }
+        }
+        Class::Need(_) | Class::Other if wire::looks_tls(buf) => Verdict::Deny,
         Class::Need(_) | Class::Other => Verdict::L4,
     }
-}
-
-/// Whether the first byte after any leading CR/LF starts a TLS handshake record.
-fn looks_tls(buf: &[u8]) -> bool {
-    buf.iter().find(|&&b| b != b'\r' && b != b'\n') == Some(&TLS_HANDSHAKE)
 }
 
 /// Counter ids, defined once per filter config.
@@ -156,9 +156,14 @@ impl Drop for Sniff {
     }
 }
 
-/// The server-first cache answers here; until it exists every connection waits for bytes.
-fn known_server_first<ELF: EnvoyListenerFilter>(_envoy: &ELF) -> bool {
-    false
+/// Whether `late_bytes` saw this pod's server at this destination speak first; such a connection skips the wait.
+fn known_server_first<ELF: EnvoyListenerFilter>(envoy: &ELF) -> bool {
+    let (Some((pod, _)), Some((dst, port))) =
+        (envoy.get_remote_address(), envoy.get_local_address())
+    else {
+        return false;
+    };
+    Key::new(&pod, &dst, port).is_some_and(|k| server_first::known(&k))
 }
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for Sniff {

@@ -333,11 +333,27 @@
     {
       "filters": [
         {
+          "name": "sandbox_gateway.late_bytes",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter",
+            "dynamicModuleConfig": {
+              "name": "sandbox_gateway",
+              "doNotClose": true
+            },
+            "filterName": "late_bytes",
+            "filterConfig": {
+              "@type": "type.googleapis.com/google.protobuf.StringValue",
+              "value": "audit"
+            }
+          }
+        },
+        {
           "name": "envoy.filters.network.tcp_proxy",
           "typedConfig": {
             "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
-            "statPrefix": "egress_l4",
+            "statPrefix": "egress_l4-audit",
             "cluster": "orig_dst",
+            "idleTimeout": "3600s",
             "accessLog": [
               {
                 "name": "envoy.access_loggers.stdout",
@@ -351,7 +367,9 @@
                       "downstream": "%DOWNSTREAM_REMOTE_ADDRESS%",
                       "flags": "%RESPONSE_FLAGS%",
                       "kind": "l4",
+                      "late_proto": "%DYNAMIC_METADATA(sandbox_gateway:late_proto)%",
                       "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
+                      "server_first": "%DYNAMIC_METADATA(sandbox_gateway:server_first)%",
                       "sni": "%REQUESTED_SERVER_NAME%",
                       "start": "%START_TIME%",
                       "upstream_host": "%UPSTREAM_HOST%"
@@ -363,7 +381,60 @@
           }
         }
       ],
-      "name": "l4"
+      "name": "l4-audit"
+    },
+    {
+      "filters": [
+        {
+          "name": "sandbox_gateway.late_bytes",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter",
+            "dynamicModuleConfig": {
+              "name": "sandbox_gateway",
+              "doNotClose": true
+            },
+            "filterName": "late_bytes",
+            "filterConfig": {
+              "@type": "type.googleapis.com/google.protobuf.StringValue",
+              "value": "enforce"
+            }
+          }
+        },
+        {
+          "name": "envoy.filters.network.tcp_proxy",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
+            "statPrefix": "egress_l4-enforce",
+            "cluster": "orig_dst",
+            "idleTimeout": "3600s",
+            "accessLog": [
+              {
+                "name": "envoy.access_loggers.stdout",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+                  "logFormat": {
+                    "jsonFormat": {
+                      "bytes_received": "%BYTES_RECEIVED%",
+                      "bytes_sent": "%BYTES_SENT%",
+                      "chain": "%FILTER_CHAIN_NAME%",
+                      "downstream": "%DOWNSTREAM_REMOTE_ADDRESS%",
+                      "flags": "%RESPONSE_FLAGS%",
+                      "kind": "l4",
+                      "late_proto": "%DYNAMIC_METADATA(sandbox_gateway:late_proto)%",
+                      "orig_dst": "%DOWNSTREAM_LOCAL_ADDRESS%",
+                      "server_first": "%DYNAMIC_METADATA(sandbox_gateway:server_first)%",
+                      "sni": "%REQUESTED_SERVER_NAME%",
+                      "start": "%START_TIME%",
+                      "upstream_host": "%UPSTREAM_HOST%"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "name": "l4-enforce"
     }
   ],
   "filterChainMatcher": {
@@ -445,7 +516,7 @@
                       "name": "chain",
                       "typedConfig": {
                         "@type": "type.googleapis.com/google.protobuf.StringValue",
-                        "value": "l4"
+                        "value": "l4-enforce"
                       }
                     }
                   }
@@ -522,7 +593,7 @@
                       "name": "chain",
                       "typedConfig": {
                         "@type": "type.googleapis.com/google.protobuf.StringValue",
-                        "value": "l4"
+                        "value": "l4-audit"
                       }
                     }
                   }
@@ -599,7 +670,7 @@
                       "name": "chain",
                       "typedConfig": {
                         "@type": "type.googleapis.com/google.protobuf.StringValue",
-                        "value": "l4"
+                        "value": "l4-audit"
                       }
                     }
                   }
