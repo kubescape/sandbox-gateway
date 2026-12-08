@@ -1,6 +1,7 @@
 //! Classifies a connection's first client bytes: TLS ClientHello, HTTP/1 request line or h2 preface.
 
 mod http;
+pub mod late;
 pub mod nosni;
 mod reader;
 mod tls;
@@ -50,6 +51,41 @@ pub fn crlf_prefix(buf: &[u8]) -> usize {
         .take(MAX_LEADING_CRLF.saturating_add(1))
         .take_while(|&&b| b == b'\r' || b == b'\n')
         .count()
+}
+
+/// Whether the bytes after any leading CR/LF start a TLS handshake record (0x16, 3, <=4) or an SSLv2-format ClientHello.
+pub fn looks_tls(buf: &[u8]) -> bool {
+    let rest = buf.get(crlf_prefix(buf)..).unwrap_or_default();
+    match rest {
+        [tls::HANDSHAKE, more @ ..] => {
+            more.first().is_none_or(|&b| b == 3) && more.get(1).is_none_or(|&b| b <= 4)
+        }
+        _ => sslv2_hello(rest) == Some(true),
+    }
+}
+
+/// Whether `looks_tls` still needs bytes: a TLS record header or SSLv2 header started but not whole.
+pub fn tls_pending(buf: &[u8]) -> bool {
+    let rest = buf.get(crlf_prefix(buf)..).unwrap_or_default();
+    match rest {
+        [tls::HANDSHAKE, more @ ..] => more.len() < 2 && looks_tls(buf),
+        _ => sslv2_hello(rest).is_none(),
+    }
+}
+
+/// An SSLv2-format ClientHello header: length with the top bit set, type 1, version 3.0 to 3.4; None while too short to tell.
+fn sslv2_hello(b: &[u8]) -> Option<bool> {
+    let fits = |i: usize, ok: fn(u8) -> bool| b.get(i).is_none_or(|&x| ok(x));
+    let consistent = fits(0, |x| x & 0x80 != 0)
+        && fits(2, |x| x == 1)
+        && fits(3, |x| x == 3)
+        && fits(4, |x| x <= 4);
+    match (consistent, b.len() >= 5) {
+        (false, _) => Some(false),
+        (true, true) => Some(true),
+        (true, false) if b.is_empty() => Some(false),
+        (true, false) => None,
+    }
 }
 
 /// Classifies the client's first bytes in linear time; after `Need(n)`, wait for `n` more bytes.

@@ -7,6 +7,7 @@ package nodeview
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"sort"
 
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -23,6 +24,8 @@ type Pod struct {
 	// Addrs are the pod's own addresses. Envoy sees them as the source of the
 	// pod's redirected connections.
 	Addrs []netip.Addr
+	// Enforce is true when a policy selecting the pod is in enforce mode, or has an enforce-mode deny rule.
+	Enforce bool
 }
 
 // Snapshot is the node at one moment. Slices are sorted, so two snapshots of
@@ -67,6 +70,7 @@ type policy struct {
 	namespace string // empty for a cluster policy
 	name      string
 	cluster   bool
+	enforce   bool
 	http      v1alpha1.HTTPSection
 	pods      labels.Selector
 	spaces    labels.Selector // cluster policies only
@@ -133,6 +137,9 @@ func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 		return policy{}, false
 	}
 	p.http = *spec.HTTP
+	p.enforce = spec.Mode == v1alpha1.ModeEnforce || slices.ContainsFunc(p.http.Rules, func(r v1alpha1.HTTPRule) bool {
+		return r.Mode == v1alpha1.RuleEnforce && r.Action == v1alpha1.ActionDeny
+	})
 	var err error
 	if p.pods, err = metav1.LabelSelectorAsSelector(&podSel); err != nil {
 		return policy{}, false
@@ -194,16 +201,17 @@ func build(node string, pods, namespaces, policies []*unstructured.Unstructured)
 		for _, a := range pod.addrs {
 			onNode[a] = true
 		}
-		selected := false
+		selected, enforce := false, false
 		for i, p := range applying {
 			if p.selects(pod, nsLabels) {
 				selected, used[i] = true, true
+				enforce = enforce || p.enforce
 			}
 		}
 		if !selected {
 			continue
 		}
-		out := Pod{Namespace: pod.namespace, Name: pod.name, Addrs: pod.addrs}
+		out := Pod{Namespace: pod.namespace, Name: pod.name, Addrs: pod.addrs, Enforce: enforce}
 		sort.Slice(out.Addrs, func(i, j int) bool { return out.Addrs[i].Less(out.Addrs[j]) })
 		snap.Pods = append(snap.Pods, out)
 	}

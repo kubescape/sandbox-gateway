@@ -17,9 +17,11 @@ import (
 	datav3 "github.com/envoyproxy/go-control-plane/envoy/data/accesslog/v3"
 	grpcaccesslogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	dynamicmodulelistenerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/dynamic_modules/v3"
+	dynamicmodulenetworkv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/dynamic_modules/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/kubescape/sandbox-gateway/internal/accesslog"
 	"github.com/kubescape/sandbox-gateway/internal/ads"
@@ -50,7 +52,20 @@ func stable(t *testing.T, l *listenerv3.Listener) []byte {
 	return append(buf.Bytes(), '\n')
 }
 
-func pods() []netip.Addr { return addrs("10.0.0.2", "10.0.0.1", "fd00::1") }
+// audited and enforced are redirect listener sources in one mode.
+func audited(s ...string) []Source  { return modeSources(false, s) }
+func enforced(s ...string) []Source { return modeSources(true, s) }
+
+func modeSources(enforce bool, s []string) []Source {
+	var out []Source
+	for _, a := range addrs(s...) {
+		out = append(out, Source{Addr: a, Enforce: enforce})
+	}
+	return out
+}
+
+// pods is two audited pods and an enforced one.
+func pods() []Source { return append(audited("10.0.0.2", "fd00::1"), enforced("10.0.0.1")...) }
 
 func TestEgressGolden(t *testing.T) {
 	for _, c := range []struct{ filter, path string }{
@@ -128,14 +143,28 @@ func TestTheModuleReplacesBothInspectors(t *testing.T) {
 	if got, want := filterNames(stock), []string{"envoy.filters.listener.original_dst", "envoy.filters.listener.tls_inspector", "envoy.filters.listener.http_inspector"}; !slices.Equal(got, want) {
 		t.Fatalf("stock listener filters = %v, want %v", got, want)
 	}
-	// The chains, the matcher and the timeout are the same either way.
+	// The TLS and HTTP chains and the timeout are the same either way; the module splits L4 by mode.
 	strip := func(l *listenerv3.Listener) *listenerv3.Listener {
 		c := proto.Clone(l).(*listenerv3.Listener)
-		c.ListenerFilters = nil
+		c.ListenerFilters, c.FilterChainMatcher = nil, nil
+		c.FilterChains = c.FilterChains[:2]
 		return c
 	}
 	if !proto.Equal(strip(module), strip(stock)) {
-		t.Fatal("the two modes differ outside the listener filters")
+		t.Fatal("the two modes differ outside the listener filters and the L4 chains")
+	}
+	// Routing is the same too: every input reaches the same chain, with L4 split by the pod's mode.
+	l4ByMode := map[string]string{"10.0.0.1": L4EnforceChain, "10.0.0.2": L4AuditChain, "fd00::1": L4AuditChain}
+	for _, src := range []string{"10.0.0.1", "10.0.0.2", "fd00::1", "10.0.0.99"} {
+		for _, in := range [][2]string{{"tls", ""}, {"tls", "'h2'"}, {"raw_buffer", "'http/1.1'"}, {"", "'http/1.0'"}, {"", "'h2c'"}, {"raw_buffer", ""}, {"", ""}} {
+			want := pick(t, stock, src, in[0], in[1])
+			if want == L4Chain {
+				want = l4ByMode[src]
+			}
+			if got := pick(t, module, src, in[0], in[1]); got != want {
+				t.Errorf("%s %q %q: module chain %q, stock gives %q", src, in[0], in[1], got, want)
+			}
+		}
 	}
 	if _, err := (Config{ListenerFilter: "inspector"}).Egress(pods(), nil); err == nil {
 		t.Fatal("an unknown listener filter must be refused")
@@ -147,7 +176,7 @@ func TestSameSourcesGiveAnEqualListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := Config{}.Egress(addrs("fd00::1", "10.0.0.1", "10.0.0.2"), nil)
+	b, err := Config{}.Egress(append(enforced("10.0.0.1"), audited("fd00::1", "10.0.0.2")...), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +282,7 @@ func TestSourceChangesTouchOnlyTheMatcher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, err := Config{}.Egress(addrs("10.0.0.1", "10.0.0.7"), nil)
+	after, err := Config{}.Egress(audited("10.0.0.1", "10.0.0.7"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,6 +302,121 @@ func TestSourceChangesTouchOnlyTheMatcher(t *testing.T) {
 	}
 	if !proto.Equal(strip(before), strip(after)) {
 		t.Fatal("a listener-wide field changed")
+	}
+}
+
+func TestModuleL4ChainsRunLateBytesInTheirMode(t *testing.T) {
+	l, err := Config{ListenerFilter: ListenerFilterModule}.Egress(pods(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := chainNames(l); !slices.Equal(got, []string{"tls", "http", "l4-audit", "l4-enforce"}) {
+		t.Fatalf("chains = %v", got)
+	}
+	for i, mode := range []string{"audit", "enforce"} {
+		fc := l.GetFilterChains()[2+i]
+		if fc.GetFilterChainMatch() != nil {
+			t.Errorf("chain %s has a filter_chain_match", fc.GetName())
+		}
+		filters := fc.GetFilters()
+		if len(filters) != 2 || filters[0].GetName() != "sandbox_gateway.late_bytes" || filters[1].GetName() != "envoy.filters.network.tcp_proxy" {
+			t.Fatalf("%s filters = %v", fc.GetName(), filters)
+		}
+		cfg := &dynamicmodulenetworkv3.DynamicModuleNetworkFilter{}
+		if err := filters[0].GetTypedConfig().UnmarshalTo(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.GetDynamicModuleConfig().GetName() != "sandbox_gateway" || !cfg.GetDynamicModuleConfig().GetDoNotClose() || cfg.GetFilterName() != "late_bytes" {
+			t.Fatalf("%s late_bytes config = %v", fc.GetName(), cfg)
+		}
+		// The module reads the mode as the filter config's bytes.
+		v := &wrapperspb.StringValue{}
+		if err := cfg.GetFilterConfig().UnmarshalTo(v); err != nil || v.GetValue() != mode {
+			t.Fatalf("%s mode = %q (%v), want %q", fc.GetName(), v.GetValue(), err, mode)
+		}
+		one := proto.Clone(l).(*listenerv3.Listener)
+		one.FilterChains = []*listenerv3.FilterChain{fc}
+		js := string(stable(t, one))
+		for _, want := range []string{`"cluster": "orig_dst"`, `"statPrefix": "egress_` + fc.GetName() + `"`, `%DYNAMIC_METADATA(sandbox_gateway:late_proto)%`} {
+			if !strings.Contains(js, want) {
+				t.Errorf("chain %s lacks %s", fc.GetName(), want)
+			}
+		}
+	}
+	// The stock L4 chain has no module filter: stock Envoy would refuse the listener.
+	stock, err := Config{}.Egress(pods(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if js := string(stable(t, stock)); strings.Contains(js, "late_bytes") || strings.Contains(js, "late_proto") {
+		t.Fatal("the stock listener names the module")
+	}
+}
+
+func TestTheModuleMatcherPicksTheL4ChainByMode(t *testing.T) {
+	l, err := Config{ListenerFilter: ListenerFilterModule}.Egress(pods(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ source, transport, app, want string }{
+		{"10.0.0.2", "raw_buffer", "", "l4-audit"},
+		{"fd00::1", "", "", "l4-audit"},
+		{"10.0.0.1", "raw_buffer", "", "l4-enforce"},
+		// TLS and HTTP are the same chains in either mode.
+		{"10.0.0.1", "tls", "", "tls"},
+		{"10.0.0.2", "tls", "", "tls"},
+		{"10.0.0.1", "", "'http/1.1'", "http"},
+		{"10.0.0.2", "", "'h2c'", "http"},
+		{"10.0.0.99", "raw_buffer", "", ""},
+	} {
+		if got := pick(t, l, c.source, c.transport, c.app); got != c.want {
+			t.Errorf("%s %q %q: chain %q, want %q", c.source, c.transport, c.app, got, c.want)
+		}
+	}
+	// An address listed in both modes is enforced, whichever comes first.
+	for _, s := range [][]Source{
+		append(audited("10.0.0.5"), enforced("10.0.0.5")...),
+		append(enforced("10.0.0.5"), audited("10.0.0.5")...),
+	} {
+		both, err := Config{ListenerFilter: ListenerFilterModule}.Egress(s, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := pick(t, both, "10.0.0.5", "", ""); got != "l4-enforce" {
+			t.Errorf("%v: chain %q", s, got)
+		}
+	}
+}
+
+func TestAModeChangeTouchesOnlyTheMatcher(t *testing.T) {
+	cfg := Config{ListenerFilter: ListenerFilterModule}
+	before, err := cfg.Egress(append(audited("10.0.0.1"), enforced("10.0.0.2")...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := cfg.Egress(append(enforced("10.0.0.1"), audited("10.0.0.2")...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pick(t, after, "10.0.0.1", "", ""); got != "l4-enforce" {
+		t.Fatalf("after the change 10.0.0.1 gets %q", got)
+	}
+	// Chains are compared by value: Envoy keeps an identical chain, and its connections, in place.
+	for i := range before.GetFilterChains() {
+		if !proto.Equal(before.GetFilterChains()[i], after.GetFilterChains()[i]) {
+			t.Fatalf("chain %s changed with a mode; Envoy would drain it", before.GetFilterChains()[i].GetName())
+		}
+	}
+	strip := func(l *listenerv3.Listener) *listenerv3.Listener {
+		c := proto.Clone(l).(*listenerv3.Listener)
+		c.FilterChainMatcher = nil
+		return c
+	}
+	if !proto.Equal(strip(before), strip(after)) {
+		t.Fatal("a mode change touched more than the matcher")
+	}
+	if proto.Equal(before.GetFilterChainMatcher(), after.GetFilterChainMatcher()) {
+		t.Fatal("the matcher should have changed")
 	}
 }
 

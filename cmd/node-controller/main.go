@@ -64,7 +64,7 @@ func main() {
 	healthPort := flag.Uint("health-port", 18444, "port of the health listener node-agent probes")
 	filterTimeout := flag.Duration("listener-filter-timeout", time.Second, "how long the redirect listener waits for a client's first bytes before it goes to the L4 chain")
 	tlsTimeout := flag.Duration("tls-connect-timeout", 5*time.Second, "bound on a downstream TLS handshake, the wait for its leaf included")
-	listenerFilter := flag.String("listener-filter", xds.ListenerFilterStock, "protocol detection on the redirect listener: stock (Envoy's tls_inspector and http_inspector, any Envoy image) or module (the gateway's sniff filter; needs the gateway's Envoy image)")
+	listenerFilter := flag.String("listener-filter", xds.ListenerFilterStock, "protocol detection on the redirect listener: stock (Envoy's tls_inspector and http_inspector, any Envoy image) or module (the gateway's sniff filter, and late_bytes on an L4 chain per mode; needs the gateway's Envoy image)")
 	noSNICap := flag.Int("nosni-chain-cap", 64, "with -listener-filter=module: most destinations with a chain for ClientHellos with no SNI; 0 turns them off, so such a handshake fails")
 	noSNIIdle := flag.Duration("nosni-idle-after", 10*time.Minute, "release a no-SNI chain not asked for in this long; must be over -nosni-cache; negative never releases")
 	noSNIPerSource := flag.Int("nosni-chains-per-source", 0, "most no-SNI chains one pod address may add; 0 is a quarter of -nosni-chain-cap, at least 1")

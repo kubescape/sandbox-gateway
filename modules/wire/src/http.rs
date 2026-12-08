@@ -23,6 +23,12 @@ pub(crate) fn request_line(buf: &[u8]) -> Class {
     }
 }
 
+/// Whether a valid but unfinished request line already has its method and the space after it.
+pub(crate) fn past_method(line: &[u8]) -> bool {
+    let (method, rest) = split_run(line, is_tchar);
+    !method.is_empty() && rest.first() == Some(&b' ')
+}
+
 /// The verdict on a request line, or None while it is a valid but unfinished prefix.
 fn parse(line: &[u8]) -> Option<Class> {
     let (method, rest) = split_run(line, is_tchar);

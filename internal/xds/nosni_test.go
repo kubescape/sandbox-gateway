@@ -65,7 +65,7 @@ func TestEachNoSNIDestinationGetsAChainOfItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"tls", "http", "l4", "nosni", "nosni-ip-172-30-0-30-p443", "nosni-ip6-2001-db8--7-p8443"}
+	want := []string{"tls", "http", "l4-audit", "l4-enforce", "nosni", "nosni-ip-172-30-0-30-p443", "nosni-ip6-2001-db8--7-p8443"}
 	if got := chainNames(l); !slices.Equal(got, want) {
 		t.Fatalf("chains = %v", got)
 	}

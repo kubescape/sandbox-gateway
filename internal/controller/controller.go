@@ -123,9 +123,11 @@ func (c *Controller) Reconcile(_ context.Context) error {
 		return nil
 	}
 	snap := c.View.Snapshot()
-	var pods []netip.Addr
+	var pods []xds.Source
 	for _, p := range snap.Pods {
-		pods = append(pods, p.Addrs...)
+		for _, a := range p.Addrs {
+			pods = append(pods, xds.Source{Addr: a, Enforce: p.Enforce})
+		}
 	}
 	in := xds.RouteInput{Sections: snap.HTTP, StreamAll: c.StreamAll != nil && c.StreamAll()}
 	if c.Capture != nil {

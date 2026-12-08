@@ -4,8 +4,10 @@
 # is decrypted, whatever the SNI.
 #
 # The test's connection table sends it-pod to the mock's TLS port and other-pod to its
-# plain HTTP port; nosni-pod-a and nosni-pod-b to two more ports, as no-SNI destinations.
-# unredirected-pod is selected too, but has no entry: a connection from it has no destination.
+# plain HTTP port. unredirected-pod is selected too, but has no entry: a connection from it
+# has no destination. The l4 pods go to l4upstream: sf-pod to its server-first port 25,
+# l4-audit-pod (audit) and l4-enforce-pod (enforce) to its echo port 6379, sf-enforce-pod (enforce) to 25. run.sh flips
+# l4-audit-pod to enforce in generated/node-flipped.yaml. nosni-pod-a and nosni-pod-b go to two more mock ports, as no-SNI destinations.
 apiVersion: v1
 kind: Namespace
 metadata: {name: it}
@@ -30,15 +32,59 @@ status: {phase: Running, podIPs: [{ip: 172.30.0.24}]}
 ---
 apiVersion: v1
 kind: Pod
-metadata: {namespace: it, name: nosni-pod-a, labels: {app: other}}
+metadata: {namespace: it, name: sf-pod, labels: {app: l4-audit}}
 spec: {nodeName: it-node}
 status: {phase: Running, podIPs: [{ip: 172.30.0.25}]}
 ---
 apiVersion: v1
 kind: Pod
-metadata: {namespace: it, name: nosni-pod-b, labels: {app: other}}
+metadata: {namespace: it, name: l4-audit-pod, labels: {app: l4-flip}}
 spec: {nodeName: it-node}
 status: {phase: Running, podIPs: [{ip: 172.30.0.26}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {namespace: it, name: l4-enforce-pod, labels: {app: other}}
+spec: {nodeName: it-node}
+status: {phase: Running, podIPs: [{ip: 172.30.0.27}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {namespace: it, name: sf-enforce-pod, labels: {app: other}}
+spec: {nodeName: it-node}
+status: {phase: Running, podIPs: [{ip: 172.30.0.28}]}
+---
+apiVersion: kubescape.io/v1alpha1
+kind: SandboxPolicy
+metadata: {namespace: it, name: l4-audit}
+spec:
+  selector: {podSelector: {matchLabels: {app: l4-audit}}}
+  containers: ["*"]
+  mode: audit
+  http:
+    default: {llm: allow, mcp: allow, other: allow}
+---
+apiVersion: kubescape.io/v1alpha1
+kind: SandboxPolicy
+metadata: {namespace: it, name: l4-flip}
+spec:
+  selector: {podSelector: {matchLabels: {app: l4-flip}}}
+  containers: ["*"]
+  mode: audit # run.sh flips this
+  http:
+    default: {llm: allow, mcp: allow, other: allow}
+---
+apiVersion: v1
+kind: Pod
+metadata: {namespace: it, name: nosni-pod-a, labels: {app: other}}
+spec: {nodeName: it-node}
+status: {phase: Running, podIPs: [{ip: 172.30.0.41}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {namespace: it, name: nosni-pod-b, labels: {app: other}}
+spec: {nodeName: it-node}
+status: {phase: Running, podIPs: [{ip: 172.30.0.42}]}
 ---
 apiVersion: kubescape.io/v1alpha1
 kind: SandboxPolicy

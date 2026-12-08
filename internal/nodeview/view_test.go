@@ -87,8 +87,8 @@ func TestOnlySelectedPodsAreListed(t *testing.T) {
 			nsPolicy("team", "pa2", map[string]any{"app": "a"}, "audit", true),
 			clusterPolicy("pb", map[string]any{"tier": "x"}, map[string]any{"env": "prod"})))
 	want := []Pod{
-		{Namespace: "team", Name: "a", Addrs: addrs("10.0.0.1")},
-		{Namespace: "team", Name: "b", Addrs: addrs("10.0.0.2")},
+		{Namespace: "team", Name: "a", Addrs: addrs("10.0.0.1"), Enforce: true},
+		{Namespace: "team", Name: "b", Addrs: addrs("10.0.0.2"), Enforce: true},
 	}
 	if !reflect.DeepEqual(snap.Pods, want) {
 		t.Fatalf("pods = %+v\nwant   %+v", snap.Pods, want)
@@ -96,6 +96,58 @@ func TestOnlySelectedPodsAreListed(t *testing.T) {
 	// Every pod on the node is an on-node source, selected or not.
 	if !reflect.DeepEqual(snap.OnNode, addrs("10.0.0.1", "10.0.0.2", "10.0.0.3")) {
 		t.Fatalf("on node = %v", snap.OnNode)
+	}
+}
+
+// A pod is enforced when any policy that brings it to the listener is in enforce mode.
+func TestAPodIsEnforcedByAnyEnforcePolicy(t *testing.T) {
+	snap := build("node-a",
+		us(pod("team", "audited", "node-a", "10.0.0.1", map[string]any{"app": "audited"}),
+			pod("team", "mixed", "node-a", "10.0.0.2", map[string]any{"app": "mixed"}),
+			pod("team", "quiet", "node-a", "10.0.0.3", map[string]any{"app": "quiet"})),
+		us(namespace("team", nil)),
+		us(nsPolicy("team", "a1", map[string]any{"app": "audited"}, "audit", true),
+			nsPolicy("team", "m1", map[string]any{"app": "mixed"}, "audit", true),
+			nsPolicy("team", "m2", map[string]any{"app": "mixed"}, "enforce", true),
+			nsPolicy("team", "q1", map[string]any{"app": "quiet"}, "audit", true),
+			// Negative controls: enforce with no http section, and enforce turned off, apply to nothing.
+			nsPolicy("team", "q2", map[string]any{"app": "quiet"}, "enforce", false),
+			nsPolicy("team", "a2", map[string]any{"app": "audited"}, "off", true)))
+	got := map[string]bool{}
+	for _, p := range snap.Pods {
+		got[p.Name] = p.Enforce
+	}
+	if want := map[string]bool{"audited": false, "mixed": true, "quiet": false}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("enforce = %v, want %v", got, want)
+	}
+}
+
+// A deny rule's own enforce mode overrides an audit policy, as the evaluator does.
+func TestAnEnforceDenyRuleEnforcesThePod(t *testing.T) {
+	withRule := func(u *unstructured.Unstructured, action, mode string) *unstructured.Unstructured {
+		_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"name": "r", "action": action, "mode": mode,
+			"target": map[string]any{"llm": map[string]any{"model": []any{"x"}}}}}, "spec", "http", "rules")
+		return u
+	}
+	snap := build("node-a",
+		us(pod("team", "ruled", "node-a", "10.0.0.1", map[string]any{"app": "ruled"}),
+			pod("team", "plain", "node-a", "10.0.0.2", map[string]any{"app": "plain"}),
+			pod("team", "offed", "node-a", "10.0.0.3", map[string]any{"app": "offed"}),
+			pod("team", "allowed", "node-a", "10.0.0.4", map[string]any{"app": "allowed"})),
+		us(namespace("team", nil)),
+		us(withRule(nsPolicy("team", "r1", map[string]any{"app": "ruled"}, "audit", true), "deny", "enforce"),
+			// Negative controls: an audit deny rule, an enforce rule in a policy that is off, and an
+			// enforce allow rule, which never blocks anything.
+			withRule(nsPolicy("team", "p1", map[string]any{"app": "plain"}, "audit", true), "deny", "audit"),
+			nsPolicy("team", "o0", map[string]any{"app": "offed"}, "audit", true),
+			withRule(nsPolicy("team", "o1", map[string]any{"app": "offed"}, "off", true), "deny", "enforce"),
+			withRule(nsPolicy("team", "a1", map[string]any{"app": "allowed"}, "audit", true), "allow", "enforce")))
+	got := map[string]bool{}
+	for _, p := range snap.Pods {
+		got[p.Name] = p.Enforce
+	}
+	if want := map[string]bool{"ruled": true, "plain": false, "offed": false, "allowed": false}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("enforce = %v, want %v", got, want)
 	}
 }
 

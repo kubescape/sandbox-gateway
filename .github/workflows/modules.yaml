@@ -59,8 +59,12 @@ jobs:
 
   # A few minutes per PR, half an hour nightly. A crash prints the input as Base64.
   fuzz:
-    name: Fuzz classify and nosni
+    name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [classify, late, nosni]
     defaults:
       run:
         working-directory: modules
@@ -74,11 +78,8 @@ jobs:
       - name: Fuzz
         env:
           SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && '1800' || '180' }}
-        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run classify -- -max_total_time="$SECONDS_TO_RUN" -max_len=24576 -timeout=10
-      - name: Fuzz nosni
-        env:
-          SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && '300' || '60' }}
-        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run nosni -- -max_total_time="$SECONDS_TO_RUN" -max_len=256 -timeout=10
+          TARGET: ${{ matrix.target }}
+        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run "$TARGET" -- -max_total_time="$SECONDS_TO_RUN" -max_len=24576 -timeout=10
 
   image:
     name: Envoy image with modules (amd64, arm64)
@@ -112,7 +113,7 @@ jobs:
             'envoy --version && test -d "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH" && ls -l "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH"'
       # Loads the module into a listener the way the node controller configures it, and checks
       # that the shipped module has no panic trigger.
-      - name: Envoy loads the sniff filter
+      - name: Envoy loads the sniff and late_bytes filters
         run: |
           docker run --rm -i --entrypoint sh sandbox-gateway-envoy:ci -c \
             'cat > /tmp/sniff.yaml && envoy --mode validate -c /tmp/sniff.yaml && ! grep -aq SANDBOX-GATEWAY-PANIC "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH/libsandbox_gateway.so"' <<'EOF'
@@ -128,9 +129,15 @@ jobs:
                   # The settings the node controller sends with no-SNI chains on.
                   filter_config:
                     "@type": type.googleapis.com/google.protobuf.StringValue
-                    value: '{"nosni":{"cluster":"c","timeout_ms":750,"cache_ms":10000}}'
+                    value: '{"nosni":{"cluster":"c","timeout_ms":750,"cache_ms":10000,"refused_ms":2000}}'
               filter_chains:
               - filters:
+                - name: sandbox_gateway.late_bytes
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
+                    dynamic_module_config: { name: sandbox_gateway, do_not_close: true }
+                    filter_name: late_bytes
+                    filter_config: { "@type": type.googleapis.com/google.protobuf.StringValue, value: enforce }
                 - name: tcp
                   typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy, stat_prefix: t, cluster: c }
             clusters:

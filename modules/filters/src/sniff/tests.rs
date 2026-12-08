@@ -134,8 +134,8 @@ fn http_verdicts_drain_leading_crlf() {
 fn tls_looking_bytes_that_fail_the_classifier_are_denied() {
     // A ServerHello, not a ClientHello.
     assert_eq!(decide(&[0x16, 3, 1, 0, 4, 2, 0, 0, 0]), Verdict::Deny);
-    // A record version that is not 3.x.
-    assert_eq!(decide(&[0x16, 2, 0]), Verdict::Deny);
+    // An SSLv2-format ClientHello header.
+    assert_eq!(decide(&[0x80, 0x2e, 1, 3, 1, 0, 0x15]), Verdict::Deny);
     // CR/LF before a ClientHello.
     assert_eq!(decide(&[&b"\r\n"[..], GO_PQ_H2].concat()), Verdict::Deny);
     // A duplicate extension.
@@ -152,6 +152,9 @@ fn tls_looking_bytes_that_fail_the_classifier_are_denied() {
 #[test]
 fn other_bytes_go_to_l4() {
     for b in [
+        // 0x16 that is not a TLS record: a MongoDB OP_MSG of 278 bytes, and record version 2.
+        &[0x16, 1, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0xdd, 7, 0, 0][..],
+        &[0x16, 2, 0],
         &b"SSH-2.0-OpenSSH_9.6\r\n"[..],
         b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n",
         b"\x00\x00\x00\x00",
@@ -167,6 +170,10 @@ fn undecided_bytes_wait() {
     assert_eq!(decide(&[0x16, 3, 3, 0]), Verdict::Wait { tls: true });
     assert_eq!(decide(b"GE"), Verdict::Wait { tls: false });
     assert_eq!(decide(b"\r\n"), Verdict::Wait { tls: false });
+    // After CR/LF, a record start or an SSLv2 header start waits for the bytes that tell.
+    assert_eq!(decide(b"\r\n\x16"), Verdict::Wait { tls: false });
+    assert_eq!(decide(b"\r\n\x16\xff"), Verdict::L4);
+    assert_eq!(decide(&[0x80, 0x2e, 1]), Verdict::Wait { tls: false });
 }
 
 #[test]
@@ -199,7 +206,7 @@ fn random_bytes_never_panic_and_tls_is_never_l4() {
             buf[..3].copy_from_slice(&[0x16, 3, (next() % 5) as u8]);
         }
         let v = decide(&buf);
-        if looks_tls(&buf) {
+        if wire::looks_tls(&buf) {
             assert!(
                 !matches!(v, Verdict::L4 | Verdict::Http { .. }),
                 "{buf:?}: {v:?}"
@@ -321,9 +328,20 @@ fn filter_sends_other_bytes_on_untouched() {
     assert_eq!(sniff().on_data(&mut f, 0), Status::Continue);
 }
 
+/// A mock socket from `pod` to `dst`:25.
+fn accepted(pod: &str, dst: &str) -> MockEnvoyListenerFilter {
+    let mut f = MockEnvoyListenerFilter::new();
+    let (pod, dst) = (pod.to_owned(), dst.to_owned());
+    f.expect_get_remote_address()
+        .returning(move || Some((pod.clone(), 40000)));
+    f.expect_get_local_address()
+        .returning(move || Some((dst.clone(), 25)));
+    f
+}
+
 #[test]
 fn filter_waits_for_bytes_and_peeks_max_read() {
-    let mut f = MockEnvoyListenerFilter::new();
+    let mut f = accepted("10.0.0.1", "203.0.113.25");
     let mut s = sniff();
     assert_eq!(s.on_accept(&mut f), Status::StopIteration);
     assert_eq!(
@@ -364,13 +382,32 @@ fn a_partial_hello_cut_by_the_timeout_is_counted_on_the_next_accept() {
     assert_eq!(http.on_data(&mut h, 0), Status::StopIteration);
     drop(http);
     // The next accept flushes exactly one.
-    let mut next = MockEnvoyListenerFilter::new();
+    let mut next = accepted("10.0.0.1", "203.0.113.25");
     counted(&mut next, TLS_TIMEOUT, 1);
     assert_eq!(
         sniff_with(timeouts.clone()).on_accept(&mut next),
         Status::StopIteration
     );
     assert_eq!(timeouts.tls_timeouts.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_known_server_first_pair_skips_the_wait() {
+    let key = crate::server_first::Key::new("10.8.0.1", "203.0.113.25", 25).unwrap();
+    crate::server_first::learn(key);
+    let mut f = accepted("10.8.0.1", "203.0.113.25");
+    counted(&mut f, L4, 1);
+    assert_eq!(sniff().on_accept(&mut f), Status::Continue);
+    // Another pod, or the same pod to another destination, still waits.
+    for (pod, dst) in [("10.8.0.2", "203.0.113.25"), ("10.8.0.1", "203.0.113.26")] {
+        let mut g = accepted(pod, dst);
+        assert_eq!(sniff().on_accept(&mut g), Status::StopIteration);
+    }
+    // No address to look up: wait.
+    let mut h = MockEnvoyListenerFilter::new();
+    h.expect_get_remote_address().returning(|| None);
+    h.expect_get_local_address().returning(|| None);
+    assert_eq!(sniff().on_accept(&mut h), Status::StopIteration);
 }
 
 fn mock_config() -> MockEnvoyListenerFilterConfig {
@@ -397,7 +434,6 @@ fn config_refuses_unknown_or_bad_settings() {
         br#"{"nosni":{"cluster":"n","timeout_ms":60001,"cache_ms":10000,"refused_ms":2000}}"#,
         br#"{"nosni":{"cluster":"n","timeout_ms":750,"cache_ms":3600001,"refused_ms":2000}}"#,
         br#"{"nosni":{"cluster":"n","timeout_ms":750,"cache_ms":10000,"refused_ms":60001}}"#,
-        br#"{"nosni":{"cluster":"n","timeout_ms":750,"cache_ms":10000}}"#,
         br#"{"nosni":{"cluster":"n","timeout_ms":750}}"#,
         b"not json",
     ] {
@@ -425,6 +461,10 @@ fn settings_parse_the_nosni_block() {
         })
     );
     assert_eq!(Settings::parse(b"").unwrap(), Settings::default());
+    // A config from before refused_ms takes its default.
+    let old = Settings::parse(br#"{"nosni":{"cluster":"nc","timeout_ms":750,"cache_ms":10000}}"#)
+        .unwrap();
+    assert_eq!(old.nosni.map(|n| n.refused_ms), Some(2_000));
 }
 
 #[test]
@@ -482,9 +522,16 @@ fn no_sni_hello(f: &mut MockEnvoyListenerFilter, dst: Option<(&'static str, u32)
         .times(1)
         .return_const(());
     f.expect_get_local_address()
-        .times(1)
         .returning(move || dst.map(|(a, p)| (a.to_string(), p)));
     from(f, "::ffff:172.30.0.21");
+}
+
+/// A connection whose addresses Envoy cannot give: the server-first lookup finds nothing.
+fn no_address() -> MockEnvoyListenerFilter {
+    let mut f = MockEnvoyListenerFilter::new();
+    f.expect_get_remote_address().returning(|| None);
+    f.expect_get_local_address().returning(|| None);
+    f
 }
 
 /// The pod the connection comes from.
@@ -856,13 +903,13 @@ fn a_held_connection_that_ends_unanswered_is_counted() {
     assert_eq!(s.on_data(&mut f, 0), Status::StopIteration);
     drop(s);
     // Flushed on the next accept, once.
-    let mut g = MockEnvoyListenerFilter::new();
+    let mut g = no_address();
     counted(&mut g, NOSNI_REFUSED, 1);
     assert_eq!(
         Sniff::new(COUNTERS, late.clone(), None).on_accept(&mut g),
         Status::StopIteration
     );
-    let mut h = MockEnvoyListenerFilter::new();
+    let mut h = no_address();
     assert_eq!(
         Sniff::new(COUNTERS, late, None).on_accept(&mut h),
         Status::StopIteration
@@ -893,7 +940,7 @@ fn an_unsent_callout_leaves_nothing_pending() {
     );
     drop(s);
     // And the drop counts nothing.
-    let mut h = MockEnvoyListenerFilter::new();
+    let mut h = no_address();
     assert_eq!(nosni_sniff(60_000).on_accept(&mut h), Status::StopIteration);
 }
 
