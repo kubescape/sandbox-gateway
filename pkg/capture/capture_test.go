@@ -170,6 +170,23 @@ func TestBeginNormalizesHost(t *testing.T) {
 	}
 }
 
+func TestIPv6HostsMatchUnbracketed(t *testing.T) {
+	t.Parallel()
+	p := NewPolicy(Config{DefaultLevel: LevelNone, Rules: []Rule{{Host: "2001:db8::1", Level: LevelFull}, {Host: "10.0.0.1", Level: LevelHeaders}}}, nil)
+	for host, want := range map[string]Level{
+		"[2001:db8::1]": LevelFull, "[2001:DB8:0::1]:443": LevelFull, "[2001:db8::2]": LevelNone,
+		"[::ffff:10.0.0.1]:80": LevelHeaders, "10.0.0.1": LevelHeaders,
+	} {
+		if got := p.Level("https", host, "/"); got != want {
+			t.Errorf("%s: level %q, want %q", host, got, want)
+		}
+	}
+	r := p.Begin("id", "https", "[2001:DB8::1]", "GET", "/", plugin.Workload{})
+	if tx, _ := r.Finish(); tx.Host != "2001:db8::1" {
+		t.Errorf("host %q", tx.Host)
+	}
+}
+
 func TestParseConfig(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

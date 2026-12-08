@@ -395,11 +395,31 @@ fn a_known_server_first_pair_skips_the_wait() {
         let mut g = accepted(pod, dst);
         assert_eq!(sniff().on_accept(&mut g), Status::StopIteration);
     }
+    // An IPv6 pair is known the same way.
+    let v6 = crate::server_first::Key::new("fd00:8::1", "2001:db8::25", 25).unwrap();
+    crate::server_first::learn(v6);
+    let mut f = accepted("fd00:8::1", "2001:db8::25");
+    counted(&mut f, L4, 1);
+    assert_eq!(sniff().on_accept(&mut f), Status::Continue);
+    for (pod, dst) in [("fd00:8::2", "2001:db8::25"), ("fd00:8::1", "2001:db8::26")] {
+        let mut g = accepted(pod, dst);
+        assert_eq!(sniff().on_accept(&mut g), Status::StopIteration);
+    }
     // No address to look up: wait.
     let mut h = MockEnvoyListenerFilter::new();
     h.expect_get_remote_address().returning(|| None);
     h.expect_get_local_address().returning(|| None);
     assert_eq!(sniff().on_accept(&mut h), Status::StopIteration);
+}
+
+#[test]
+fn a_pair_learned_in_mapped_form_is_known_in_plain_form() {
+    // late_bytes and sniff may see one IPv4 pod and destination spelled either way.
+    let key = crate::server_first::Key::new("::ffff:10.8.3.1", "::ffff:203.0.113.27", 25).unwrap();
+    crate::server_first::learn(key);
+    let mut f = accepted("10.8.3.1", "203.0.113.27");
+    counted(&mut f, L4, 1);
+    assert_eq!(sniff().on_accept(&mut f), Status::Continue);
 }
 
 #[test]

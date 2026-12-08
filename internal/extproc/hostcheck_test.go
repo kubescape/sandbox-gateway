@@ -45,7 +45,7 @@ func addrs(s ...string) []netip.Addr {
 }
 
 func TestHostUnverified(t *testing.T) {
-	dns := &fakeDNS{answers: map[string][]netip.Addr{"example.org": addrs("203.0.113.5", "2001:db8::5")}}
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"example.org": addrs("203.0.113.5", "2001:db8::5"), "v4only.example": addrs("203.0.113.5")}}
 	c := newHostCache(dns.resolve, nil)
 	for _, tc := range []struct {
 		name, authority, sni, dst string
@@ -62,6 +62,15 @@ func TestHostUnverified(t *testing.T) {
 		{"plain, IP Host is another address", "198.51.100.9", "", "203.0.113.5:80", true},
 		{"plain, empty Host", "", "", "203.0.113.5:80", true},
 		{"no SNI and no destination: nothing to check", "anything", "", "", false},
+		{"plain, bracketed IPv6 Host is the destination", "[2001:db8::5]:8080", "", "[2001:db8::5]:8080", false},
+		{"plain, IPv6 Host without a port, spelled out", "[2001:DB8:0:0::5]", "", "[2001:db8::5]:80", false},
+		{"plain, IPv6 Host is another address", "[2001:db8::6]", "", "[2001:db8::5]:80", true},
+		{"plain, IPv4-mapped Host is the IPv4 destination", "[::ffff:203.0.113.5]", "", "203.0.113.5:80", false},
+		{"plain, IPv4 Host and its mapped destination", "203.0.113.5", "", "[::ffff:203.0.113.5]:80", false},
+		{"plain, IPv6 destination, Host resolves to IPv4 only", "v4only.example", "", "[2001:db8::5]:80", true},
+		{"TLS, IPv6 Host and SNI spelled differently", "[2001:DB8:0::5]:443", "2001:db8::5", "[2001:db8::5]:443", false},
+		{"TLS, IPv4-mapped Host and IPv4 SNI", "[::ffff:203.0.113.5]", "203.0.113.5", "203.0.113.5:443", false},
+		{"TLS, IPv6 Host is not the SNI", "[2001:db8::6]", "2001:db8::5", "[2001:db8::5]:443", true},
 	} {
 		if got := c.hostUnverified(context.Background(), tc.authority, tc.sni, tc.dst); got != tc.want {
 			t.Errorf("%s: unverified = %v, want %v", tc.name, got, tc.want)
@@ -447,5 +456,26 @@ func TestAFloodOfUniqueHostsDoesNotEvictAHotEntry(t *testing.T) {
 	c.hostUnverified(context.Background(), "flood-0.example", "", "203.0.113.5:80")
 	if dns.calls != 1002 {
 		t.Fatalf("%d lookups; flood-0 should have been evicted", dns.calls)
+	}
+}
+
+// The system lookup asks for A and AAAA, so a Host whose only answer is IPv6 verifies an IPv6 destination.
+func TestSystemLookupsAskForBothFamilies(t *testing.T) {
+	orig := lookupNetIP
+	t.Cleanup(func() { lookupNetIP = orig })
+	var network string
+	lookupNetIP = func(_ context.Context, n, _ string) ([]netip.Addr, error) {
+		network = n
+		if n != "ip" {
+			return addrs("203.0.113.5"), nil
+		}
+		return addrs("203.0.113.5", "2001:db8::5"), nil
+	}
+	c := newHostCache(nil, nil)
+	if c.hostUnverified(context.Background(), "dual.example", "", "[2001:db8::5]:80") {
+		t.Fatalf("an IPv6 destination among the AAAA answers is unverified (looked up %q)", network)
+	}
+	if network != "ip" {
+		t.Fatalf("looked up network %q, want ip (A and AAAA)", network)
 	}
 }

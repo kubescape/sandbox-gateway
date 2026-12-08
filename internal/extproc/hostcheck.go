@@ -207,12 +207,15 @@ func privateAddr(a netip.Addr) bool {
 	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || cgnat.Contains(a)
 }
 
-// hostOnly drops a port, IPv6 brackets and a trailing dot, and lowers the case.
+// hostOnly drops a port, IPv6 brackets and a trailing dot, and lowers the case; an IP comes out canonical, IPv4-mapped as IPv4.
 func hostOnly(h string) string {
 	h = strings.TrimSpace(h)
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}
 	h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if a, err := netip.ParseAddr(h); err == nil && a.Zone() == "" {
+		return a.Unmap().String()
+	}
 	return strings.ToLower(strings.TrimSuffix(h, "."))
 }

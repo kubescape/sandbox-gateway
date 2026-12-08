@@ -94,11 +94,12 @@ func main() {
 		Port: uint32(*port), HealthPort: uint32(*healthPort),
 		ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
 		TLSCluster: *tlsCluster, ListenerFilter: *listenerFilter, AccessLogFlushInterval: *accessLogFlush,
+		IPv4Only: !ipv6Available(),
 	}
 	if _, err := listeners.Egress(nil); err != nil {
 		fatal(log, "listener config", err)
 	}
-	log.Info("redirect listener", "listenerFilter", *listenerFilter)
+	log.Info("redirect listener", "listenerFilter", *listenerFilter, "ipv4Only", listeners.IPv4Only)
 
 	// The intermediate: from the operator, or from a stand-in root in test stacks.
 	authority := ca.NewAuthority(*leafTTL, nil)
@@ -301,6 +302,16 @@ func main() {
 func routeVars(s *ads.Server) map[string]any {
 	current, acked, rejected, reason := s.RouteVersion()
 	return map[string]any{"version": current, "acked": acked, "rejected": rejected, "reject_reason": reason, "pushes": s.Stats.RoutePush.Load()}
+}
+
+// ipv6Available reports whether the kernel has IPv6 sockets; Envoy, on the same node, could not bind [::] without them.
+func ipv6Available() bool {
+	l, err := net.Listen("tcp6", "[::]:0")
+	if err != nil {
+		return false
+	}
+	_ = l.Close()
+	return true
 }
 
 // localAddrs returns the addresses of this network namespace's interfaces. The

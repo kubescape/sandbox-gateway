@@ -93,8 +93,10 @@ var httpProtocols = []string{"'http/1.1'", "'http/1.0'", "'h2c'"}
 // Config holds what is the same for every build of the listener. These are
 // listener-wide settings: changing one means a new listener and a restart.
 type Config struct {
-	// Port the redirect listener binds on every IPv4 address. Default 18443.
+	// Port the redirect listener binds on every address, IPv4 and IPv6. Default 18443.
 	Port uint32
+	// IPv4Only binds 0.0.0.0 instead of [::], for a node with no IPv6 in its kernel.
+	IPv4Only bool
 	// HealthPort is the health listener's port. Default 18444.
 	HealthPort uint32
 	// ListenerFilterTimeout is how long the listener filters wait for the
@@ -151,6 +153,7 @@ func (c Config) withDefaults() Config {
 
 // Source is a pod address the redirect listener accepts.
 type Source struct {
+	// Addr is IPv4 or IPv6; an IPv4-mapped one is keyed as plain IPv4, the form Envoy matches on.
 	Addr netip.Addr
 	// Enforce picks the enforcing L4 chain; the stock listener has one L4 chain and ignores it.
 	Enforce bool
@@ -232,10 +235,8 @@ func (c Config) Egress(sources []Source) (*listenerv3.Listener, error) {
 		return nil, err
 	}
 	return &listenerv3.Listener{
-		Name: EgressListener,
-		Address: &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
-			Address: "0.0.0.0", PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: c.Port},
-		}}},
+		Name:    EgressListener,
+		Address: c.bindAddress(c.Port),
 		// No proxy_protocol filter, on purpose: it would replace the remote address with
 		// one the pod writes, and the pod's identity is keyed on that address.
 		ListenerFilters: filters,
@@ -284,15 +285,13 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 		return nil, err
 	}
 	// Loopback is always on the node, and keeps the exact map from being empty.
-	byAddr := map[string]*matcherv3.Matcher_OnMatch{"127.0.0.1": health}
+	byAddr := map[string]*matcherv3.Matcher_OnMatch{"127.0.0.1": health, "::1": health}
 	for _, a := range sources {
 		byAddr[a.Unmap().String()] = health
 	}
 	return &listenerv3.Listener{
-		Name: HealthListener,
-		Address: &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
-			Address: "0.0.0.0", PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: c.HealthPort},
-		}}},
+		Name:         HealthListener,
+		Address:      c.bindAddress(c.HealthPort),
 		FilterChains: []*listenerv3.FilterChain{fc},
 		// Overload actions shed requests on every other listener. A loaded gateway
 		// still answers its probes, so node-agent keeps the redirect.
@@ -304,6 +303,15 @@ func (c Config) Health(sources []netip.Addr) (*listenerv3.Listener, error) {
 			}},
 		},
 	}, nil
+}
+
+// bindAddress is every address on port: [::] taking IPv4 too, whose clients Envoy reports unmapped, as a.b.c.d.
+func (c Config) bindAddress(port uint32) *corev3.Address {
+	sa := &corev3.SocketAddress{Address: "::", Ipv4Compat: true, PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: port}}
+	if c.IPv4Only {
+		sa = &corev3.SocketAddress{Address: "0.0.0.0", PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: port}}
+	}
+	return &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: sa}}
 }
 
 // chain renders a chain template; lateBytes is the late_bytes mode of an L4 chain, or empty.

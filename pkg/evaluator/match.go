@@ -3,6 +3,7 @@ package evaluator
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -177,11 +178,14 @@ func matchHost(entry, host string) bool {
 	return entry != "" && entry == host
 }
 
-// normalizeHost drops a port and a trailing dot, and lowers the case.
+// normalizeHost drops a port and a trailing dot, and lowers the case; an IP literal, bracketed or not, comes out canonical, IPv4-mapped as IPv4.
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(h)
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
+	}
+	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")); err == nil && a.Zone() == "" {
+		return a.Unmap().String()
 	}
 	return strings.ToLower(strings.TrimSuffix(h, "."))
 }
