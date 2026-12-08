@@ -2,6 +2,7 @@ package extproc
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -76,8 +77,7 @@ func TestMCPHeadersWithOtherBody(t *testing.T) {
 	}
 }
 
-// Under MCP headers, a body the processor cannot read in full, or a method
-// header the body does not match, is marked Unreadable; a readable one is not.
+// A body read only in part, or contradicted by its method header, is Unreadable; a readable one is not.
 func TestMCPUnreadableBodies(t *testing.T) {
 	utf16 := string([]byte{0xff, 0xfe, '{', 0, '"', 0})
 	for _, tc := range []struct {
@@ -109,8 +109,7 @@ func TestMCPUnreadableBodies(t *testing.T) {
 	}
 }
 
-// initialize comes before the client knows the protocol version: the body
-// alone makes it MCP.
+// initialize comes before the client knows the protocol version: the body alone makes it MCP.
 func TestInitializeIsMCPWithoutHeaders(t *testing.T) {
 	st, h := start(t, Config{Evaluator: allowAll()})
 	sendMCPHeaders(t, st)
@@ -144,8 +143,7 @@ func TestModelRequestIsNotMCP(t *testing.T) {
 	}
 }
 
-// A blocked MCP request gets the evaluator's JSON-RPC answer; a blocked model
-// request still gets DenyResponse.
+// A blocked MCP request gets the evaluator's JSON-RPC answer; a blocked model request still gets DenyResponse.
 func TestMCPDenyUsesMCPDenier(t *testing.T) {
 	ev := &mcpEval{fakeEval: enforceDeny()}
 	st, h := start(t, Config{Evaluator: ev})
@@ -191,8 +189,7 @@ func TestMCPDenyFallsBackToDenyResponse(t *testing.T) {
 	}
 }
 
-// The record carries the server, the methods and tools of the request, and
-// what the event-stream response held.
+// The record carries the server, the request's methods and tools, and what the event-stream response held.
 func TestMCPRecord(t *testing.T) {
 	st, h := start(t, Config{Evaluator: auditDeny()})
 	sendMCPHeaders(t, st, "mcp-protocol-version", "2025-06-18")
@@ -270,8 +267,7 @@ func TestMCPHeadersOnlyRoute(t *testing.T) {
 	}
 }
 
-// A request that carries a model is a model request whatever its headers: Evaluate,
-// the deny and the record all see it as one.
+// A request with a model is a model request whatever its headers, for Evaluate, the deny and the record.
 func TestModelRequestWithMCPHeaderIsNotMCP(t *testing.T) {
 	ev := &mcpEval{fakeEval: enforceDeny()}
 	st, h := start(t, Config{Evaluator: ev})
@@ -289,5 +285,147 @@ func TestModelRequestWithMCPHeaderIsNotMCP(t *testing.T) {
 	}
 	if len(ev.got) != 0 {
 		t.Fatalf("MCPDenyResponse called %d times", len(ev.got))
+	}
+}
+
+// utf7Smuggle reads as tools/list byte by byte; decoded as UTF-7 it is tools/call delete_repo.
+const utf7Smuggle = `{"jsonrpc":"2.0","id":1,"method":"tools/list","x":"+ACIALAAiAG0AZQB0AGgAbwBkACIAOgAiAHQAbwBvAGwAcwAvAGMAYQBsAGwAIgAsACIAcABhAHIAYQBtAHMAIgA6AHsAIgBuAGEAbQBlACIAOgAiAGQAZQBsAGUAdABlAF8AcgBlAHAAbwAiAH0ALAAiAHkAIgA6ACI-"}`
+
+// A charset other than UTF-8 makes the body Unreadable, so a UTF-7 string cannot hide a call; UTF-8 does not.
+func TestMCPCharset(t *testing.T) {
+	for _, tc := range []struct {
+		contentType string
+		unreadable  bool
+	}{
+		{"application/json; charset=utf-7", true},
+		{`application/json; charset="UTF-7"`, true},
+		{"application/json; charset=utf-16le", true},
+		{`application/json; charset="UTF-8"`, false},
+		{"application/json", false},
+	} {
+		t.Run(tc.contentType, func(t *testing.T) {
+			st, h := start(t, Config{Evaluator: allowAll()})
+			sendMCPHeaders(t, st, "mcp-protocol-version", "2025-06-18", "mcp-method", "tools/list", "content-type", tc.contentType)
+			sendBody(t, st, utf7Smuggle, true)
+			recv(t, st)
+			if got := h.eval.lastRequest().MCP; got == nil || got.Unreadable != tc.unreadable {
+				t.Fatalf("MCP = %+v", got)
+			}
+		})
+	}
+}
+
+// encodedBody is shared with Classify: every Content-Encoding value counts, and so does a charset other than UTF-8.
+func TestEncodedBody(t *testing.T) {
+	for _, tc := range []struct {
+		h       http.Header
+		encoded bool
+	}{
+		{http.Header{}, false},
+		{http.Header{"Content-Encoding": {"identity"}}, false},
+		{http.Header{"Content-Encoding": {"gzip"}}, true},
+		{http.Header{"Content-Encoding": {"identity", "gzip"}}, true},
+		{http.Header{"Content-Encoding": {"identity, br"}}, true},
+		{http.Header{"Content-Type": {"application/json; charset=utf-8"}}, false},
+		{http.Header{"Content-Type": {"application/json; charset=iso-8859-1"}}, true},
+		{http.Header{"Content-Type": {"application/json", "text/plain; charset=utf-16"}}, true},
+		{http.Header{"Content-Type": {"application/json; charset=utf-7; ;"}}, true},
+	} {
+		if got := encodedBody(tc.h); got != tc.encoded {
+			t.Errorf("%v: encoded %v", tc.h, got)
+		}
+	}
+}
+
+// A POST that accepts JSON and an event stream is MCP without an MCP header, so a body it cannot read is Unreadable, not "not MCP".
+func TestMCPByAccept(t *testing.T) {
+	utf16 := string([]byte{'{', 0, '"', 0, 'm', 0})
+	for _, tc := range []struct {
+		name string
+		kv   []string
+		body string
+	}{
+		{"compressed", []string{"content-encoding", "gzip"}, "\x1f\x8b\x08\x00"},
+		{"utf-16le", nil, utf16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, h := start(t, Config{Evaluator: allowAll()})
+			sendMCPHeaders(t, st, tc.kv...)
+			sendBody(t, st, tc.body, true)
+			recv(t, st)
+			if got := h.eval.lastRequest().MCP; got == nil || !got.Unreadable {
+				t.Fatalf("MCP = %+v", got)
+			}
+		})
+	}
+	t.Run("headers-only route", func(t *testing.T) {
+		st, h := start(t, Config{Evaluator: allowAll()})
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+			ProtocolConfig: &extprocv3.ProtocolConfiguration{RequestBodyMode: extprocfilterv3.ProcessingMode_NONE},
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(":method", "POST", ":path", "/mcp", ":authority", "mcp.example.com", "accept", "application/json, text/event-stream")}}}))
+		recv(t, st)
+		if got := h.eval.lastRequest().MCP; got == nil || !got.Unreadable {
+			t.Fatalf("MCP = %+v", got)
+		}
+	})
+	// Negative controls: one of the two types, or a GET, is not the MCP shape.
+	for _, kv := range [][]string{{":method", "POST", "accept", "application/json"}, {":method", "POST", "accept", "text/event-stream"}, {":method", "GET", "accept", "application/json, text/event-stream"}} {
+		st, h := start(t, Config{Evaluator: allowAll()})
+		must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(append([]string{":path", "/mcp", ":authority", "mcp.example.com", "content-type", "application/json"}, kv...)...)}}}))
+		recv(t, st)
+		sendBody(t, st, `{"a":1}`, true)
+		recv(t, st)
+		if got := h.eval.lastRequest().MCP; got != nil {
+			t.Fatalf("%v: MCP = %+v", kv, got)
+		}
+	}
+}
+
+// When Classify never returns, the deny is DenyResponse and the record agrees that the request was not classed MCP.
+func TestMCPClassifyFailedDenyAndRecordAgree(t *testing.T) {
+	stall := make(chan struct{})
+	t.Cleanup(func() { close(stall) })
+	ev := &mcpEval{fakeEval: enforceDeny()}
+	ev.classifyHook = func(io.Reader) { <-stall }
+	st, h := start(t, Config{Evaluator: ev, ChunkBudget: testBudget})
+	sendMCPHeaders(t, st, "mcp-protocol-version", "2025-06-18")
+	sendBody(t, st, mcpCall, true)
+	if r := recv(t, st); !is403(r) || immediateBody(r) != fakeDenyBody(RuleEvaluatorTimeout) {
+		t.Fatalf("response = %v", r)
+	}
+	must(t, st.CloseSend())
+	if rec := h.waitRecords(t, 1)[0]; rec.MCP != nil || rec.Verdict.Rule != RuleEvaluatorTimeout {
+		t.Fatalf("record: MCP %+v, verdict %+v", rec.MCP, rec.Verdict)
+	}
+	if len(ev.got) != 0 {
+		t.Fatalf("MCPDenyResponse called %d times", len(ev.got))
+	}
+}
+
+// Repeated Content-Encoding or Mcp-Method headers are read in full: any non-identity encoding, or any method the body does not match, is Unreadable.
+func TestMCPRepeatedHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		kv         []string
+		unreadable bool
+	}{
+		{"identity then gzip", []string{"content-encoding", "identity", "content-encoding", "gzip"}, true},
+		{"gzip then identity", []string{"content-encoding", "gzip", "content-encoding", "identity"}, true},
+		{"two methods", []string{"mcp-method", "tools/call", "mcp-method", "tools/list"}, true},
+		{"two methods, the body matches the last", []string{"mcp-method", "tools/list", "mcp-method", "tools/call"}, true},
+		{"the same method twice", []string{"mcp-method", "tools/call", "mcp-method", "tools/call"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, h := start(t, Config{Evaluator: allowAll()})
+			sendMCPHeaders(t, st, append([]string{"mcp-protocol-version", "2025-06-18"}, tc.kv...)...)
+			sendBody(t, st, mcpCall, true)
+			recv(t, st)
+			if got := h.eval.lastRequest().MCP; got == nil || got.Unreadable != tc.unreadable {
+				t.Fatalf("MCP = %+v", got)
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package jsonrpc
 
 import (
+	"fmt"
 	"reflect"
 	"runtime"
 	"strings"
@@ -265,5 +266,63 @@ func TestIsJSONRPC(t *testing.T) {
 		if Parse([]byte(body)).IsJSONRPC() {
 			t.Fatalf("%s read as JSON-RPC 2.0", body)
 		}
+	}
+}
+
+// Keys at message and params depth are what an adversarial body has most of; long ones are not decoded.
+func BenchmarkKeys(b *testing.B) {
+	var short, long strings.Builder
+	short.WriteString(`{"jsonrpc":"2.0","method":"tools/call","params":{`)
+	long.WriteString(short.String())
+	for i := range 20000 {
+		if i > 0 {
+			short.WriteString(",")
+			long.WriteString(",")
+		}
+		fmt.Fprintf(&short, `"k%d":1`, i)
+		fmt.Fprintf(&long, `"%s%d":1`, strings.Repeat("k", 200), i)
+	}
+	short.WriteString(`}}`)
+	long.WriteString(`}}`)
+	for name, body := range map[string][]byte{"short": []byte(short.String()), "long": []byte(long.String())} {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				var s Scanner
+				_, _ = s.Write(body)
+			}
+		})
+	}
+}
+
+// A container in a routing slot clears the earlier value, as a decoder's last key wins.
+func TestContainerClearsRoutingSlot(t *testing.T) {
+	got := Parse([]byte(`{"jsonrpc":"2.0","id":1,"id":[1],"method":"tools/list","method":{"x":1},"params":{"name":"a","name":{"b":1}}}`))
+	if want := []Call{{}}; !reflect.DeepEqual(got.Calls, want) || !got.IsJSONRPC() {
+		t.Fatalf("got %+v", got)
+	}
+	got = Parse([]byte(`{"jsonrpc":"2.0","params":{"name":"a","arguments":{"method":"x"}},"method":"tools/call"}`))
+	if want := []Call{{Method: "tools/call", Name: "a"}}; !reflect.DeepEqual(got.Calls, want) {
+		t.Fatalf("a container in another slot cleared a routing field: %+v", got.Calls)
+	}
+}
+
+// Escaped keys still match; a key longer than any escaped routing key is not decoded.
+func TestEscapedKeys(t *testing.T) {
+	esc := func(s string) string {
+		var b strings.Builder
+		for _, r := range s {
+			fmt.Fprintf(&b, `\u%04x`, r)
+		}
+		return b.String()
+	}
+	body := `{"` + esc("jsonrpc") + `":"2.0","` + esc("method") + `":"tools/call","` + esc("params") + `":{"` + esc("name") + `":"rm"}}`
+	got := Parse([]byte(body))
+	if want := []Call{{Method: "tools/call", Name: "rm"}}; !reflect.DeepEqual(got.Calls, want) || got.Version != "2.0" {
+		t.Fatalf("escaped keys: %+v", got)
+	}
+	got = Parse([]byte(`{"jsonrpc":"2.0","method` + strings.Repeat(" ", 40) + `":"tools/call","méthod":"x","method":"ping"}`))
+	if want := []Call{{Method: "ping"}}; !reflect.DeepEqual(got.Calls, want) {
+		t.Fatalf("long or non-ASCII keys: %+v", got.Calls)
 	}
 }

@@ -15,6 +15,8 @@ import (
 const (
 	MaxValue = 256 // bytes kept per field value
 	MaxCalls = 64  // messages read from one batch
+
+	maxKey = 44 // "jsonrpc", the longest routing key, with every byte escaped and its quotes
 )
 
 // Call is one JSON-RPC message.
@@ -35,21 +37,13 @@ type Call struct {
 
 // Message is what a Scanner read.
 type Message struct {
-	// Version is the last "jsonrpc" member read, as most decoders keep the
-	// last of a repeated key; "2.0" for a conforming message.
-	Version string
-	Calls   []Call
-	// Batch is set when the body is a JSON array of messages.
-	Batch bool
-	// Truncated is set when a batch held more than MaxCalls messages.
-	Truncated bool
-	// RPC is set when some message, past MaxCalls included, has
-	// "jsonrpc": "2.0" or a method. Another message cannot clear it.
-	RPC bool
-	// Complete is set when the scanner saw the end of the outermost value.
-	Complete bool
-	// Trailing is set when something other than whitespace follows the outermost value.
-	Trailing bool
+	Version   string // the last "jsonrpc" read, as decoders keep the last of a repeated key
+	Calls     []Call
+	Batch     bool // the body is a JSON array of messages
+	Truncated bool // a batch held more than MaxCalls messages
+	RPC       bool // some message, past MaxCalls included, has "jsonrpc": "2.0" or a method; sticky
+	Complete  bool // the outermost value ended
+	Trailing  bool // something other than whitespace follows the outermost value
 }
 
 // IsJSONRPC reports whether the body is JSON-RPC: some message has
@@ -148,10 +142,12 @@ func (s *Scanner) step(c byte) {
 		}
 	}
 	switch c {
-	case '{':
-		s.push(true)
-	case '[':
-		s.push(false)
+	case '{', '[':
+		if f := s.valueField(); f != "" {
+			s.begin(f)
+			s.store(false) // a container in a routing slot clears its earlier value
+		}
+		s.push(c == '{')
 	case '}', ']':
 		s.pop()
 	case ',':
@@ -253,7 +249,11 @@ func (s *Scanner) keep(c byte) {
 	if s.field == "" || s.over {
 		return
 	}
-	if len(s.buf) >= MaxValue+2 { // the quotes do not count against the limit
+	limit := MaxValue + 2 // the quotes do not count against the limit
+	if s.field == "key" {
+		limit = maxKey // a longer key is no routing key, so it is not decoded
+	}
+	if len(s.buf) >= limit {
 		s.over = true
 		return
 	}
@@ -287,11 +287,30 @@ func (s *Scanner) endScalar() {
 
 // text decodes the captured string, or "" when it ran over the limit.
 func (s *Scanner) text() string {
+	if s.over {
+		return ""
+	}
+	if plainASCII(s.buf) {
+		return string(s.buf[1 : len(s.buf)-1])
+	}
 	var v string
-	if s.over || json.Unmarshal(s.buf, &v) != nil {
+	if json.Unmarshal(s.buf, &v) != nil {
 		return ""
 	}
 	return v
+}
+
+// plainASCII reports a quoted string of printable ASCII with no escapes, which decodes to itself.
+func plainASCII(b []byte) bool {
+	if len(b) < 2 || b[0] != '"' || b[len(b)-1] != '"' {
+		return false
+	}
+	for _, c := range b[1 : len(b)-1] {
+		if c < 0x20 || c > 0x7e || c == '\\' || c == '"' {
+			return false
+		}
+	}
+	return true
 }
 
 // store records the value just read. Like a decoder, a repeated key takes

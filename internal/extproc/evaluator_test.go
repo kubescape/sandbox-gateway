@@ -722,3 +722,17 @@ func TestAHeadersOnlyRecordSaysHeadersOnly(t *testing.T) {
 		t.Fatalf("a stream closed before any response ended %q", rec.Ended)
 	}
 }
+
+// A model body sent in a charset other than UTF-8 is unreadable to Classify too, as an encoded one is.
+func TestModelBodyInAnotherCharsetIsUnreadable(t *testing.T) {
+	for ct, want := range map[string]bool{"application/json; charset=utf-16": true, "application/json; charset=utf-8": false} {
+		st, h := start(t, Config{Evaluator: evaluator.New(providers.Registry{})})
+		sendHeaders(t, st, "content-type", ct)
+		sendBody(t, st, reqBody, true)
+		recv(t, st)
+		must(t, st.CloseSend())
+		if rec := h.waitRecords(t, 1)[0]; rec.ModelUnreadable != want {
+			t.Fatalf("%s: model_unreadable %v", ct, rec.ModelUnreadable)
+		}
+	}
+}

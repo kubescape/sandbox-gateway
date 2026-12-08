@@ -17,7 +17,7 @@ type MCPRequest struct {
 	Batch bool
 	// Truncated is set when the body held more messages than were read.
 	Truncated bool
-	// Unreadable is set when the body or a call was not read in full, or Mcp-Method contradicts the body.
+	// Unreadable: the body or a call was not read in full, or Mcp-Method contradicts it; a cut batch sets Truncated instead.
 	Unreadable bool
 }
 

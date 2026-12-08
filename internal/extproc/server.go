@@ -664,7 +664,8 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if strings.EqualFold(h["upgrade"], "websocket") {
 			t.rec.WebSocket = &WSStats{}
 		}
-		t.mcp.headersSeen(h)
+		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
+		t.mcp.headersSeen(t.rec.Method, t.headers)
 		// Only the first message carries it; a route Envoy runs headers-only sends NONE.
 		t.rec.HeadersOnly = req.GetProtocolConfig() != nil && req.GetProtocolConfig().GetRequestBodyMode() == extprocfilterv3.ProcessingMode_NONE
 		var sni, destination string
@@ -688,7 +689,6 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		// Only an attributed connection may cost a DNS lookup.
 		t.rec.NoSNI = nosni.IsName(sni)
 		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)
-		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
 		if v.RequestHeaders.GetEndOfStream() {
 			t.reqEOSAt = time.Now()
 		}

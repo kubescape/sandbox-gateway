@@ -14,35 +14,52 @@ const maxMCPServerRequests = 16
 
 // MCPRecord is what the record keeps of an MCP transaction.
 type MCPRecord struct {
-	ProtocolVersion string   `json:"protocol_version,omitempty"`
-	Methods         []string `json:"methods,omitempty"`
-	Tools           []string `json:"tools,omitempty"`
-	Batch           bool     `json:"batch,omitempty"`
-	Truncated       bool     `json:"truncated,omitempty"`
-	// ResponseMessages counts the JSON-RPC messages in an event-stream
-	// response; ServerRequests lists the methods of the requests among them.
-	ResponseMessages int      `json:"response_messages,omitempty"`
-	ServerRequests   []string `json:"server_requests,omitempty"`
+	ProtocolVersion  string   `json:"protocol_version,omitempty"`
+	Methods          []string `json:"methods,omitempty"`
+	Tools            []string `json:"tools,omitempty"`
+	Batch            bool     `json:"batch,omitempty"`
+	Truncated        bool     `json:"truncated,omitempty"`
+	ResponseMessages int      `json:"response_messages,omitempty"` // JSON-RPC messages in an event-stream response
+	ServerRequests   []string `json:"server_requests,omitempty"`   // methods of the requests among them
 }
 
-// mcpState follows one transaction's MCP shape: its headers, the JSON-RPC
-// body read as it streams, and the messages of an event-stream response.
+// mcpState follows one transaction's MCP headers, its JSON-RPC body as it streams, and its event-stream response.
 type mcpState struct {
 	version    string
 	hasSession bool
-	method     string // the Mcp-Method header
-	encoded    bool   // the request body has a Content-Encoding the scanner cannot read
+	methods    []string // the non-empty Mcp-Method headers
+	streamable bool     // a POST that accepts both JSON and an event stream, as MCP clients send
+	encoded    bool     // the body has a content encoding or charset the scanner cannot read
 	sawBody    bool
 	body       jsonrpc.Scanner
-	classified bool               // classify has run; req is the request's class from then on
-	req        *plugin.MCPRequest // what Evaluate got: nil for a model request
+	fixed      bool               // the class is fixed: req is the request's class from then on
+	req        *plugin.MCPRequest // what Evaluate and block got: nil for a model request or before Classify returns
 	rec        *MCPRecord
 	recDone    bool // rec is final, nil included
 }
 
-func (m *mcpState) headersSeen(h map[string]string) {
-	m.version, m.hasSession, m.method = h["mcp-protocol-version"], h["mcp-session-id"] != "", h["mcp-method"]
-	m.encoded = encodedBody(http.Header{"Content-Encoding": {h["content-encoding"]}})
+func (m *mcpState) headersSeen(method string, h http.Header) {
+	m.version, m.hasSession = h.Get("Mcp-Protocol-Version"), h.Get("Mcp-Session-Id") != ""
+	for _, v := range h.Values("Mcp-Method") {
+		if v != "" {
+			m.methods = append(m.methods, v)
+		}
+	}
+	m.streamable = method == http.MethodPost && accepts(h, "application/json") && accepts(h, "text/event-stream")
+	m.encoded = encodedBody(h)
+}
+
+// accepts reports whether an Accept header lists the media type.
+func accepts(h http.Header, mediaType string) bool {
+	for _, v := range h.Values("Accept") {
+		for r := range strings.SplitSeq(v, ",") {
+			t, _, _ := strings.Cut(r, ";")
+			if strings.EqualFold(strings.TrimSpace(t), mediaType) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // write feeds a request body chunk to the scanner.
@@ -51,12 +68,11 @@ func (m *mcpState) write(chunk []byte) {
 	_, _ = m.body.Write(chunk)
 }
 
-// request is the request as the evaluator sees it, nil when it is not in
-// MCP's shape: no MCP header and no JSON-RPC 2.0 body. unsent: the route did not send the body.
+// request is the request as the evaluator sees it, nil without MCP headers or a JSON-RPC body; unsent: the route did not send the body.
 func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
 	msg := m.body.Message()
 	rpc := msg.IsJSONRPC()
-	if m.version == "" && !m.hasSession && m.method == "" && !rpc {
+	if m.version == "" && !m.hasSession && len(m.methods) == 0 && !m.streamable && !rpc {
 		return nil
 	}
 	r := &plugin.MCPRequest{ProtocolVersion: m.version, HasSession: m.hasSession}
@@ -72,19 +88,26 @@ func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
 	if unsent || (m.sawBody && (m.encoded || !msg.Complete || msg.Trailing || !rpc)) {
 		r.Unreadable = true
 	}
-	if m.method != "" && !methodsAre(r.Calls, m.method) {
-		r.Unreadable = true
+	for _, want := range m.methods {
+		if !methodsAre(r.Calls, want) {
+			r.Unreadable = true
+		}
 	}
 	return r
 }
 
 // classify fixes the request's class once Classify has run: a request that carries a model is not MCP.
 func (m *mcpState) classify(hasModel, unsent bool) *plugin.MCPRequest {
-	m.classified, m.req = true, nil
+	m.fixed, m.req = true, nil
 	if !hasModel {
 		m.req = m.request(unsent)
 	}
 	return m.req
+}
+
+// fix fixes the class as it stands, not MCP when Classify never returned, so the deny and the record agree.
+func (m *mcpState) fix() {
+	m.fixed = true
 }
 
 // methodsAre reports whether calls hold a method and every method is want.
@@ -102,15 +125,14 @@ func methodsAre(calls []plugin.MCPCall, want string) bool {
 	return n > 0
 }
 
-// record returns the record's MCP part, creating it from the request on the
-// first call; nil for a transaction that is not MCP.
+// record returns the record's MCP part, built on the first call; nil for a transaction that is not MCP.
 func (m *mcpState) record() *MCPRecord {
 	if m.recDone {
 		return m.rec
 	}
 	m.recDone = true
 	r := m.req
-	if !m.classified {
+	if !m.fixed {
 		r = m.request(false)
 	}
 	if r == nil {
