@@ -70,14 +70,13 @@ pub fn decide(buf: &[u8]) -> Verdict {
         Class::Need(_) if buf.len() < MAX_READ => Verdict::Wait {
             tls: buf.first() == Some(&TLS_HANDSHAKE),
         },
-        Class::Need(_) | Class::Other if looks_tls(buf) => Verdict::Deny,
+        // looks_tls needs these bytes before it can tell.
+        Class::Other if buf.len() < MAX_READ && wire::tls_pending(buf) => {
+            Verdict::Wait { tls: false }
+        }
+        Class::Need(_) | Class::Other if wire::looks_tls(buf) => Verdict::Deny,
         Class::Need(_) | Class::Other => Verdict::L4,
     }
-}
-
-/// Whether the first byte after any leading CR/LF starts a TLS handshake record.
-fn looks_tls(buf: &[u8]) -> bool {
-    buf.iter().find(|&&b| b != b'\r' && b != b'\n') == Some(&TLS_HANDSHAKE)
 }
 
 /// Counter ids, defined once per filter config.

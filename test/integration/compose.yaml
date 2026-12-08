@@ -110,7 +110,7 @@ services:
     cgroup: host
     network_mode: none
     command: ["--pin", "/sys/fs/bpf/${IT_PROJECT:-sandbox-gateway-it}",
-              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379"]
+              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25"]
     volumes:
     - /sys/fs/cgroup:/sys/fs/cgroup
     - /sys/fs/bpf:/sys/fs/bpf
@@ -216,6 +216,12 @@ services:
     networks:
       default:
         ipv4_address: 172.30.0.27
+
+  client-sf-enforce:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.0.28
 
   # An address that is no pod's in node.yaml.
   client-unknown:

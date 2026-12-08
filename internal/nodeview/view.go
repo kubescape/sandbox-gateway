@@ -7,6 +7,7 @@ package nodeview
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"sort"
 
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -23,8 +24,7 @@ type Pod struct {
 	// Addrs are the pod's own addresses. Envoy sees them as the source of the
 	// pod's redirected connections.
 	Addrs []netip.Addr
-	// Enforce is true when a policy selecting the pod is in enforce mode;
-	// otherwise the pod is audited.
+	// Enforce is true when a policy selecting the pod, or one of its http rules, is in enforce mode.
 	Enforce bool
 }
 
@@ -137,7 +137,7 @@ func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 		return policy{}, false
 	}
 	p.http = *spec.HTTP
-	p.enforce = spec.Mode == v1alpha1.ModeEnforce
+	p.enforce = spec.Mode == v1alpha1.ModeEnforce || slices.ContainsFunc(p.http.Rules, func(r v1alpha1.HTTPRule) bool { return r.Mode == v1alpha1.RuleEnforce })
 	var err error
 	if p.pods, err = metav1.LabelSelectorAsSelector(&podSel); err != nil {
 		return policy{}, false

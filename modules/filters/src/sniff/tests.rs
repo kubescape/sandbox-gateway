@@ -134,8 +134,8 @@ fn http_verdicts_drain_leading_crlf() {
 fn tls_looking_bytes_that_fail_the_classifier_are_denied() {
     // A ServerHello, not a ClientHello.
     assert_eq!(decide(&[0x16, 3, 1, 0, 4, 2, 0, 0, 0]), Verdict::Deny);
-    // A record version that is not 3.x.
-    assert_eq!(decide(&[0x16, 2, 0]), Verdict::Deny);
+    // An SSLv2-format ClientHello header.
+    assert_eq!(decide(&[0x80, 0x2e, 1, 3, 1, 0, 0x15]), Verdict::Deny);
     // CR/LF before a ClientHello.
     assert_eq!(decide(&[&b"\r\n"[..], GO_PQ_H2].concat()), Verdict::Deny);
     // A duplicate extension.
@@ -152,6 +152,9 @@ fn tls_looking_bytes_that_fail_the_classifier_are_denied() {
 #[test]
 fn other_bytes_go_to_l4() {
     for b in [
+        // 0x16 that is not a TLS record: a MongoDB OP_MSG of 278 bytes, and record version 2.
+        &[0x16, 1, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0xdd, 7, 0, 0][..],
+        &[0x16, 2, 0],
         &b"SSH-2.0-OpenSSH_9.6\r\n"[..],
         b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n",
         b"\x00\x00\x00\x00",
@@ -167,6 +170,10 @@ fn undecided_bytes_wait() {
     assert_eq!(decide(&[0x16, 3, 3, 0]), Verdict::Wait { tls: true });
     assert_eq!(decide(b"GE"), Verdict::Wait { tls: false });
     assert_eq!(decide(b"\r\n"), Verdict::Wait { tls: false });
+    // After CR/LF, a record start or an SSLv2 header start waits for the bytes that tell.
+    assert_eq!(decide(b"\r\n\x16"), Verdict::Wait { tls: false });
+    assert_eq!(decide(b"\r\n\x16\xff"), Verdict::L4);
+    assert_eq!(decide(&[0x80, 0x2e, 1]), Verdict::Wait { tls: false });
 }
 
 #[test]
@@ -199,7 +206,7 @@ fn random_bytes_never_panic_and_tls_is_never_l4() {
             buf[..3].copy_from_slice(&[0x16, 3, (next() % 5) as u8]);
         }
         let v = decide(&buf);
-        if looks_tls(&buf) {
+        if wire::looks_tls(&buf) {
             assert!(
                 !matches!(v, Verdict::L4 | Verdict::Http { .. }),
                 "{buf:?}: {v:?}"

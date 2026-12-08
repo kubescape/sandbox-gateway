@@ -122,6 +122,32 @@ func TestAPodIsEnforcedByAnyEnforcePolicy(t *testing.T) {
 	}
 }
 
+// A rule's own enforce mode overrides an audit policy, as the evaluator does.
+func TestAnEnforceRuleEnforcesThePod(t *testing.T) {
+	withRuleMode := func(u *unstructured.Unstructured, mode string) *unstructured.Unstructured {
+		_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"name": "r", "action": "deny", "mode": mode,
+			"target": map[string]any{"llm": map[string]any{"model": []any{"x"}}}}}, "spec", "http", "rules")
+		return u
+	}
+	snap := build("node-a",
+		us(pod("team", "ruled", "node-a", "10.0.0.1", map[string]any{"app": "ruled"}),
+			pod("team", "plain", "node-a", "10.0.0.2", map[string]any{"app": "plain"}),
+			pod("team", "offed", "node-a", "10.0.0.3", map[string]any{"app": "offed"})),
+		us(namespace("team", nil)),
+		us(withRuleMode(nsPolicy("team", "r1", map[string]any{"app": "ruled"}, "audit", true), "enforce"),
+			// Negative controls: an audit rule, and an enforce rule in a policy that is off.
+			withRuleMode(nsPolicy("team", "p1", map[string]any{"app": "plain"}, "audit", true), "audit"),
+			nsPolicy("team", "o0", map[string]any{"app": "offed"}, "audit", true),
+			withRuleMode(nsPolicy("team", "o1", map[string]any{"app": "offed"}, "off", true), "enforce")))
+	got := map[string]bool{}
+	for _, p := range snap.Pods {
+		got[p.Name] = p.Enforce
+	}
+	if want := map[string]bool{"ruled": true, "plain": false, "offed": false}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("enforce = %v, want %v", got, want)
+	}
+}
+
 // Only the http sections of policies selecting a pod on this node are kept.
 func TestHTTPSectionsOfPoliciesOnTheNode(t *testing.T) {
 	withRule := func(u *unstructured.Unstructured, rule string) *unstructured.Unstructured {

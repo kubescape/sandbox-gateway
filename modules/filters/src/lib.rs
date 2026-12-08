@@ -5,6 +5,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::*;
 pub mod late_bytes;
 pub mod server_first;
 pub mod sniff;
+mod timer;
 
 declare_all_init_functions!(
     init,

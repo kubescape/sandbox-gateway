@@ -4,6 +4,7 @@ use crate::server_first::{self, Key};
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_network_connection_close_type as CloseType;
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_on_network_filter_data_status as Status;
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use std::time::{Duration, Instant};
 use wire::late::{FirstBytes, Late};
 
 /// The filter_name the chain config gives.
@@ -11,6 +12,15 @@ pub const NAME: &str = "late_bytes";
 
 /// The dynamic metadata namespace the filter writes, read by the L4 access log.
 pub const METADATA: &str = "sandbox_gateway";
+
+/// How long enforce holds undecided client bytes: a client's first flight, plus one retransmission at the initial 1 s RTO, with room.
+pub const HOLD: Duration = Duration::from_secs(3);
+
+/// A server write counts as speaking first only this soon after the connection reaches the chain; a greeting comes within an RTT, an idle timeout's 408 seconds later.
+pub const SERVER_FIRST_WINDOW: Duration = Duration::from_secs(1);
+
+/// The scheduler event that ends a hold.
+const HOLD_DEADLINE: u64 = 1;
 
 /// What the filter does with a TLS or HTTP client it catches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +73,11 @@ impl Config {
 impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for Config {
     fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
         // A panic closes this connection only.
-        Box::new(CatchUnwind::new(LateBytes::new(self.mode, self.counters)))
+        Box::new(CatchUnwind::new(LateBytes::new(
+            self.mode,
+            self.counters,
+            HOLD,
+        )))
     }
 }
 
@@ -77,10 +91,15 @@ struct LateBytes {
     client_spoke: bool,
     server_spoke_first: bool,
     decided: bool,
+    // The connection was reset: no later read may reach tcp_proxy.
+    reset: bool,
+    hold: Duration,
+    hold_timer_set: bool,
+    start: Instant,
 }
 
 impl LateBytes {
-    fn new(mode: Mode, counters: Counters) -> Self {
+    fn new(mode: Mode, counters: Counters, hold: Duration) -> Self {
         Self {
             mode,
             counters,
@@ -89,7 +108,17 @@ impl LateBytes {
             client_spoke: false,
             server_spoke_first: false,
             decided: false,
+            reset: false,
+            hold,
+            hold_timer_set: false,
+            start: Instant::now(),
         }
+    }
+
+    fn key<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> Option<Key> {
+        let (pod, _) = envoy.get_remote_address();
+        let (dst, port) = envoy.get_local_address();
+        Key::new(&pod, &dst, port)
     }
 
     /// Feeds the bytes not seen yet; the verdict once the client's first bytes decide.
@@ -127,6 +156,10 @@ impl LateBytes {
         };
         envoy.set_dynamic_metadata_string(METADATA, "late_proto", late.as_str());
         let _ = envoy.increment_counter(counter, 1);
+        // A TLS or HTTP client here: this pair's connections must wait for their bytes again.
+        if let Some(key) = Self::key(envoy) {
+            server_first::forget(&key);
+        }
         // Debug only: the L4 access log has late_proto, and a pod could flood Envoy's own log.
         envoy_log_debug!(
             "late_bytes: {} on the L4 chain, server spoke first: {}, mode {:?}",
@@ -138,6 +171,7 @@ impl LateBytes {
             return Status::Continue;
         }
         let _ = envoy.increment_counter(self.counters.reset, 1);
+        self.reset = true;
         envoy.close_with_details(CloseType::AbortReset, details);
         Status::StopIteration
     }
@@ -145,6 +179,9 @@ impl LateBytes {
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for LateBytes {
     fn on_read(&mut self, envoy: &mut ENF, _data_length: usize, end_stream: bool) -> Status {
+        if self.reset {
+            return Status::StopIteration;
+        }
         if self.decided {
             return Status::Continue;
         }
@@ -158,18 +195,39 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for LateBytes {
             // Undecided bytes: enforce keeps them from the upstream, audit lets them through.
             None if self.mode == Mode::Enforce => {
                 self.held = total;
+                if !self.hold_timer_set {
+                    self.hold_timer_set = true;
+                    if !crate::timer::after(
+                        self.hold,
+                        HOLD_DEADLINE,
+                        Box::new(envoy.new_scheduler()),
+                    ) {
+                        envoy_log_error!("late_bytes: no timer thread; held bytes wait for more");
+                    }
+                }
                 Status::StopIteration
             }
             None => Status::Continue,
         }
     }
 
+    fn on_scheduled(&mut self, envoy: &mut ENF, event_id: u64) {
+        if event_id != HOLD_DEADLINE || self.decided || self.reset {
+            return;
+        }
+        // The hold ran out: decide with what came, and pass it on unless it is TLS or HTTP.
+        let late = self.first.finish();
+        if self.judge(envoy, late) == Status::Continue {
+            envoy.continue_reading();
+        }
+    }
+
     fn on_write(&mut self, envoy: &mut ENF, data_length: usize, _end_stream: bool) -> Status {
         if data_length > 0 && !self.client_spoke && !self.server_spoke_first {
             self.server_spoke_first = true;
-            let (pod, _) = envoy.get_remote_address();
-            let (dst, port) = envoy.get_local_address();
-            if let Some(key) = Key::new(&pod, &dst, port) {
+            if self.start.elapsed() <= SERVER_FIRST_WINDOW
+                && let Some(key) = Self::key(envoy)
+            {
                 server_first::learn(key);
             }
             envoy.set_dynamic_metadata_bool(METADATA, "server_first", true);

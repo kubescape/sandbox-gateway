@@ -1,6 +1,6 @@
 //! The client's first bytes on a connection the L4 chain carries: is a TLS or HTTP client hiding there?
 
-use crate::{Class, MAX_HELLO, MAX_RECORDS, classify, looks_tls};
+use crate::{Class, MAX_HELLO, MAX_RECORDS, classify, crlf_prefix, http, looks_tls, tls_pending};
 
 /// Most bytes kept before a verdict: the largest ClientHello the classifier takes, in `MAX_RECORDS` records.
 pub const MAX_FIRST_BYTES: usize = 4 + MAX_HELLO + 5 * MAX_RECORDS;
@@ -57,19 +57,28 @@ impl FirstBytes {
                 self.need = n;
                 None
             }
+            // Bytes that may still start a TLS record or an SSLv2 hello wait until looks_tls can tell.
+            Class::Other if tls_pending(&self.buf) => {
+                self.need = 1;
+                None
+            }
             c => Some(self.decide(verdict(&c, &self.buf))),
         }
     }
 
     /// The verdict when no more bytes will come: an undecided start counts as what it looks like.
     pub fn finish(&mut self) -> Late {
-        match self.verdict {
-            Some(v) => v,
-            None => {
-                let v = verdict(&Class::Other, &self.buf);
-                self.decide(v)
-            }
+        if let Some(v) = self.verdict {
+            return v;
         }
+        let line = self.buf.get(crlf_prefix(&self.buf)..).unwrap_or_default();
+        // A request line cut after its method and space is HTTP: no other protocol starts that way and stops.
+        let v = if http::past_method(line) {
+            Late::Http
+        } else {
+            verdict(&Class::Other, &self.buf)
+        };
+        self.decide(v)
     }
 
     fn decide(&mut self, v: Late) -> Late {
@@ -85,7 +94,7 @@ fn verdict(c: &Class, buf: &[u8]) -> Late {
         Class::Tls { .. } => Late::Tls,
         Class::Http { .. } | Class::HttpOverLimit => Late::Http,
         Class::H2Preface => Late::H2c,
-        // A record the classifier refuses may still be one a TLS server takes.
+        // A record the classifier refuses may still be one a TLS server takes, as may an SSLv2 hello.
         Class::Need(_) | Class::Other if looks_tls(buf) => Late::Tls,
         Class::Need(_) | Class::Other => Late::Other,
     }

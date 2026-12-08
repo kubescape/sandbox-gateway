@@ -353,6 +353,7 @@
             "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
             "statPrefix": "egress_l4-audit",
             "cluster": "orig_dst",
+            "idleTimeout": "3600s",
             "accessLog": [
               {
                 "name": "envoy.access_loggers.stdout",
@@ -405,6 +406,7 @@
             "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
             "statPrefix": "egress_l4-enforce",
             "cluster": "orig_dst",
+            "idleTimeout": "3600s",
             "accessLog": [
               {
                 "name": "envoy.access_loggers.stdout",

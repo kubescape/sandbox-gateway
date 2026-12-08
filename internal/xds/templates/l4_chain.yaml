@@ -24,6 +24,8 @@ filters:
     "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
     stat_prefix: {{.StatPrefix}}
     cluster: {{.Cluster}}
+    # Envoy's default, made explicit: an idle L4 connection closes after an hour.
+    idle_timeout: 3600s
     access_log:
     - name: envoy.access_loggers.stdout
       typed_config:

@@ -2,22 +2,30 @@
 
 use libfuzzer_sys::fuzz_target;
 use wire::late::{FirstBytes, Late, MAX_FIRST_BYTES};
-use wire::{Class, classify};
+use wire::{Class, classify, looks_tls, tls_pending};
+
+/// The verdict on these bytes, from classify's class.
+fn expected(buf: &[u8]) -> Option<Late> {
+    match classify(buf) {
+        Class::Tls { .. } => Some(Late::Tls),
+        Class::Http { .. } | Class::HttpOverLimit => Some(Late::Http),
+        Class::H2Preface => Some(Late::H2c),
+        Class::Need(_) if buf.len() < MAX_FIRST_BYTES => None,
+        Class::Other if buf.len() < MAX_FIRST_BYTES && tls_pending(buf) => None,
+        Class::Need(_) | Class::Other if looks_tls(buf) => Some(Late::Tls),
+        Class::Need(_) | Class::Other => Some(Late::Other),
+    }
+}
 
 // The first byte seeds the read sizes; the rest is what the client sends.
 fuzz_target!(|data: &[u8]| {
     let Some((&seed, input)) = data.split_first() else {
         return;
     };
+    let kept = &input[..input.len().min(MAX_FIRST_BYTES)];
     let whole = FirstBytes::default().feed(input);
-    // One feed decides exactly when classify does, or at the bound.
-    let undecided = matches!(classify(input), Class::Need(_));
-    assert_eq!(
-        whole.is_none(),
-        undecided && input.len() < MAX_FIRST_BYTES,
-        "one feed of {} bytes",
-        input.len()
-    );
+    // One feed gives classify's class, mapped, or waits exactly when classify does.
+    assert_eq!(whole, expected(kept), "one feed of {} bytes", input.len());
 
     // Reads of any sizes reach the same verdict, at the same byte.
     let mut f = FirstBytes::default();
@@ -46,9 +54,21 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(f.feed(b"more"), got, "a verdict sticks");
     }
 
-    // Bytes that start a TLS record never pass as Other.
     let finished = f.finish();
-    if input.iter().find(|&&b| b != b'\r' && b != b'\n') == Some(&0x16) {
+    // A TLS record start never passes as Other; 0x16 not followed by 3 is not one.
+    if looks_tls(input) {
         assert_ne!(finished, Late::Other);
+    }
+    if let [0x16, b, ..] = input
+        && *b != 3
+    {
+        assert_eq!(finished, Late::Other, "0x16 {b:#x}");
+    }
+    // A whole SSLv2-format ClientHello header is TLS.
+    if let [h, _, 1, 3, minor, ..] = input
+        && h & 0x80 != 0
+        && *minor <= 4
+    {
+        assert_eq!(finished, Late::Tls);
     }
 });

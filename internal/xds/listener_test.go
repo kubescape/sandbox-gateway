@@ -153,6 +153,19 @@ func TestTheModuleReplacesBothInspectors(t *testing.T) {
 	if !proto.Equal(strip(module), strip(stock)) {
 		t.Fatal("the two modes differ outside the listener filters and the L4 chains")
 	}
+	// Routing is the same too: every input reaches the same chain, with L4 split by the pod's mode.
+	l4ByMode := map[string]string{"10.0.0.1": L4EnforceChain, "10.0.0.2": L4AuditChain, "fd00::1": L4AuditChain}
+	for _, src := range []string{"10.0.0.1", "10.0.0.2", "fd00::1", "10.0.0.99"} {
+		for _, in := range [][2]string{{"tls", ""}, {"tls", "'h2'"}, {"raw_buffer", "'http/1.1'"}, {"", "'http/1.0'"}, {"", "'h2c'"}, {"raw_buffer", ""}, {"", ""}} {
+			want := pick(t, stock, src, in[0], in[1])
+			if want == L4Chain {
+				want = l4ByMode[src]
+			}
+			if got := pick(t, module, src, in[0], in[1]); got != want {
+				t.Errorf("%s %q %q: module chain %q, stock gives %q", src, in[0], in[1], got, want)
+			}
+		}
+	}
 	if _, err := (Config{ListenerFilter: "inspector"}).Egress(pods()); err == nil {
 		t.Fatal("an unknown listener filter must be refused")
 	}

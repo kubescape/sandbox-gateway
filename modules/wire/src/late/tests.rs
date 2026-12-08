@@ -62,7 +62,27 @@ fn a_tls_record_the_classifier_refuses_is_still_tls() {
         feed_in(&[0x16, 3, 1, 0, 4, 2, 0, 0, 0], 9).0,
         Some(Late::Tls)
     );
-    assert_eq!(feed_in(&[0x16, 2, 0], 3).0, Some(Late::Tls));
+    // An SSLv2-format ClientHello header, whole or a byte at a time.
+    let v2 = [0x80, 0x2e, 1, 3, 1, 0, 0x15, 0, 0, 0, 0x10];
+    assert_eq!(feed_in(&v2, 11).0, Some(Late::Tls));
+    assert_eq!(feed_in(&v2, 1).0, Some(Late::Tls));
+}
+
+#[test]
+fn a_0x16_that_is_not_a_tls_record_is_other() {
+    // A MongoDB OP_MSG of 278 bytes starts 0x16 0x01; record version 2 is not TLS either.
+    let mongo = [0x16, 1, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0xdd, 7, 0, 0];
+    assert_eq!(feed_in(&mongo, 1).0, Some(Late::Other));
+    assert_eq!(feed_in(&[0x16, 2, 0], 3).0, Some(Late::Other));
+    // A refused record (empty) with minor 5 is not TLS-looking; with minor 3 it is.
+    assert_eq!(feed_in(&[0x16, 3, 5, 0, 0], 5).0, Some(Late::Other));
+    assert_eq!(feed_in(&[0x16, 3, 3, 0, 0], 5).0, Some(Late::Tls));
+    // After CR/LF, a record start waits for the bytes that tell, however it is split.
+    let crlf = [b'\n', 0x16, 0xff, 0xff];
+    assert_eq!(feed_in(&crlf, 2).0, Some(Late::Other));
+    assert_eq!(feed_in(&crlf, 4).0, Some(Late::Other));
+    // High-bit binary that breaks the SSLv2 header shape decides at once.
+    assert_eq!(feed_in(&[0x80, 0x2e, 2], 3).0, Some(Late::Other));
     assert_eq!(
         feed_in(&[&b"\r\n"[..], GO_PQ_H2].concat(), 64).0,
         Some(Late::Tls)
@@ -78,6 +98,23 @@ fn undecided_bytes_wait_and_finish_as_what_they_look_like() {
     let mut g = FirstBytes::default();
     assert_eq!(g.feed(b"GE"), None);
     assert_eq!(g.finish(), Late::Other);
+    // A ZooKeeper four-letter word is no request line.
+    let mut z = FirstBytes::default();
+    assert_eq!(z.feed(b"ruok"), None);
+    assert_eq!(z.finish(), Late::Other);
+    // A request line cut after its method, or after HTTP/, is HTTP.
+    for cut in [&b"GET /x"[..], b"GET /x HTTP/1.0", b"\r\nPOST "] {
+        let mut h = FirstBytes::default();
+        assert_eq!(h.feed(cut), None, "{cut:?}");
+        assert_eq!(h.finish(), Late::Http, "{cut:?}");
+    }
+    // A lone 0x16, and a short SSLv2 header start, finish as TLS.
+    let mut t = FirstBytes::default();
+    assert_eq!(t.feed(&[0x16]), None);
+    assert_eq!(t.finish(), Late::Tls);
+    let mut v = FirstBytes::default();
+    assert_eq!(v.feed(&[0x80, 0x2e, 1]), None);
+    assert_eq!(v.finish(), Late::Other);
     assert_eq!(FirstBytes::default().finish(), Late::Other);
 }
 

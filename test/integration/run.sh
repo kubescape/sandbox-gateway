@@ -504,6 +504,51 @@ if module_only; then
   grep -Eq 'late_bytes_reset: [2-9]' generated/reset-stat.txt
 fi
 
+echo "--- late bytes: a learned pair, then TLS from an enforced pod: reset once, then the TLS chain"
+if module_only; then
+  learn=$(raw client-sf-enforce)
+  echo "learn: $learn"
+  echo "$learn" | grep -Eq '^closed [0-9]+ [1-9]'
+  n=$(l4count 172.30.0.28)
+  sni="learned-$RANDOM.example.org"
+  out=$(raw client-sf-enforce --hello --sni "$sni")
+  echo "tls on the learned pair: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  l4next 172.30.0.28 "$n" learned-reset.json
+  grep -q '"chain":"l4-enforce"' generated/learned-reset.json
+  grep -q '"late_proto":"tls"' generated/learned-reset.json
+  # The verdict forgot the pair: the next ClientHello is routed by sniff and gets its leaf.
+  out=$(raw client-sf-enforce --hello --sni "$sni")
+  echo "tls again: $out"
+  echo "$out" | grep -q '^serverhello '
+fi
+
+echo "--- late bytes: enforce holds undecided bytes for 3 s, then decides"
+if module_only; then
+  # A four-letter-word-like line with no end is passed on after the hold and echoed back.
+  out=$(raw client-enforce --delay 1500ms --send 'ruokok' --timeout 10s)
+  echo "ruokok: $out"
+  echo "$out" | grep -q '^closed [0-9]* 6$'
+  [ "$(ms "$out")" -ge 4000 ]
+  [ "$(ms "$out")" -lt 8000 ]
+  # A request line cut after its method is HTTP: reset when the hold runs out.
+  out=$(raw client-enforce --delay 1500ms --send 'GET /cut' --timeout 10s)
+  echo "cut request line: $out"
+  echo "$out" | grep -q '^closed [0-9]* 0$'
+  [ "$(ms "$out")" -ge 4000 ]
+  [ "$(ms "$out")" -lt 8000 ]
+fi
+
+echo "--- late bytes: 0x16 that is not a TLS record (a MongoDB message) is neither closed nor flagged"
+if module_only; then
+  n=$(l4count 172.30.0.26)
+  out=$(raw client-audit --hex 160100002a000000)
+  echo "$out"
+  echo "$out" | grep -q '^closed [0-9]* 8$'
+  l4next 172.30.0.26 "$n" mongo.json
+  grep -q '"late_proto":null' generated/mongo.json
+fi
+
 echo "--- late bytes: a panic in the filter closes its own connection; Envoy keeps working"
 if module_only; then
   out=$(raw client-audit --delay 1500ms --send 'SANDBOX-GATEWAY-PANIC\r\n')
