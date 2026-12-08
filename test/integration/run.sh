@@ -102,7 +102,6 @@ for _ in $(seq 1 60); do
 done
 "${COMPOSE[@]}" logs --no-color --no-log-prefix origdst | tail -3
 "${COMPOSE[@]}" logs --no-color origdst | grep -q 'attached: SO_ORIGINAL_DST'
-started=$(date +%s)
 
 # Helpers for the checks below. Each prints httpget's result line: "<status> <body>".
 result() { grep -E '^[0-9]{3} ' | tail -1 || true; }
@@ -393,12 +392,18 @@ echo "$out" | tail -1
 echo "$out" | grep -q 'open the connection tables'
 
 echo "--- a renewed leaf is served without a restart, and decryptValidUntil moves with it"
-# Leaves live 40 seconds here. Past that, the first leaf of every name has expired.
-elapsed=$(( $(date +%s) - started ))
-[ "$elapsed" -ge 45 ] || sleep $((45 - elapsed))
-health client /healthz/certs | tee generated/health-certs-later.txt
+# Leaves live 40 seconds and are renewed past half of that, by a sweep every 5 seconds, so the
+# leaf behind the first reading is renewed within 25 seconds of it, however young it was then.
+# Poll for that, up to 30 seconds; a leaf left unrenewed past its renewal point fails here.
 first=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs.txt)
-later=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs-later.txt)
+later=$first
+for _ in $(seq 1 30); do
+  health client /healthz/certs > generated/health-certs-later.txt
+  later=$(grep -Eo '"decryptValidUntil":"[^"]+"' generated/health-certs-later.txt || true)
+  [ -n "$later" ] && [ "$later" != "$first" ] && break
+  sleep 1
+done
+cat generated/health-certs-later.txt
 echo "$first -> $later"
 [ -n "$later" ]
 [ "$first" != "$later" ]
