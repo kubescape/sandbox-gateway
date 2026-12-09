@@ -105,6 +105,16 @@ jobs:
         run: test/integration/run.sh
         env: { SDK: "1" }
 
+  mcp:
+    name: MCP through the gateway
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - name: Python MCP SDK against the rule evaluator, audit and enforce
+        run: test/integration/run.sh
+        env: { MCP: "1" }
+
   # What the gateway adds to a streamed call, on a Linux host with Docker native (a laptop's
   # Docker VM adds GC and scheduling pauses of its own). Three runs; the budget is +10 ms p99
   # TTFT and +1 ms p99 per event. It reports and does not gate yet: shared runners are noisy

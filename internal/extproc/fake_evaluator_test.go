@@ -61,8 +61,11 @@ func (f *fakeEval) Classify(host, _ string, body io.Reader) (string, string, boo
 	f.fed = append(f.fed, buf.Bytes()...)
 	f.mu.Unlock()
 	provider := "openai"
-	if strings.Contains(host, "anthropic") {
+	switch {
+	case strings.Contains(host, "anthropic"):
 		provider = "anthropic"
+	case strings.HasPrefix(host, "mcp."):
+		provider = "" // an MCP server is no model provider
 	}
 	m, ok := fields["model"]
 	return provider, m, ok

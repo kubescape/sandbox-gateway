@@ -104,6 +104,9 @@ func (s *Scanner) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// Done reports that the scanner reads no more: later bytes cannot change the Message.
+func (s *Scanner) Done() bool { return s.stopped }
+
 // Message returns what has been read so far.
 func (s *Scanner) Message() Message {
 	m := s.msg

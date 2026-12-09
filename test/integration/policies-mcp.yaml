@@ -1,0 +1,30 @@
+# The policy object for the MCP job (run.sh with MCP=1): the http section the
+# compiler emits for approvedMcpServers with one remote server, in audit.
+# run.sh derives the enforce run from it.
+apiVersion: kubescape.io/v1alpha1
+kind: SandboxPolicy
+metadata:
+  name: it-mcp
+  namespace: it
+  uid: 00000000-0000-0000-0000-000000000003
+  generation: 1
+spec:
+  selector: {podSelector: {}}
+  containers: ["*"]
+  mode: audit
+  http:
+    default: {llm: deny, mcp: deny, other: audit}
+    onUnavailable: allow
+    rules:
+      - name: approvedMcpServers/http-confine
+        target: {destClass: [mcp]}
+        action: deny
+        except:
+          - target: {mcp: {server: [mcp.approved.example.com]}}
+        mode: audit
+        origin: http/T1
+      - name: approvedMcpServers/http-servers
+        target: {mcp: {server: [mcp.approved.example.com]}}
+        action: allow
+        mode: audit
+        origin: http/T1

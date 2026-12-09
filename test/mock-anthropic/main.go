@@ -98,6 +98,7 @@ func main() {
 			serve(w, req.Model)
 		}
 	}
+	http.HandleFunc("/mcp", mcpHandler(log))
 	http.HandleFunc("/v1/chat/completions", openai(chatScenario))
 	http.HandleFunc("/v1/responses", openai(responsesScenario))
 

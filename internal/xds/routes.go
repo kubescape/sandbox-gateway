@@ -5,6 +5,7 @@ import (
 	"net"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,6 +71,12 @@ func plan(in RouteInput) []route {
 	}
 	// IPv6 literals and odd authorities always stream, so the host regexes see only names and IPv4.
 	out := []route{{headers: []*routev3.HeaderMatcher{authority(unusualAuthority)}, streamed: true}}
+	// MCP-shaped requests always stream, so a deny can answer the call and a method rule can read it.
+	out = append(out, mcpRoutes...)
+	if mcpConfined(in.Sections) {
+		// A JSON-RPC POST without the MCP headers is MCP only by its body.
+		out = append(out, jsonPostRoutes...)
+	}
 	for _, h := range hosts {
 		// One route per host keeps each regex under Envoy's program size limit.
 		out = append(out, route{headers: []*routev3.HeaderMatcher{authority(authorityRegex(h))}, streamed: true})
@@ -96,36 +103,111 @@ func plan(in RouteInput) []route {
 	return append(out, last)
 }
 
+// mcpRoutes match the MCP headers, and a POST that accepts an event stream as every MCP client POST does.
+var mcpRoutes = []route{
+	{headers: []*routev3.HeaderMatcher{present("mcp-protocol-version")}, streamed: true},
+	{headers: []*routev3.HeaderMatcher{present("mcp-session-id")}, streamed: true},
+	{headers: []*routev3.HeaderMatcher{present("mcp-method")}, streamed: true},
+	{headers: []*routev3.HeaderMatcher{exact(":method", "POST"), regex("accept", `(?i).*text/event-stream.*`)}, streamed: true},
+}
+
+// jsonPostRoutes match a POST whose Content-Type mentions JSON, or has none, as the processor reads a body as JSON then.
+var jsonPostRoutes = []route{
+	{headers: []*routev3.HeaderMatcher{exact(":method", "POST"), regex("content-type", `(?i).*json.*`)}, streamed: true},
+	{headers: []*routev3.HeaderMatcher{exact(":method", "POST"), absent("content-type")}, streamed: true},
+}
+
+// mcpConfined reports a policy that treats MCP apart: a destClass mcp or mcp part in a target or exception, or an mcp default other than allow.
+func mcpConfined(sections []v1alpha1.HTTPSection) bool {
+	names := func(t *v1alpha1.HTTPTarget) bool {
+		return t != nil && (slices.Contains(t.DestClass, destClassMCP) ||
+			(t.MCP != nil && len(t.MCP.Server)+len(t.MCP.Method) > 0))
+	}
+	for _, s := range sections {
+		if s.Default.MCP != "" && s.Default.MCP != v1alpha1.HTTPDefaultAllow {
+			return true
+		}
+		for _, r := range s.Rules {
+			if names(&r.Target) || slices.ContainsFunc(r.Except, func(e v1alpha1.HTTPException) bool { return names(e.Target) }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// destClassMCP is evaluator.DestClassMCP, kept here so the node controller does not import the evaluator.
+const destClassMCP = "mcp"
+
+func absent(name string) *routev3.HeaderMatcher {
+	return &routev3.HeaderMatcher{Name: name, HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true}, InvertMatch: true}
+}
+
+func present(name string) *routev3.HeaderMatcher {
+	return &routev3.HeaderMatcher{Name: name, HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true}}
+}
+
+func exact(name, value string) *routev3.HeaderMatcher {
+	return &routev3.HeaderMatcher{Name: name, HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
+		StringMatch: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_Exact{Exact: value}}}}
+}
+
+func regex(name, re string) *routev3.HeaderMatcher {
+	return &routev3.HeaderMatcher{Name: name, HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
+		StringMatch: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{
+			SafeRegex: &matcherv3.RegexMatcher{Regex: re}}}}}
+}
+
 // unusualAuthority has a bracket or two colons: an IPv6 literal, or a host not cut at one colon.
 const unusualAuthority = `.*[\[\]].*|[^:]*:[^:]*:.*`
 
-// bodyHosts returns the hosts of rules reading an llm model or account; all when one names no host or one not translated.
+// bodyHosts returns the hosts of rules reading an llm model or account or an mcp method, and every mcp.server; all when one names no host or one not translated.
 func bodyHosts(sections []v1alpha1.HTTPSection) (hosts []hostPattern, all bool) {
 	readsBody := func(t *v1alpha1.HTTPTarget) bool {
-		return t != nil && t.LLM != nil && (len(t.LLM.Model) > 0 || len(t.LLM.Account) > 0)
+		if t == nil {
+			return false
+		}
+		llm := t.LLM != nil && (len(t.LLM.Model) > 0 || len(t.LLM.Account) > 0)
+		return llm || (t.MCP != nil && len(t.MCP.Method) > 0)
+	}
+	servers := func(t *v1alpha1.HTTPTarget) []string {
+		if t == nil || t.MCP == nil {
+			return nil
+		}
+		return t.MCP.Server
 	}
 	seen := map[hostPattern]bool{}
+	add := func(entries []string) bool {
+		for _, h := range entries {
+			p, ok := policyHost(h)
+			if !ok {
+				return false
+			}
+			if !seen[p] {
+				seen[p] = true
+				hosts = append(hosts, p)
+			}
+		}
+		return true
+	}
 	for _, s := range sections {
 		for _, r := range s.Rules {
+			// An mcp.server is MCP only once the processor reads the body of a request without the MCP headers.
+			if !add(servers(&r.Target)) {
+				return nil, true
+			}
 			needs := readsBody(&r.Target)
 			for _, e := range r.Except {
 				needs = needs || readsBody(e.Target)
+				if !add(servers(e.Target)) {
+					return nil, true
+				}
 			}
 			if !needs {
 				continue
 			}
-			if len(r.Target.Host) == 0 {
+			if len(r.Target.Host)+len(servers(&r.Target)) == 0 || !add(r.Target.Host) {
 				return nil, true
-			}
-			for _, h := range r.Target.Host {
-				p, ok := policyHost(h)
-				if !ok {
-					return nil, true
-				}
-				if !seen[p] {
-					seen[p] = true
-					hosts = append(hosts, p)
-				}
 			}
 		}
 	}
@@ -159,11 +241,7 @@ func authorityRegex(p hostPattern) string {
 	return `(?i)(?:` + strings.Join(alts, "|") + `)(?::[^:]*)?`
 }
 
-func authority(re string) *routev3.HeaderMatcher {
-	return &routev3.HeaderMatcher{Name: ":authority", HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
-		StringMatch: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{
-			SafeRegex: &matcherv3.RegexMatcher{Regex: re}}}}}
-}
+func authority(re string) *routev3.HeaderMatcher { return regex(":authority", re) }
 
 // maxHost is the DNS limit.
 const maxHost = 253

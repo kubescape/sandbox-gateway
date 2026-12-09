@@ -29,7 +29,8 @@ services:
       SANDBOX_GATEWAY_SOCKET_GID: "101"
     # No API server here: the node (its pods and their policy objects) is node.yaml.
     # Decrypted TLS requests go to the mock provider's cluster, not to the real hosts.
-    # IT_VIEW=node-flipped.yaml moves l4-audit-pod to enforce, for run.sh's mode change check.
+    # IT_VIEW=node-flipped.yaml moves l4-audit-pod to enforce, for run.sh's mode change check;
+    # node-mcp.yaml puts it-pod under MCP confinement, for the MCP job.
     command: ["--dev-self-signed", "--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
               "--node-name", "it-node", "--view-file", "/etc/it/${IT_VIEW:-node.yaml}",
               "--tls-cluster", "mock_anthropic",
@@ -51,6 +52,7 @@ services:
     - certs:/certs
     - ./node.yaml:/etc/it/node.yaml:ro
     - ./generated/node-flipped.yaml:/etc/it/node-flipped.yaml:ro
+    - ./generated/node-mcp.yaml:/etc/it/node-mcp.yaml:ro
     # The capture config the routes follow, written by run.sh; none at start, so every route streams.
     - ./generated/capture:/run/sandbox-gateway-capture:ro
     - envoy-admin:/run/sandbox-gateway
@@ -69,8 +71,9 @@ services:
     # PROCESSOR_LIMIT=--max-pod-requests=1 makes run.sh's second request in flight shed.
     # PROCESSOR_DELAY slows the answer to request headers, for the headers-only timeout check.
     # --per-route-bodies: the test evaluator reads only the model, so routes may be headers-only.
+    # The MCP run sets PROCESSOR_EVALUATOR=--open-evaluator, the rule evaluator of pkg/evaluator.
     command: ["processor-it", "--listen", "unix:///run/kubescape-sandbox/extproc.sock", "--per-route-bodies",
-              "--evaluator", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
+              "${PROCESSOR_EVALUATOR:---evaluator}", "--mode=enforce", "--policies", "/etc/it/policies.yaml",
               "${PROCESSOR_MODE:---posture=allow}", "${PROCESSOR_EDIT:---remove-first-tool=false}",
               "${PROCESSOR_LIMIT:---max-pod-requests=64}", "${PROCESSOR_DELAY:---fault-delay-request-headers=0s}"]
     volumes:
@@ -345,6 +348,20 @@ services:
     build: { context: ../.., dockerfile: test/sdk/Dockerfile.node }
     image: sandbox-gateway/sdk-node:${IT_TAG:-it}
     profiles: [sdk]
+    depends_on: [envoy]
+    environment: { GATEWAY_ADDR: "envoy:18443" }
+    volumes:
+    - certs:/certs:ro
+    networks:
+      default:
+        ipv4_address: 172.30.0.21
+
+  # The MCP run (run.sh with MCP=1): the official Python MCP SDK as it-pod, trusting only the
+  # gateway CA. It sends *.example.com on port 443 to GATEWAY_ADDR itself (test/mcp).
+  mcp-client:
+    build: { context: ../.., dockerfile: test/mcp/Dockerfile.python }
+    image: sandbox-gateway/mcp-client:${IT_TAG:-it}
+    profiles: [mcp]
     depends_on: [envoy]
     environment: { GATEWAY_ADDR: "envoy:18443" }
     volumes:
