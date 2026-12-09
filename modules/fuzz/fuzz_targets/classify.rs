@@ -47,10 +47,14 @@ fn check(data: &[u8]) {
             "bare LF at {i}"
         );
     }
-    // Over the PROXY limit only once its bytes are in.
+    // Over the PROXY limit only once a v1 line end or a whole v2 header is in.
     if full == Class::ProxyOverLimit {
         assert_eq!(proxy_prefix(data), Proxy::OverLimit);
-        assert!(data.len() >= 16, "ProxyOverLimit on {} bytes", data.len());
+        assert!(
+            data.len() >= 16 || data.contains(&b'\n'),
+            "ProxyOverLimit on {} bytes",
+            data.len()
+        );
     }
 
     // A caller that waits for each Need(n) reaches the same verdict and never waits past the data.
