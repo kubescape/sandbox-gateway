@@ -504,6 +504,20 @@ func TestInflateStopsWhenTheScannerIsDone(t *testing.T) {
 	}
 }
 
+// wide writes ASCII s in UTF-16 (size 2) or UTF-32 (size 4) with no byte order mark.
+func wide(s string, size int, bigEndian bool) string {
+	var b strings.Builder
+	for i := range len(s) {
+		u := make([]byte, size)
+		u[size-1] = s[i]
+		if !bigEndian {
+			slices.Reverse(u)
+		}
+		b.Write(u)
+	}
+	return b.String()
+}
+
 // flipByte flips one bit of s at i, counted from the end when negative.
 func flipByte(s string, i int) string {
 	b := []byte(s)
@@ -548,7 +562,9 @@ func TestEncodedModelBodies(t *testing.T) {
 		{"gzip with a bad CRC", []string{gz, ce}, flipByte(gzipped(t, body(allowed)), -8), 0, ""},
 		{"gzip with a bad length", []string{gz, ce}, flipByte(gzipped(t, body(allowed)), -1), 0, ""},
 		{"deflate with a bad checksum", []string{gz, "deflate"}, flipByte(zlibbed(t, body(allowed)), -1), 0, ""},
+		// Go's gzip reads data after a member as the next member's header, so it fails there, before the trailer check; deflate hits that check.
 		{"gzip then data", []string{gz, ce}, gzipped(t, body(allowed)) + body(allowed), 0, ""},
+		{"gzip then zero padding", []string{gz, ce}, gzipped(t, body(allowed)) + "\x00\x00\x00\x00", 0, ""},
 		{"deflate then data", []string{gz, "deflate"}, zlibbed(t, body(allowed)) + "x", 0, ""},
 		{"gzip over the cap, model first", []string{gz, ce}, gzipped(t, `{"model":"`+allowed+`","pad":"`+strings.Repeat(" ", maxInflated)+`"}`), 0, ""},
 		{"gzip of UTF-16", []string{gz, ce}, gzipped(t, string([]byte{0xff, 0xfe, '{', 0, '"', 0})), 0, ""},
@@ -556,6 +572,14 @@ func TestEncodedModelBodies(t *testing.T) {
 		{"us-ascii, a NUL", []string{ct, "application/json; charset=us-ascii"}, `{"model":"` + allowed + `","x":"` + "\x00" + `"}`, 0, ""},
 		{"gzip and us-ascii, a high byte", []string{gz, ce, ct, "application/json; charset=us-ascii"}, gzipped(t, `{"model":"`+allowed+`","x":"`+"\xff"+`"}`), 0, ""},
 		{"UTF-7", []string{ct, "application/json; charset=utf-7"}, body(allowed), 0, ""},
+		{"UTF-16LE, no BOM, no charset", nil, wide(body(other), 2, false), 0, ""},
+		{"UTF-16BE, no BOM, no charset", nil, wide(body(other), 2, true), 0, ""},
+		{"UTF-16LE, no BOM, utf-8 charset", []string{ct, "application/json; charset=utf-8"}, wide(body(other), 2, false), 0, ""},
+		{"gzip of UTF-16LE, no BOM", []string{gz, ce}, gzipped(t, wide(body(other), 2, false)), 0, ""},
+		{"gzip of UTF-16BE, no BOM", []string{gz, ce}, gzipped(t, wide(body(other), 2, true)), 0, ""},
+		{"UTF-32LE, no BOM", nil, wide(body(other), 4, false), 0, ""},
+		{"gzip of UTF-32BE, no BOM", []string{gz, ce}, gzipped(t, wide(body(other), 4, true)), 0, ""},
+		{"a NUL in a UTF-8 body", nil, `{"model":"` + allowed + `","x":"` + "\x00" + `"}`, 0, ""},
 		{"UTF-16", []string{ct, "application/json; charset=utf-16"}, body(allowed), 0, ""},
 		{"UTF-32", []string{ct, "application/json; charset=utf-32"}, body(allowed), 0, ""},
 		{"unknown charset", []string{ct, "application/json; charset=x-made-up"}, body(allowed), 0, ""},

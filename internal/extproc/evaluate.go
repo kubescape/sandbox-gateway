@@ -1,6 +1,7 @@
 package extproc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -27,7 +28,7 @@ type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
-// classifyBody is r as Classify reads it: decoded from one gzip or deflate coding, and 7-bit under an ASCII-compatible charset; any other body fails to read.
+// classifyBody is r as Classify reads it: decoded from one gzip or deflate coding, with no NUL (UTF-16 or UTF-32), and 7-bit under an ASCII-compatible charset; any other body fails to read.
 func classifyBody(h http.Header, r io.Reader) io.ReadCloser {
 	coding, bad := contentCoding(h)
 	cs := bodyCharset(h)
@@ -38,24 +39,26 @@ func classifyBody(h http.Header, r io.Reader) io.ReadCloser {
 	if coding != "" {
 		body = newDecoder(coding, r)
 	}
+	badByte := func(p []byte) bool { return bytes.IndexByte(p, 0) >= 0 }
 	if cs == charsetASCII {
-		body = &sevenBit{ReadCloser: body}
+		badByte = highByte
 	}
-	return body
+	return &byteCheck{ReadCloser: body, bad: badByte}
 }
 
-// sevenBit fails, from its first NUL or byte over 0x7f on, a body read as UTF-8 under an ASCII-compatible charset.
-type sevenBit struct {
+// byteCheck fails a body from the first chunk that has a byte UTF-8 JSON cannot hold as read: a NUL, or a byte over 0x7f under an ASCII-compatible charset.
+type byteCheck struct {
 	io.ReadCloser
+	bad func([]byte) bool
 	err error
 }
 
-func (r *sevenBit) Read(p []byte) (int, error) {
+func (r *byteCheck) Read(p []byte) (int, error) {
 	if r.err != nil {
 		return 0, r.err
 	}
 	n, err := r.ReadCloser.Read(p)
-	if highByte(p[:n]) {
+	if r.bad(p[:n]) {
 		r.err = errEncodedBody
 		return 0, r.err
 	}

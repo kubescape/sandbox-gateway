@@ -343,6 +343,7 @@ func TestClassifyBody(t *testing.T) {
 		{http.Header{"Content-Encoding": {"identity, br"}}, b, ""},
 		{http.Header{"Content-Encoding": {"gzip", "gzip"}}, gz.String(), ""},
 		{http.Header{"Content-Type": {"application/json; charset=utf-8"}}, b, b},
+		{http.Header{}, "{\x00\"\x00m\x00\"\x00}\x00", ""},
 		{http.Header{"Content-Type": {"application/json; charset=utf8"}}, utf8Body, utf8Body},
 		{http.Header{"Content-Type": {"application/json; charset=iso-8859-1"}}, b, b},
 		{http.Header{"Content-Type": {"application/json; charset=iso-8859-1"}}, latin1Body, ""},
