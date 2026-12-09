@@ -52,6 +52,14 @@
 # the call by its id, because MCP-shaped requests stream, and a JSON-RPC POST
 # without the MCP headers is still caught, because the node's MCP confinement
 # streams JSON POSTs. Needs jq.
+#
+# NETNS=1 runs the netns job instead: the node controller with -netns-upstream, and Envoy
+# (test/netns) as uid 101 with only CAP_SYS_ADMIN next to four pods' network namespaces. Two
+# pods at once, 200 connections each (100 over IPv6), on the L4, HTTP and TLS chains: the
+# destination sees each pod's own address, never the other's or the node's. A pod with no link,
+# and one whose link dangles, gets no upstream at all. The negative control: with envoy.string
+# and pools shared across connections, one pod's upstream connection serves the other; with
+# envoy.hashable_string it does not. Needs jq.
 set -euo pipefail
 cd "$(dirname "$0")"
 export ENVOY_VERSION="${ENVOY_VERSION:-v1.40.2}"
@@ -63,7 +71,8 @@ cleanup() {
   if [ "$status" -ne 0 ]; then
     echo "--- logs (failure)"; "${COMPOSE[@]}" logs --no-color --tail 80 || true
   fi
-  "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  # Every profile, or the netns job's Envoy stays up and joins the next run's ADS stream.
+  "${COMPOSE[@]}" --profile '*' down -v --remove-orphans >/dev/null 2>&1 || true
   exit "$status"
 }
 trap cleanup EXIT
@@ -77,6 +86,14 @@ grep -q 'name: l4-flip' generated/node-flipped.yaml
 awk '/name: agent}/ {agent = 1} agent && /mcp: allow/ && !done {sub(/mcp: allow/, "mcp: deny"); done = 1} {print}' node.yaml > generated/node-mcp.yaml
 [ "$(diff node.yaml generated/node-mcp.yaml | grep -c '^>')" = 1 ]
 grep -A8 'name: agent}' generated/node-mcp.yaml | grep -q 'mcp: deny'
+# The netns job's pods (test/netns/setup.sh), for IT_VIEW: a and b have links, c none, d a dangling one.
+{
+  cat node.yaml
+  for p in a:1 b:2 c:3 d:4; do
+    printf -- '---\napiVersion: v1\nkind: Pod\nmetadata: {namespace: it, name: netns-pod-%s, labels: {app: other}}\n' "${p%:*}"
+    printf 'spec: {nodeName: it-node}\nstatus: {phase: Running, podIPs: [{ip: 10.99.%s.2}, {ip: "fd99:%s::2"}]}\n' "${p#*:}" "${p#*:}"
+  done
+} > generated/node-netns.yaml
 mkdir -p generated/capture
 rm -f generated/capture/config.json # no capture config at start: every route streams
 "${COMPOSE[@]}" build
@@ -224,6 +241,96 @@ if [ "${MCP:-}" = 1 ]; then
   done
   jq -es 'any(.[]; .authority == "mcp.unlisted.example.com" and .method == "POST" and .headers_only == true and .mcp == null and .verdict.rule == "default/other")' \
     generated/mcp-records.jsonl >/dev/null || fail "without confinement the ping still streamed"
+  echo "PASS"
+  exit 0
+fi
+
+if [ "${NETNS:-}" = 1 ]; then
+  export IT_VIEW=node-netns.yaml NC_NETNS_UPSTREAM=true NC_TLS_CLUSTER=orig_dst_tls_netns
+  export ORIGDST_FILL="10.99.1.2=10.99.0.1:8443,10.99.2.2=10.99.0.1:8443,10.99.3.2=10.99.0.1:8443,10.99.4.2=10.99.0.1:8443,fd99:1::2=[fd99::1]:8443,fd99:2::2=[fd99::1]:8443"
+  fail() { echo "FAIL: $*"; exit 1; }
+  docker build -q -t "sandbox-gateway/envoy-netns:$IT_TAG" --build-arg "ENVOY_IMAGE=sandbox-gateway/envoy:$IT_TAG" \
+    --build-arg "FIXTURES_IMAGE=sandbox-gateway/test-fixtures:$IT_TAG" ../netns >/dev/null
+
+  echo "--- the image's Envoy does not exec without CAP_SYS_ADMIN, and does with it"
+  if docker run --rm --user 101:101 --cap-drop ALL --entrypoint /usr/local/bin/envoy "sandbox-gateway/envoy:$IT_TAG" --version >generated/netns-nocap.txt 2>&1; then
+    fail "Envoy ran without CAP_SYS_ADMIN"
+  fi
+  cat generated/netns-nocap.txt
+  grep -qi 'operation not permitted' generated/netns-nocap.txt
+  docker run --rm --user 101:101 --cap-drop ALL --cap-add SYS_ADMIN --entrypoint /usr/local/bin/envoy "sandbox-gateway/envoy:$IT_TAG" --version
+
+  "${COMPOSE[@]}" --profile netns up -d node-controller processor origdst envoy-netns
+  for _ in $(seq 1 60); do
+    "${COMPOSE[@]}" logs --no-color origdst 2>/dev/null | grep -q 'attached: SO_ORIGINAL_DST' && break
+    sleep 1
+  done
+  # ns POD ARGS: netnsecho client in POD's namespace.
+  ns() { local p=$1; shift; "${COMPOSE[@]}" exec -T envoy-netns ip netns exec "$p" netnsecho client "$@"; }
+  echo "--- the redirect listener serves pod a"
+  for _ in $(seq 1 60); do
+    ns a -proto l4 -addr 10.99.1.1:18443 -want 10.99.1.2 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  ns a -proto l4 -addr 10.99.1.1:18443 -want 10.99.1.2
+
+  echo "--- Envoy is uid 101 with CAP_SYS_ADMIN and nothing else"
+  "${COMPOSE[@]}" exec -T envoy-netns grep -E '^(Name|Uid|CapEff):' /proc/1/status | tee generated/netns-envoy-status.txt
+  grep -Eq '^Name:[[:space:]]+envoy$' generated/netns-envoy-status.txt
+  grep -Eq '^Uid:[[:space:]]+101[[:space:]]' generated/netns-envoy-status.txt
+  grep -Eq '^CapEff:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
+
+  echo "--- positive control: a connection from the node's namespace shows the node's address"
+  "${COMPOSE[@]}" exec -T envoy-netns netnsecho client -proto l4 -addr 10.99.0.1:8443 -want 10.99.0.1
+
+  # both PROTO N FAMILY: pods a and b at once, N connections each, 20 at a time; each sees only its own address.
+  both() {
+    local proto=$1 n=$2 fam=$3 ga gb wa wb host pa pb bad=0
+    if [ "$fam" = 6 ]; then
+      ga='[fd99:1::1]:18443' gb='[fd99:2::1]:18443' wa=fd99:1::2 wb=fd99:2::2 host='[fd99::1]:8443'
+    else
+      ga=10.99.1.1:18443 gb=10.99.2.1:18443 wa=10.99.1.2 wb=10.99.2.2 host=10.99.0.1:8443
+    fi
+    # TLS: SNI and Host name the mock's leaf, which Envoy checks upstream.
+    [ "$proto" = tls ] && host=mock-internal
+    ns a -proto "$proto" -addr "$ga" -host "$host" -sni mock-internal -n "$n" -c 20 -want "$wa" >generated/netns-a.json &
+    pa=$!
+    ns b -proto "$proto" -addr "$gb" -host "$host" -sni mock-internal -n "$n" -c 20 -want "$wb" >generated/netns-b.json &
+    pb=$!
+    wait "$pa" || bad=1
+    wait "$pb" || bad=1
+    cat generated/netns-a.json generated/netns-b.json
+    [ "$bad" = 0 ] || fail "$proto over IPv$fam: an upstream did not come from its pod's own address"
+  }
+  for proto in l4 http tls; do
+    echo "--- $proto, two pods at once: each upstream comes from its own pod's address"
+    both "$proto" 200 4
+    both "$proto" 100 6
+  done
+
+  echo "--- fail closed: no link (pod c) or a dangling one (pod d) gets no upstream"
+  for p in c:3 d:4; do
+    for proto in l4 http tls; do
+      host=10.99.0.1:8443
+      [ "$proto" = tls ] && host=mock-internal
+      ns "${p%:*}" -proto "$proto" -addr "10.99.${p#*:}.1:18443" -host "$host" -sni mock-internal -n 20 -c 5 -expect fail
+    done
+  done
+
+  echo "--- the destination saw only pods a and b, and the node once (the positive control)"
+  "${COMPOSE[@]}" exec -T envoy-netns netnsecho stats -addr 10.99.0.1:8443 | tee generated/netns-stats.json
+  jq -e '(keys - ["10.99.1.2", "10.99.2.2", "fd99:1::2", "fd99:2::2", "10.99.0.1"]) == [] and .["10.99.0.1"] == 1' generated/netns-stats.json >/dev/null \
+    || fail "the destination saw an address that is not pod a's or b's"
+
+  echo "--- negative control: envoy.string with pools shared across connections gives one pod the other's connection"
+  "${COMPOSE[@]}" exec -T envoy-netns sh /etc/netns/control.sh envoy.string | tee generated/netns-control-string.json
+  jq -es 'map(.wrong) | add > 0' generated/netns-control-string.json >/dev/null || fail "envoy.string reused no connection across pods"
+  echo "--- and envoy.hashable_string with the same shared pools does not"
+  "${COMPOSE[@]}" exec -T envoy-netns sh /etc/netns/control.sh envoy.hashable_string | tee generated/netns-control-hashable.json
+  jq -es 'map(.wrong) == [0, 0] and map(.ok) == [200, 200]' generated/netns-control-hashable.json >/dev/null || fail "envoy.hashable_string reused a connection across pods"
+
+  echo "--- Envoy is still up"
+  ns b -proto l4 -addr 10.99.2.1:18443 -want 10.99.2.2
   echo "PASS"
   exit 0
 fi

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"path"
 	"regexp"
 	"strings"
 	"text/template"
@@ -27,6 +28,8 @@ import (
 	matcherv3 "github.com/cncf/xds/go/xds/type/matcher/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	setfilterstatecommonv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/set_filter_state/v3"
+	setfilterstatev3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/set_filter_state/v3"
 	networkinputsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/matching/common_inputs/network/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -128,7 +131,30 @@ type Config struct {
 	ProcessorHealthCluster, NodeControllerCluster          string
 	// AccessLogCluster is the node controller's access log service.
 	AccessLogCluster string
+	// NetnsUpstream opens every upstream connection in the source pod's network namespace, found at NetnsLinkDir/<pod ip>.
+	NetnsUpstream bool
+	// NetnsLinkDir holds a link per pod address to its network namespace. Default DefaultNetnsLinkDir.
+	NetnsLinkDir string
 }
+
+// DefaultNetnsLinkDir is where node-agent writes a link per pod address to the pod's network namespace.
+const DefaultNetnsLinkDir = "/run/kubescape-sandbox/netns"
+
+// The bootstrap's upstream clusters: the node's identity, and the source pod's network namespace.
+const (
+	OrigDstCluster         = "orig_dst"
+	OrigDstTLSCluster      = "orig_dst_tls"
+	OrigDstNetnsCluster    = "orig_dst_netns"
+	OrigDstTLSNetnsCluster = "orig_dst_tls_netns"
+)
+
+// The filter state the bootstrap's netns clusters read their network namespace from.
+const (
+	netnsFilterStateKey = "envoy.network.upstream_bind_override.network_namespace"
+	// Hashable, so HTTP connection pools are keyed on it and never hand one pod's connection to another.
+	netnsFilterStateFactory = "envoy.hashable_string"
+	netnsFilterName         = "envoy.filters.network.set_filter_state"
+)
 
 // NoSNICalloutTimeout is the sniff filter's budget from accept to the answer: under the listener filter timeout, so the filter decides.
 func (c Config) NoSNICalloutTimeout() time.Duration {
@@ -166,9 +192,14 @@ func (c Config) withDefaults() Config {
 		}
 	}
 	def(&c.ExtProcCluster, "ext_proc")
-	def(&c.TLSCluster, "orig_dst_tls")
-	def(&c.PlainCluster, "orig_dst")
-	def(&c.NoSNICluster, "orig_dst_tls")
+	tls, plain := OrigDstTLSCluster, OrigDstCluster
+	if c.NetnsUpstream {
+		tls, plain = OrigDstTLSNetnsCluster, OrigDstNetnsCluster
+		def(&c.NetnsLinkDir, DefaultNetnsLinkDir)
+	}
+	def(&c.TLSCluster, tls)
+	def(&c.PlainCluster, plain)
+	def(&c.NoSNICluster, tls)
 	def(&c.ProcessorHealthCluster, "processor_health")
 	def(&c.NodeControllerCluster, "node_controller")
 	def(&c.AccessLogCluster, "access_log")
@@ -250,6 +281,16 @@ func (c Config) Egress(sources []Source, noSNI []netip.AddrPort) (*listenerv3.Li
 			if byName[name], err = chainAction(chain); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if c.NetnsUpstream {
+		// Every chain, or its upstream would leave from the node's own network namespace.
+		netns, err := c.netnsFilter()
+		if err != nil {
+			return nil, err
+		}
+		for _, fc := range chains {
+			fc.Filters = append([]*listenerv3.Filter{netns}, fc.Filters...)
 		}
 	}
 	type filter struct {
@@ -353,6 +394,24 @@ func (c Config) sniffConfig() (*anypb.Any, error) {
 	return anypb.New(wrapperspb.String(string(js)))
 }
 
+// netnsFilter names the network namespace link of the connection's source address, for the upstream connection only.
+func (c Config) netnsFilter() (*listenerv3.Filter, error) {
+	a, err := anypb.New(&setfilterstatev3.Config{OnNewConnection: []*setfilterstatecommonv3.FilterStateValue{{
+		Key:        &setfilterstatecommonv3.FilterStateValue_ObjectKey{ObjectKey: netnsFilterStateKey},
+		FactoryKey: netnsFilterStateFactory,
+		Value: &setfilterstatecommonv3.FilterStateValue_FormatString{FormatString: &corev3.SubstitutionFormatString{
+			Format: &corev3.SubstitutionFormatString_TextFormatSource{TextFormatSource: &corev3.DataSource{
+				Specifier: &corev3.DataSource_InlineString{InlineString: c.NetnsLinkDir + "/%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"},
+			}},
+		}},
+		SharedWithUpstream: setfilterstatecommonv3.FilterStateValue_ONCE,
+	}}})
+	if err != nil {
+		return nil, err
+	}
+	return &listenerv3.Filter{Name: netnsFilterName, ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: a}}, nil
+}
+
 // HTTPLog is the log name of the HTTP chains' access log.
 const HTTPLog = "egress_http"
 
@@ -361,6 +420,18 @@ func (c Config) checkClusters() error {
 		if !clusterName.MatchString(cl) {
 			return fmt.Errorf("xds: %q is not a cluster name", cl)
 		}
+	}
+	if !c.NetnsUpstream {
+		return nil
+	}
+	for _, cl := range []string{c.TLSCluster, c.PlainCluster, c.NoSNICluster} {
+		if cl == OrigDstCluster || cl == OrigDstTLSCluster {
+			return fmt.Errorf("xds: cluster %q connects from the node's network namespace, not the pod's", cl)
+		}
+	}
+	// The link dir goes into a format string, and Envoy follows it as a path.
+	if d := c.NetnsLinkDir; !path.IsAbs(d) || path.Clean(d) != d || d == "/" || strings.ContainsAny(d, "%\x00") {
+		return fmt.Errorf("xds: netns link dir %q is not a clean absolute path without %%", d)
 	}
 	return nil
 }

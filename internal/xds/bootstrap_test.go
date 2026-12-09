@@ -10,10 +10,13 @@ import (
 	"testing"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"sigs.k8s.io/yaml"
 
+	filterstateoverridev3 "github.com/envoyproxy/go-control-plane/envoy/extensions/local_address_selectors/filter_state_override/v3"
 	fixedheapv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/fixed_heap/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 )
@@ -112,10 +115,57 @@ func TestTheBootstrapHasTheClustersTheChainsName(t *testing.T) {
 			t.Error("no dynamic forward proxy: the upstream is always the original destination")
 		}
 	}
-	c := Config{}.withDefaults()
-	for _, want := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster, "xds"} {
-		if !have[want] {
-			t.Errorf("the bootstrap has no cluster %q", want)
+	for _, netns := range []bool{false, true} {
+		c := Config{NetnsUpstream: netns}.withDefaults()
+		for _, want := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.NoSNICluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster, "xds"} {
+			if !have[want] {
+				t.Errorf("netns %v: the bootstrap has no cluster %q", netns, want)
+			}
+		}
+	}
+}
+
+func bootstrapCluster(t *testing.T, b *bootstrapv3.Bootstrap, name string) *clusterv3.Cluster {
+	t.Helper()
+	for _, c := range b.GetStaticResources().GetClusters() {
+		if c.GetName() == name {
+			return c
+		}
+	}
+	t.Fatalf("the bootstrap has no cluster %q", name)
+	return nil
+}
+
+func TestTheNetnsClustersConnectFromThePodsNamespace(t *testing.T) {
+	b := loadBootstrap(t)
+	for node, netns := range map[string]string{OrigDstCluster: OrigDstNetnsCluster, OrigDstTLSCluster: OrigDstTLSNetnsCluster} {
+		c := bootstrapCluster(t, b, netns)
+		bind := c.GetUpstreamBindConfig()
+		if bind.GetSourceAddress().GetAddress() != "0.0.0.0" || bind.GetSourceAddress().GetPortValue() != 0 {
+			t.Errorf("%s: source_address = %v", netns, bind.GetSourceAddress())
+		}
+		if extra := bind.GetExtraSourceAddresses(); len(extra) != 1 || extra[0].GetAddress().GetAddress() != "::" {
+			t.Errorf("%s: extra_source_addresses = %v", netns, extra)
+		}
+		sel := bind.GetLocalAddressSelector()
+		if sel.GetName() != "envoy.upstream.local_address_selector.filter_state_override" || !sel.GetTypedConfig().MessageIs(&filterstateoverridev3.Config{}) {
+			t.Errorf("%s: local_address_selector = %v", netns, sel)
+		}
+		if !c.GetConnectionPoolPerDownstreamConnection() {
+			t.Errorf("%s: pools must be per downstream connection", netns)
+		}
+		ka := c.GetUpstreamConnectionOptions().GetTcpKeepalive()
+		if ka.GetKeepaliveTime().GetValue() != 10 || ka.GetKeepaliveInterval().GetValue() != 5 || ka.GetKeepaliveProbes().GetValue() != 2 {
+			t.Errorf("%s: tcp_keepalive = %v", netns, ka)
+		}
+		// Otherwise the same as the node's cluster: same TLS, same upstream check.
+		same := proto.Clone(c).(*clusterv3.Cluster)
+		same.Name, same.UpstreamBindConfig, same.ConnectionPoolPerDownstreamConnection, same.UpstreamConnectionOptions = node, nil, false, nil
+		if !proto.Equal(same, bootstrapCluster(t, b, node)) {
+			t.Errorf("%s differs from %s in more than the namespace settings", netns, node)
+		}
+		if bootstrapCluster(t, b, node).GetUpstreamBindConfig() != nil {
+			t.Errorf("%s must stay as it was", node)
 		}
 	}
 }
@@ -172,7 +222,7 @@ func TestRunEnvoySetsTheHeapFromTheMemoryLimit(t *testing.T) {
 		if err != nil || heap != tt.want {
 			t.Errorf("%s: heap %d, err %v; want %d", tt.name, heap, err, tt.want)
 		}
-		if !strings.HasPrefix(args, "-c ") || !strings.HasSuffix(args, "--log-level info") {
+		if !strings.HasPrefix(args, "-c ") || !strings.HasSuffix(args, "--disable-hot-restart --log-level info") {
 			t.Errorf("%s: envoy got %q", tt.name, args)
 		}
 	}

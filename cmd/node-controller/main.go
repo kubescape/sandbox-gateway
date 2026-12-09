@@ -69,7 +69,9 @@ func main() {
 	noSNIIdle := flag.Duration("nosni-idle-after", 10*time.Minute, "release a no-SNI chain not asked for in this long; must be over -nosni-cache; negative never releases")
 	noSNIPerSource := flag.Int("nosni-chains-per-source", 0, "most no-SNI chains one pod address may add; 0 is a quarter of -nosni-chain-cap, at least 1")
 	noSNICache := flag.Duration("nosni-cache", 10*time.Second, "how long the sniff filter uses a confirmed no-SNI chain before asking again")
-	tlsCluster := flag.String("tls-cluster", "orig_dst_tls", "bootstrap cluster decrypted TLS requests go to; test stacks point it at a mock")
+	tlsCluster := flag.String("tls-cluster", "", "bootstrap cluster decrypted TLS requests go to (default orig_dst_tls, or orig_dst_tls_netns with -netns-upstream); test stacks point it at a mock")
+	netnsUpstream := flag.Bool("netns-upstream", false, "open every upstream connection in the source pod's network namespace (Envoy needs CAP_SYS_ADMIN, and node-agent must write -netns-link-dir); a pod with no link gets no upstream")
+	netnsLinkDir := flag.String("netns-link-dir", xds.DefaultNetnsLinkDir, "with -netns-upstream: directory of links, one per pod address, to the pod's network namespace; written by node-agent only")
 	issuerURL := flag.String("issuer-url", "", "base URL of the operator's intermediate signing endpoint, e.g. https://operator.kubescape.svc:8446")
 	issuerToken := flag.String("issuer-token", "/var/run/secrets/sandbox-gateway/token", "projected service-account token sent to the issuer; read on every request")
 	trustBundle := flag.String("trust-bundle", "/etc/sandbox-gateway/trust/ca.crt", "PEM roots the issuer and its answers are checked against (the trust ConfigMap's ca.crt)")
@@ -100,6 +102,7 @@ func main() {
 		ListenerFilterTimeout: *filterTimeout, TLSConnectTimeout: *tlsTimeout,
 		TLSCluster: *tlsCluster, ListenerFilter: *listenerFilter, AccessLogFlushInterval: *accessLogFlush,
 		NoSNI: *listenerFilter == xds.ListenerFilterModule && *noSNICap > 0, NoSNICache: *noSNICache,
+		NetnsUpstream: *netnsUpstream, NetnsLinkDir: *netnsLinkDir,
 	}
 	hasIPv6, probeErr := ipv6Support(openIPv6Socket, 5, time.Second)
 	if probeErr != nil {
@@ -118,7 +121,8 @@ func main() {
 	if _, err := listeners.Egress(nil, nil); err != nil {
 		fatal(log, "listener config", err)
 	}
-	log.Info("redirect listener", "listenerFilter", *listenerFilter, "nosni_chains", listeners.NoSNI, "ipv4_only", listeners.IPv4Only)
+	log.Info("redirect listener", "listenerFilter", *listenerFilter, "nosni_chains", listeners.NoSNI, "ipv4_only", listeners.IPv4Only,
+		"netns_upstream", *netnsUpstream, "netns_link_dir", *netnsLinkDir)
 
 	// The intermediate: from the operator, or from a stand-in root in test stacks.
 	authority := ca.NewAuthority(*leafTTL, nil)

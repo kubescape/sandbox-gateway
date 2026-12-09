@@ -10,7 +10,8 @@
 #                         /run/sandbox-gateway/envoy.yaml)
 #
 # With neither a memory limit nor ENVOY_MAX_HEAP_BYTES, Envoy does not start. Arguments are
-# passed to Envoy.
+# passed to Envoy. Hot restart is off: on the host network its socket would clash with
+# another Envoy's on the node, such as cilium-envoy's.
 set -eu
 
 cg=${CGROUP_DIR:-/sys/fs/cgroup}
@@ -60,4 +61,4 @@ if ! grep -Eq "max_heap_size_bytes: $heap( |$)" "$out"; then
   exit 1
 fi
 echo "run-envoy: heap limit $heap bytes (memory limit ${limit:-none})" >&2
-exec "${ENVOY_BIN:-envoy}" -c "$out" "$@"
+exec "${ENVOY_BIN:-envoy}" -c "$out" --disable-hot-restart "$@"

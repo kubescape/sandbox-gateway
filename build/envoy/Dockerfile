@@ -26,3 +26,15 @@ FROM envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d4
 
 ENV ENVOY_DYNAMIC_MODULES_SEARCH_PATH=/usr/local/lib/envoy/modules
 COPY --from=builder /out/ /usr/local/lib/envoy/modules/
+
+# CAP_SYS_ADMIN as a file capability, so Envoy running as a non-root user can open upstream
+# connections in a pod's network namespace (setns, for -netns-upstream). The kernel refuses to
+# exec a binary whose file capabilities the container cannot grant, so the container must add
+# SYS_ADMIN (and allow privilege escalation) to run this image at all.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libcap2-bin \
+    && setcap cap_sys_admin=ep /usr/local/bin/envoy \
+    && getcap /usr/local/bin/envoy | grep -q cap_sys_admin=ep \
+    && apt-get purge -y libcap2-bin \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*

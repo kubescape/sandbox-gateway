@@ -115,6 +115,16 @@ jobs:
         run: test/integration/run.sh
         env: { MCP: "1" }
 
+  netns:
+    name: Upstream from the pod's network namespace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - name: Two pods' namespaces, L4, HTTP and TLS, fail closed and the pool negative control
+        run: test/integration/run.sh
+        env: { NETNS: "1" }
+
   # What the gateway adds to a streamed call, on a Linux host with Docker native (a laptop's
   # Docker VM adds GC and scheduling pauses of its own). Three runs; the budget is +10 ms p99
   # TTFT and +1 ms p99 per event. It reports and does not gate yet: shared runners are noisy

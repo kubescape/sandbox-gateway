@@ -33,7 +33,8 @@ services:
     # node-mcp.yaml puts it-pod under MCP confinement, for the MCP job.
     command: ["--dev-self-signed", "--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
               "--node-name", "it-node", "--view-file", "/etc/it/${IT_VIEW:-node.yaml}",
-              "--tls-cluster", "mock_anthropic",
+              # The netns job sends them to the real TLS cluster, from the pod's namespace (NC_TLS_CLUSTER, NC_NETNS_UPSTREAM).
+              "--tls-cluster", "${NC_TLS_CLUSTER:-mock_anthropic}", "--netns-upstream=${NC_NETNS_UPSTREAM:-false}",
               # Small and fast on purpose, so run.sh can watch the rules work: leaves that
               # live 40 seconds, so they are renewed during the run, a short handshake
               # bound for the hung case, and a cap the last check fills.
@@ -53,6 +54,7 @@ services:
     - ./node.yaml:/etc/it/node.yaml:ro
     - ./generated/node-flipped.yaml:/etc/it/node-flipped.yaml:ro
     - ./generated/node-mcp.yaml:/etc/it/node-mcp.yaml:ro
+    - ./generated/node-netns.yaml:/etc/it/node-netns.yaml:ro
     # The capture config the routes follow, written by run.sh; none at start, so every route streams.
     - ./generated/capture:/run/sandbox-gateway-capture:ro
     - envoy-admin:/run/sandbox-gateway
@@ -137,8 +139,9 @@ services:
     cgroup: host
     network_mode: none
     # Each filled client takes 32768 conns entries; 16 fill the map, so a seventeenth needs a bigger max_entries in origdst.bpf.c.
+    # The netns job fills its own pods instead (ORIGDST_FILL).
     command: ["--pin", "/sys/fs/bpf/${IT_PROJECT:-sandbox-gateway-it}",
-              "--fill", "172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25,172.30.0.41=172.30.0.30:8443,172.30.0.42=172.30.0.30:9443,fd30::21=[fd30::30]:443,fd30::22=[fd30::30]:8080,fd30::26=[fd30::31]:6379,fd30::27=[fd30::10]:18443"]
+              "--fill", "${ORIGDST_FILL:-172.30.0.21=172.30.0.30:443,172.30.0.22=172.30.0.30:8080,172.30.0.25=172.30.0.31:25,172.30.0.26=172.30.0.31:6379,172.30.0.27=172.30.0.31:6379,172.30.0.28=172.30.0.31:25,172.30.0.41=172.30.0.30:8443,172.30.0.42=172.30.0.30:9443,fd30::21=[fd30::30]:443,fd30::22=[fd30::30]:8080,fd30::26=[fd30::31]:6379,fd30::27=[fd30::10]:18443}"]
     volumes:
     - /sys/fs/cgroup:/sys/fs/cgroup
     - /sys/fs/bpf:/sys/fs/bpf
@@ -164,6 +167,8 @@ services:
     # A short drain, so run.sh sees a replaced chain cut its streams.
     command: ["sh", "/etc/envoy/run-envoy.sh", "--log-level", "info", "--drain-time-s", "2", "--drain-strategy", "immediate"]
     mem_limit: 1g
+    # The image's Envoy carries CAP_SYS_ADMIN as a file capability; the kernel refuses to exec it without this.
+    cap_add: [SYS_ADMIN]
     environment:
       ENVOY_MAX_HEAP_BYTES: ${ENVOY_MAX_HEAP_BYTES:-}
     networks:
@@ -176,6 +181,32 @@ services:
     - ./generated/envoy.yaml:/etc/envoy/envoy.yaml:ro
     - ../../deploy/envoy/run-envoy.sh:/etc/envoy/run-envoy.sh:ro
     # orig_dst_tls trusts /etc/ssl/certs/ca-certificates.crt: here, the mock's CA only.
+    - upstream-certs:/etc/ssl/certs:ro
+
+  # The netns job's Envoy (run.sh with NETNS=1): the same image plus iproute2 and netnsecho
+  # (test/netns), built by run.sh. Privileged only to set up the pods' namespaces;
+  # test/netns/setup.sh then runs Envoy as uid 101 with only CAP_SYS_ADMIN.
+  envoy-netns:
+    image: sandbox-gateway/envoy-netns:${IT_TAG:-it}
+    profiles: [netns]
+    privileged: true
+    user: "0:0"
+    depends_on:
+      node-controller: { condition: service_started }
+      processor: { condition: service_started }
+      origdst: { condition: service_started }
+      admin-dir: { condition: service_completed_successfully }
+      upstream-cert: { condition: service_completed_successfully }
+    entrypoint: ["sh", "/etc/netns/setup.sh"]
+    command: ["--log-level", "info", "--component-log-level", "upstream:debug,connection:debug"]
+    mem_limit: 1g
+    volumes:
+    - run-gateway:/run/kubescape-sandbox
+    - envoy-admin:/run/sandbox-gateway
+    - certs:/certs:ro
+    - ./generated/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    - ../../deploy/envoy/run-envoy.sh:/etc/envoy/run-envoy.sh:ro
+    # orig_dst_tls_netns trusts the mock's CA, and netnsecho serves the mock's leaf (mock-internal).
     - upstream-certs:/etc/ssl/certs:ro
 
   # Envoy creates its admin socket in a directory only the gateway's containers share. A
