@@ -96,9 +96,9 @@ func TestEachFailureLandsInItsBucket(t *testing.T) {
 		{"control: a minted name's failed handshake", with(conn("api.svc.example.com"), func(e *accesslog.Entry) { e.DownstreamFailure = "TLS_error:x"; e.Protocol = 0 }), v1alpha1.GatewayFailureHandshake, "api.svc.example.com"},
 		{"no SNI chain: the destination is the host", with(conn("ip-172-30-0-30-p443.nosni.invalid"), func(e *accesslog.Entry) {
 			e.Chain = "nosni-ip-172-30-0-30-p443"
-			e.DownstreamFailure = unknownCA
+			e.DownstreamFailure = unknownCA; e.Protocol = 0
 		}), v1alpha1.GatewayFailureHandshake, "172.30.0.30:443"},
-		{"no SNI with the stock inspectors", with(conn(""), func(e *accesslog.Entry) { e.DownstreamFailure = unknownCA }), v1alpha1.GatewayFailureHandshake, "172.30.0.30:443"},
+		{"no SNI with the stock inspectors", with(conn(""), func(e *accesslog.Entry) { e.DownstreamFailure = unknownCA; e.Protocol = 0 }), v1alpha1.GatewayFailureHandshake, "172.30.0.30:443"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -150,7 +150,7 @@ func TestAFailureFromNoKnownPodIsDroppedAndCounted(t *testing.T) {
 	a, _ := newAgg(t, Config{})
 	a.Observe(with(conn("api.example.com"), func(e *accesslog.Entry) {
 		e.Source = netip.MustParseAddrPort("10.9.9.9:1")
-		e.DownstreamFailure = unknownCA
+		e.DownstreamFailure = unknownCA; e.Protocol = 0
 	}))
 	if r := a.Report(); len(r.Failures) != 0 || r.Dropped != 1 || a.Snapshot().Unattributed != 1 {
 		t.Fatalf("report %+v, stats %+v", r, a.Snapshot())
@@ -158,7 +158,7 @@ func TestAFailureFromNoKnownPodIsDroppedAndCounted(t *testing.T) {
 	// An IPv6 address of a known pod is that pod.
 	a.Observe(with(conn("api.example.com"), func(e *accesslog.Entry) {
 		e.Source = netip.MustParseAddrPort("[fd30::21]:1")
-		e.DownstreamFailure = unknownCA
+		e.DownstreamFailure = unknownCA; e.Protocol = 0
 	}))
 	if r := a.Report(); len(r.Failures) != 1 || r.Failures[0].Pod != "it-pod" {
 		t.Fatalf("report %+v", r)
@@ -166,7 +166,7 @@ func TestAFailureFromNoKnownPodIsDroppedAndCounted(t *testing.T) {
 }
 
 func failed(i int) accesslog.Entry {
-	return with(conn(fmt.Sprintf("h%d.example.com", i)), func(e *accesslog.Entry) { e.DownstreamFailure = unknownCA })
+	return with(conn(fmt.Sprintf("h%d.example.com", i)), func(e *accesslog.Entry) { e.DownstreamFailure = unknownCA; e.Protocol = 0 })
 }
 
 // Past a cap the weakest pair goes: the lowest count, then the oldest. Its count is dropped and counted.
@@ -268,7 +268,7 @@ func TestTheReportIsBoundedForTheStatusSchema(t *testing.T) {
 	for i := range 200 {
 		a.Observe(failed(i))
 	}
-	long := with(conn(fmt.Sprintf("%0254d.example.com", 0)), func(e *accesslog.Entry) { e.DownstreamFailure = unknownCA })
+	long := with(conn(fmt.Sprintf("%0254d.example.com", 0)), func(e *accesslog.Entry) { e.DownstreamFailure = unknownCA; e.Protocol = 0 })
 	a.Observe(long)
 	r := a.Report()
 	if len(r.Failures) != v1alpha1.MaxGatewayFailures {
@@ -278,5 +278,67 @@ func TestTheReportIsBoundedForTheStatusSchema(t *testing.T) {
 		if len(f.Host) > 253 {
 			t.Fatalf("host of %d characters", len(f.Host))
 		}
+	}
+}
+
+// A decrypted connection that served requests and ended in a reset carries a TLS reason too; it is no handshake failure.
+func TestAResetAfterRequestsIsNotAHandshakeFailure(t *testing.T) {
+	a, _ := newAgg(t, Config{})
+	a.Observe(failed(1))
+	reset := with(conn("stream.example.com"), func(e *accesslog.Entry) {
+		e.DownstreamFailure = "TLS_error:|33554536:system library:OPENSSL_internal:Connection reset by peer:TLS_error_end"
+	})
+	a.Observe(reset)
+	a.Observe(reset)
+	r := a.Report()
+	if len(r.Failures) != 1 || r.Failures[0].Host != "h1.example.com" {
+		t.Fatalf("report %+v", r.Failures)
+	}
+	if last := a.Snapshot().LastHandshakeFailure; last != unknownCA {
+		t.Fatalf("last handshake failure overwritten: %q", last)
+	}
+}
+
+// Closes seen once wait apart: idle pre-connects never push a real failure out of the report.
+func TestSinglesTakeNoReportSlot(t *testing.T) {
+	a, _ := newAgg(t, Config{PerPod: 4, SeenOnce: 8})
+	a.Observe(failed(1))
+	for i := range 40 {
+		a.Observe(with(conn(fmt.Sprintf("pre%d.example.com", i)), func(e *accesslog.Entry) { e.Protocol = 0 }))
+	}
+	r := a.Report()
+	if len(r.Failures) != 1 || r.Failures[0].Host != "h1.example.com" || r.Dropped != 0 {
+		t.Fatalf("report %+v", r)
+	}
+	if s := a.Snapshot(); s.Kept != 1 || s.Waiting != 8 || s.Evicted != 0 {
+		t.Fatalf("stats %+v", s)
+	}
+	// The newest waiting single repeats and is shown, first seen at its first close.
+	last := with(conn("pre39.example.com"), func(e *accesslog.Entry) { e.Protocol = 0 })
+	a.Observe(last)
+	r = a.Report()
+	if len(r.Failures) != 2 || r.Failures[0].Host != "pre39.example.com" || r.Failures[0].Count != 2 {
+		t.Fatalf("after a repeat: %+v", r.Failures)
+	}
+	// The oldest single was pushed out of the waiting set, so its repeat starts over.
+	a.Observe(with(conn("pre0.example.com"), func(e *accesslog.Entry) { e.Protocol = 0 }))
+	if r := a.Report(); len(r.Failures) != 2 {
+		t.Fatalf("an evicted single counted on its repeat: %+v", r.Failures)
+	}
+}
+
+// A pod that left the node takes its pairs, and its waiting closes, with it.
+func TestPairsOfPodsThatLeftAreForgotten(t *testing.T) {
+	a, _ := newAgg(t, Config{})
+	a.Observe(failed(1))
+	a.Observe(with(failed(2), func(e *accesslog.Entry) { e.Source = netip.MustParseAddrPort("172.30.0.22:1") }))
+	a.Observe(with(conn("pre.example.com"), func(e *accesslog.Entry) { e.Protocol = 0 }))
+	a.SetPods([]nodeview.Pod{{Namespace: "it", Name: "other-pod", Addrs: []netip.Addr{netip.MustParseAddr("172.30.0.22")}}})
+	r := a.Report()
+	if len(r.Failures) != 1 || r.Failures[0].Pod != "other-pod" {
+		t.Fatalf("report %+v", r.Failures)
+	}
+	if s := a.Snapshot(); s.Gone != 1 || s.Kept != 1 || s.Waiting != 0 {
+		t.Fatalf("stats %+v", s)
 	}
 }

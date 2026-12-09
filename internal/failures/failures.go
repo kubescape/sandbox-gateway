@@ -23,6 +23,8 @@ import (
 const (
 	DefaultPerPod = 16
 	DefaultTTL    = time.Hour
+	// DefaultSeenOnce bounds the connections closed once without a request that wait for a repeat.
+	DefaultSeenOnce = 256
 )
 
 // Refusals tells the names the minter never mints, whatever the cap and rate.
@@ -38,6 +40,8 @@ type Config struct {
 	PerNode int
 	// TTL forgets a pair not seen for this long. Default DefaultTTL.
 	TTL time.Duration
+	// SeenOnce bounds the closes without a request kept apart until they repeat. Default DefaultSeenOnce.
+	SeenOnce int
 	// Refusals, when set, turns a handshake for a refused name into RefusedName.
 	Refusals Refusals
 	Now      func() time.Time
@@ -62,13 +66,15 @@ type Stats struct {
 	Failures int64 `json:"failures"`
 	// Unattributed counts failures whose source is no pod the node knows.
 	Unattributed int64 `json:"unattributed"`
-	// Evicted counts pairs pushed out by a cap; Expired those forgotten after TTL.
+	// Evicted counts pairs pushed out by a cap; Expired those forgotten after TTL; Gone those of pods no longer on the node.
 	Evicted int64 `json:"evicted"`
 	Expired int64 `json:"expired"`
+	Gone    int64 `json:"gone"`
 	// Dropped counts failures the report leaves out: evicted pairs' counts and unattributed ones.
 	Dropped int64 `json:"dropped"`
-	// Kept is the number of pairs held now.
-	Kept int `json:"kept"`
+	// Kept is the number of pairs held now; Waiting the closes without a request seen once.
+	Kept    int `json:"kept"`
+	Waiting int `json:"waiting"`
 	// LastHandshakeFailure is the last failed handshake's reason, such as an alert from the client.
 	LastHandshakeFailure string `json:"lastHandshakeFailure,omitempty"`
 }
@@ -81,6 +87,8 @@ type Aggregator struct {
 	addrs  map[netip.Addr]pod
 	counts map[key]*count
 	perPod map[pod]int
+	// once holds a close without a request until it repeats, apart from counts so it takes no report slot.
+	once map[key]time.Time
 	stats  Stats
 }
 
@@ -96,23 +104,39 @@ func New(cfg Config) *Aggregator {
 	if cfg.TTL <= 0 {
 		cfg.TTL = DefaultTTL
 	}
+	if cfg.SeenOnce <= 0 {
+		cfg.SeenOnce = DefaultSeenOnce
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Aggregator{cfg: cfg, addrs: map[netip.Addr]pod{}, counts: map[key]*count{}, perPod: map[pod]int{}}
+	return &Aggregator{cfg: cfg, addrs: map[netip.Addr]pod{}, counts: map[key]*count{}, perPod: map[pod]int{}, once: map[key]time.Time{}}
 }
 
-// SetPods replaces the pods the sources are matched against.
+// SetPods replaces the pods the sources are matched against, and forgets the pairs of pods that left.
 func (a *Aggregator) SetPods(pods []nodeview.Pod) {
 	addrs := make(map[netip.Addr]pod, len(pods))
+	present := make(map[pod]bool, len(pods))
 	for _, p := range pods {
+		present[pod{p.Namespace, p.Name}] = true
 		for _, ip := range p.Addrs {
 			addrs[ip.Unmap()] = pod{p.Namespace, p.Name}
 		}
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.addrs = addrs
-	a.mu.Unlock()
+	for k := range a.counts {
+		if !present[k.pod] {
+			a.removeLocked(k)
+			a.stats.Gone++
+		}
+	}
+	for k := range a.once {
+		if !present[k.pod] {
+			delete(a.once, k)
+		}
+	}
 }
 
 // Observe counts e if it is a failure.
@@ -149,13 +173,42 @@ func (a *Aggregator) Observe(e accesslog.Entry) {
 		return
 	}
 	a.expireLocked(now)
+	first := now
+	if kind == v1alpha1.GatewayFailureClosedWithoutRequest {
+		at, seen := a.once[k]
+		if !seen {
+			a.waitLocked(k, now)
+			return
+		}
+		delete(a.once, k)
+		first = at
+	}
 	if a.perPod[p] >= a.cfg.PerPod {
 		a.evictLocked(func(o key) bool { return o.pod == p })
 	} else if len(a.counts) >= a.cfg.PerNode {
 		a.evictLocked(func(key) bool { return true })
 	}
-	a.counts[k] = &count{n: 1, first: now, last: now}
+	n := int64(1)
+	if kind == v1alpha1.GatewayFailureClosedWithoutRequest {
+		n = 2
+	}
+	a.counts[k] = &count{n: n, first: first, last: now}
 	a.perPod[p]++
+}
+
+// waitLocked keeps a first close without a request until it repeats; at the cap the oldest waiting one goes.
+func (a *Aggregator) waitLocked(k key, now time.Time) {
+	if len(a.once) >= a.cfg.SeenOnce {
+		var oldest key
+		var at time.Time
+		for o, t := range a.once {
+			if at.IsZero() || t.Before(at) {
+				oldest, at = o, t
+			}
+		}
+		delete(a.once, oldest)
+	}
+	a.once[k] = now
 }
 
 // classify names the failure an entry is, if any.
@@ -168,11 +221,12 @@ func (a *Aggregator) classify(e accesslog.Entry) (v1alpha1.GatewayFailureKind, b
 		switch {
 		case e.ServerName != "" && a.cfg.Refusals != nil && a.cfg.Refusals.Refuses(e.ServerName):
 			return v1alpha1.GatewayFailureRefusedName, true
-		case e.DownstreamFailure != "":
+		// Envoy keeps a TLS reason on every close, so a reset after requests has one too: only a connection that never spoke HTTP failed its handshake.
+		case e.DownstreamFailure != "" && e.Protocol == datav3.HTTPAccessLogEntry_PROTOCOL_UNSPECIFIED:
 			return v1alpha1.GatewayFailureHandshake, true
 		case e.Flags.GetDownstreamProtocolError():
 			return v1alpha1.GatewayFailureNotHTTP, true
-		case e.Protocol == datav3.HTTPAccessLogEntry_PROTOCOL_UNSPECIFIED:
+		case e.DownstreamFailure == "" && e.Protocol == datav3.HTTPAccessLogEntry_PROTOCOL_UNSPECIFIED:
 			return v1alpha1.GatewayFailureClosedWithoutRequest, true
 		}
 	case xds.HTTPLog:
@@ -224,6 +278,11 @@ func (a *Aggregator) expireLocked(now time.Time) {
 			a.stats.Expired++
 		}
 	}
+	for k, at := range a.once {
+		if now.Sub(at) >= a.cfg.TTL {
+			delete(a.once, k)
+		}
+	}
 }
 
 func (a *Aggregator) removeLocked(k key) {
@@ -239,16 +298,13 @@ type Report struct {
 	Dropped  int64                     `json:"dropped"`
 }
 
-// Report returns the pairs held, the highest counts first. A connection closed without a request shows only once it repeated.
+// Report returns the pairs held, the highest counts first.
 func (a *Aggregator) Report() Report {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.expireLocked(a.cfg.Now())
 	r := Report{Dropped: a.stats.Dropped}
 	for k, c := range a.counts {
-		if k.kind == v1alpha1.GatewayFailureClosedWithoutRequest && c.n < 2 {
-			continue
-		}
 		r.Failures = append(r.Failures, v1alpha1.GatewayFailure{
 			Namespace: k.pod.namespace, Pod: k.pod.name, Host: k.host, Kind: k.kind, Count: c.n,
 			FirstSeen: metav1.NewTime(c.first.UTC().Truncate(time.Second)), LastSeen: metav1.NewTime(c.last.UTC().Truncate(time.Second)),
@@ -266,6 +322,6 @@ func (a *Aggregator) Snapshot() Stats {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.stats
-	s.Kept = len(a.counts)
+	s.Kept, s.Waiting = len(a.counts), len(a.once)
 	return s
 }

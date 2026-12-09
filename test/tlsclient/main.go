@@ -20,6 +20,7 @@ func main() {
 	caPath := flag.String("ca", "/certs/ca.crt", "the only CA to trust (PEM); none trusts nothing, as a client pinning another CA")
 	closeNow := flag.Bool("close", false, "close each connection right after the handshake, sending nothing")
 	send := flag.String("send", "", "send these bytes after the handshake (\\r\\n escapes allowed) and print the first line back")
+	reset := flag.Bool("reset", false, "after the first line back, close with a TCP reset, as a client cancelling a stream does")
 	count := flag.Int("count", 1, "connections, one after another")
 	timeout := flag.Duration("timeout", 5*time.Second, "bound on each connection")
 	flag.Parse()
@@ -40,12 +41,12 @@ func main() {
 		payload = "GET / HTTP/1.1\r\nHost: " + *host + "\r\nConnection: close\r\n\r\n"
 	}
 	for range *count {
-		fmt.Println(once(*addr, *host, roots, payload, *timeout))
+		fmt.Println(once(*addr, *host, roots, payload, *timeout, *reset))
 	}
 }
 
 // once is one connection's outcome: handshake_failed, closed, response <first line> or error.
-func once(addr, host string, roots *x509.CertPool, payload string, timeout time.Duration) string {
+func once(addr, host string, roots *x509.CertPool, payload string, timeout time.Duration, reset bool) string {
 	d := &net.Dialer{Timeout: timeout}
 	raw, err := d.Dial("tcp", addr)
 	if err != nil {
@@ -67,6 +68,13 @@ func once(addr, host string, roots *x509.CertPool, payload string, timeout time.
 	line, err := bufio.NewReader(c).ReadString('\n')
 	if line == "" && err != nil {
 		return "error " + err.Error()
+	}
+	if reset {
+		if tc, ok := raw.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		_ = raw.Close()
+		return "reset after " + strings.TrimSpace(line)
 	}
 	return "response " + strings.TrimSpace(line)
 }

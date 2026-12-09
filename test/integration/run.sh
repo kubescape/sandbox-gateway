@@ -1418,6 +1418,16 @@ echo "http: $out"
 echo "$out" | grep -q '^response HTTP/1.1 '
 no_failure "http-$n.example.com"
 
+# A client that cancels a stream mid-response resets a connection that spoke HTTP; Envoy keeps a TLS reason
+# for that close, and it is no handshake failure. The pinned client's reason stays the last one.
+body='{"model":"slow","stream":true,"max_tokens":8,"messages":[]}'
+out=$(tlsc client --host "abort-$n.example.com" --reset \
+  --send "POST /v1/messages HTTP/1.1\r\nHost: abort-$n.example.com\r\nContent-Type: application/json\r\nContent-Length: ${#body}\r\n\r\n$body")
+echo "abort: $out"
+echo "$out" | grep -q '^reset after HTTP/1.1 200'
+no_failure "abort-$n.example.com"
+ncstats | grep -Eo '"lastHandshakeFailure":"[^"]*"' | grep -q 'UNKNOWN_CA'
+
 # A handshake closed with nothing sent counts only once it repeats for that pod and host. Each entry touches its name.
 touched=$(ncstats | grep -Eo '"access_log":\{[^}]*\}' | grep -Eo '"touched":[0-9]+' | grep -Eo '[0-9]+$')
 tlsc client --host "closed-$n.example.com" --close | grep -q '^closed$'

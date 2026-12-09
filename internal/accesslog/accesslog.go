@@ -23,7 +23,7 @@ const ChainTag = "chain"
 // MaxMessageBytes bounds one message from Envoy; Envoy flushes at 16 KiB.
 const MaxMessageBytes = 1 << 20
 
-// MaxStreams bounds the streams open at once; Envoy opens one per worker and logger.
+// MaxStreams bounds the streams open at once on one connection; each Envoy worker logs over its own, one stream per logger.
 const MaxStreams = 1024
 
 // Entry is what the gateway reads from one access log entry.
