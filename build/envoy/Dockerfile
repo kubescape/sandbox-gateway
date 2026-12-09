@@ -43,8 +43,9 @@ COPY --from=builder /out/ /usr/local/lib/envoy/modules/
 # SYS_ADMIN to ambient and exec /usr/local/bin/envoy, the only program it runs, for upstream
 # connections in a pod's network namespace (-netns-upstream) as a non-root user. envoy must
 # exist and have no file capabilities.
-COPY --from=launcher --chmod=0755 /out/envoy-netns-launch /usr/local/bin/envoy-netns-launch
-RUN apt-get update \
+RUN --mount=type=bind,from=launcher,source=/out/envoy-netns-launch,target=/tmp/envoy-netns-launch \
+    install -m 0755 /tmp/envoy-netns-launch /usr/local/bin/envoy-netns-launch \
+    && apt-get update \
     && apt-get install -y --no-install-recommends libcap2-bin \
     && setcap cap_sys_admin=p /usr/local/bin/envoy-netns-launch \
     && getcap /usr/local/bin/envoy-netns-launch | grep -q 'cap_sys_admin=p$' \

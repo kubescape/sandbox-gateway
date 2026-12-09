@@ -6,6 +6,7 @@ on:
     paths:
       - 'modules/**'
       - 'build/envoy/**'
+      - 'cmd/envoy-netns-launch/**'
       - '.github/workflows/modules.yaml'
   push:
     branches:
@@ -13,6 +14,7 @@ on:
     paths:
       - 'modules/**'
       - 'build/envoy/**'
+      - 'cmd/envoy-netns-launch/**'
       - '.github/workflows/modules.yaml'
   schedule:
     - cron: '23 2 * * *'
