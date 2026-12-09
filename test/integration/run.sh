@@ -290,7 +290,24 @@ if [ "${NETNS:-}" = 1 ]; then
   grep -Eq '^Name:[[:space:]]+envoy$' generated/netns-envoy-status.txt
   grep -Eq '^Uid:[[:space:]]+101[[:space:]]' generated/netns-envoy-status.txt
   grep -Eq '^CapEff:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
+  grep -Eq '^CapPrm:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
   grep -Eq '^CapAmb:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
+
+  # as101 CMD...: CMD as uid 101 with only CAP_SYS_ADMIN in its bounding set, as kubectl exec into the gateway's Envoy gets.
+  as101() { "${COMPOSE[@]}" exec -T envoy-netns setpriv --reuid=101 --regid=101 --clear-groups --inh-caps=-all --bounding-set=-all,+sys_admin -- "$@"; }
+  echo "--- the launcher runs only envoy: as uid 101, no other program gets CAP_SYS_ADMIN"
+  as101 envoy-netns-launch -- --version | tee generated/netns-launch-version.txt
+  grep -Eq 'envoy +version:' generated/netns-launch-version.txt || fail "the launcher did not start envoy"
+  for cmd in "envoy-netns-launch -- sh -c id" "envoy-netns-launch sh -c id" "envoy-netns-launch /bin/sh -c id" \
+    "envoy-netns-launch --inh-caps +sys_admin --ambient-caps +sys_admin -- sh -c id" \
+    "setpriv --inh-caps +sys_admin --ambient-caps +sys_admin -- sh -c id"; do
+    # shellcheck disable=SC2086 # cmd is a command line
+    if as101 $cmd >generated/netns-abuse.txt 2>&1 || grep -q 'uid=' generated/netns-abuse.txt; then
+      cat generated/netns-abuse.txt
+      fail "as uid 101, '$cmd' ran a program"
+    fi
+    echo "refused '$cmd': $(grep -v '^$' generated/netns-abuse.txt | tail -1)"
+  done
 
   echo "--- positive control: a connection from the node's namespace shows the node's address"
   "${COMPOSE[@]}" exec -T envoy-netns netnsecho client -proto l4 -addr 10.99.0.1:8443 -want 10.99.0.1
@@ -357,7 +374,7 @@ done
 "${COMPOSE[@]}" logs --no-color --no-log-prefix origdst | tail -3
 "${COMPOSE[@]}" logs --no-color origdst | grep -q 'attached: SO_ORIGINAL_DST'
 
-echo "--- Envoy runs without CAP_SYS_ADMIN and no ambient capability: the launcher is unused"
+echo "--- Envoy runs with no capability, effective or ambient: the launcher is unused"
 for _ in $(seq 1 30); do
   "${COMPOSE[@]}" exec -T envoy grep -E '^(Name|CapEff|CapAmb):' /proc/1/status > generated/envoy-status.txt 2>/dev/null \
     && grep -Eq '^Name:[[:space:]]+envoy$' generated/envoy-status.txt && break
@@ -365,8 +382,7 @@ for _ in $(seq 1 30); do
 done
 cat generated/envoy-status.txt
 grep -Eq '^Name:[[:space:]]+envoy$' generated/envoy-status.txt
-caps=$(awk '/^CapEff:/ {print $2}' generated/envoy-status.txt)
-[ $((0x$caps & 0x200000)) = 0 ]
+grep -Eq '^CapEff:[[:space:]]+0000000000000000$' generated/envoy-status.txt
 grep -Eq '^CapAmb:[[:space:]]+0000000000000000$' generated/envoy-status.txt
 
 # Helpers for the checks below. Each prints httpget's result line: "<status> <body>".
