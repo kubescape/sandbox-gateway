@@ -163,17 +163,17 @@ func (a *Authority) mint(name string, now time.Time) (Leaf, error) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: name},
 		NotBefore:    now.Add(-5 * time.Minute),
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	// Clients check an IP literal against an IP SAN, never a DNS one; a no-SNI name stands for its destination's IP.
+	// An IP leaf has no CN: OpenSSL checks a hostname-like CN against DNS constraints when there is no DNS SAN.
 	if dns, ip := subject(name); ip != nil {
 		tmpl.IPAddresses = []net.IP{ip}
 	} else {
-		tmpl.DNSNames = []string{dns}
+		tmpl.Subject, tmpl.DNSNames = pkix.Name{CommonName: dns}, []string{dns}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, a.inter, key.Public(), a.key)
 	if err != nil {

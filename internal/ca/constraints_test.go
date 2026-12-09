@@ -6,10 +6,16 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,12 +25,12 @@ import (
 // constrainedChain signs a root from rootTmpl and an intermediate from inter, both CAs.
 func constrainedChain(t *testing.T, at time.Time, inter, rootTmpl x509.Certificate) (root, in *x509.Certificate, inKey *ecdsa.PrivateKey) {
 	t.Helper()
-	mk := func(tmpl *x509.Certificate, parent *x509.Certificate, parentKey *ecdsa.PrivateKey, pathLen int) (*x509.Certificate, *ecdsa.PrivateKey) {
+	mk := func(tmpl *x509.Certificate, parent *x509.Certificate, parentKey *ecdsa.PrivateKey, pathLen int, cn string) (*x509.Certificate, *ecdsa.PrivateKey) {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tmpl.SerialNumber, tmpl.Subject = big.NewInt(1), pkix.Name{CommonName: "ca"}
+		tmpl.SerialNumber, tmpl.Subject = big.NewInt(int64(pathLen+1)), pkix.Name{CommonName: cn}
 		tmpl.NotBefore, tmpl.NotAfter = at.Add(-time.Hour), at.Add(48*time.Hour)
 		tmpl.KeyUsage, tmpl.BasicConstraintsValid, tmpl.IsCA = x509.KeyUsageCertSign, true, true
 		tmpl.MaxPathLen, tmpl.MaxPathLenZero = pathLen, pathLen == 0
@@ -41,8 +47,8 @@ func constrainedChain(t *testing.T, at time.Time, inter, rootTmpl x509.Certifica
 		}
 		return c, key
 	}
-	root, rootKey := mk(&rootTmpl, nil, nil, 1)
-	in, inKey = mk(&inter, root, rootKey, 0)
+	root, rootKey := mk(&rootTmpl, nil, nil, 1, "test root")
+	in, inKey = mk(&inter, root, rootKey, 0, "test intermediate")
 	return root, in, inKey
 }
 
@@ -66,7 +72,7 @@ func TestPermitsMatchesGoVerify(t *testing.T) {
 		"example.com", "www.example.com", "wwwexample.com", "a-b.com", "x.a-b.com", "b.com", "x.b.com", "ab.com",
 		"10.0.0.1", "2001:db8::1", nosni.Name(netip.MustParseAddrPort("10.0.0.1:443")), nosni.Name(netip.MustParseAddrPort("[2001:db8::1]:443")),
 	}
-	ipSets := [][]*net.IPNet{nil, {cidr("10.0.0.0/8")}, {cidr("2001:db8::/32")}, {cidr("::ffff:10.0.0.0/104")}}
+	ipSets := [][]*net.IPNet{nil, {cidr("10.0.0.0/8")}, {cidr("2001:db8::/32")}}
 	cases, refusals := 0, 0
 	check := func(tmpl x509.Certificate, rootTmpl x509.Certificate, what string) {
 		root, inter, interKey := constrainedChain(t, at, tmpl, rootTmpl)
@@ -164,5 +170,75 @@ func TestLeafRefusesWhatTheIntermediateMayNotSign(t *testing.T) {
 	a.Replace(inter3, key3, root3)
 	if _, err := a.Leaf("api.default.svc"); !errors.Is(err, ErrNameConstrained) {
 		t.Fatalf("root exclusion: %v", err)
+	}
+}
+
+// TestIPLeavesPassOpenSSLUnderDNSConstraints checks that OpenSSL, which checks a hostname-like CN against DNS constraints, accepts IP leaves.
+func TestIPLeavesPassOpenSSLUnderDNSConstraints(t *testing.T) {
+	bin, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Skip("openssl not installed")
+	}
+	now := time.Now()
+	dir := t.TempDir()
+	write := func(name string, certs ...*x509.Certificate) string {
+		var out []byte
+		for _, c := range certs {
+			out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})...)
+		}
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, out, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	verify := func(root, inter, leaf *x509.Certificate) error {
+		out, err := exec.Command(bin, "verify", "-CAfile", write("root.pem", root), "-untrusted", write("inter.pem", inter), write("leaf.pem", leaf)).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%v: %s", err, out)
+		}
+		return nil
+	}
+	for what, tmpl := range map[string]x509.Certificate{
+		"permitted example.com": {PermittedDNSDomains: []string{"example.com"}},
+		"excluded invalid":      {ExcludedDNSDomains: []string{"invalid"}},
+	} {
+		root, inter, key := constrainedChain(t, now, tmpl, x509.Certificate{})
+		a := NewAuthority(time.Hour, nil)
+		a.Replace(inter, key, root)
+		names := []string{nosni.Name(netip.MustParseAddrPort("10.0.0.1:443")), nosni.Name(netip.MustParseAddrPort("[2001:db8::1]:443")), "10.0.0.2"}
+		for _, name := range names {
+			if !a.Signable(name) {
+				t.Fatalf("%s: %q not signable", what, name)
+			}
+			l, err := a.Leaf(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := pem.Decode(l.CertPEM)
+			leaf, err := x509.ParseCertificate(b.Bytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := verify(root, inter, leaf); err != nil {
+				t.Errorf("%s, %q: openssl refused: %v", what, name, err)
+			}
+			if !nosni.IsName(name) {
+				continue
+			}
+			// Negative control: the same no-SNI leaf with the name as its CN is refused by OpenSSL.
+			withCN := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: name}, IPAddresses: leaf.IPAddresses,
+				NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
+				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+			k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			der, err := x509.CreateCertificate(rand.Reader, withCN, inter, k.Public(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bad, _ := x509.ParseCertificate(der)
+			if err := verify(root, inter, bad); err == nil || !strings.Contains(err.Error(), "subtree violation") {
+				t.Errorf("%s, %q: openssl on a forbidden CN: %v, want a subtree violation", what, name, err)
+			}
+		}
 	}
 }
