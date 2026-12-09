@@ -112,10 +112,11 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: sandbox-gateway-envoy:ci
+      # Without SYS_ADMIN: envoy has no file capability, and the launcher only a permitted one, so both exec.
       - name: Envoy starts and sees the module directory
         run: |
           docker run --rm --entrypoint sh sandbox-gateway-envoy:ci -c \
-            'envoy --version && test -d "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH" && ls -l "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH"'
+            'envoy --version && test -d "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH" && ls -l "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH" && envoy-netns-launch --version'
       # Loads the module into a listener the way the node controller configures it, and checks
       # that the shipped module has no panic trigger.
       - name: Envoy loads the sniff and late_bytes filters

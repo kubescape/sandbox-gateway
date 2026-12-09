@@ -26,3 +26,17 @@ FROM envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d4
 
 ENV ENVOY_DYNAMIC_MODULES_SEARCH_PATH=/usr/local/lib/envoy/modules
 COPY --from=builder /out/ /usr/local/lib/envoy/modules/
+
+# envoy-netns-launch: a copy of util-linux's setpriv with CAP_SYS_ADMIN permitted (no effective
+# bit, so it execs in any container). With SANDBOX_GATEWAY_NETNS_UPSTREAM=true, run-envoy.sh has it
+# raise SYS_ADMIN to ambient and exec envoy, which then opens upstream connections in a pod's
+# network namespace (-netns-upstream) as a non-root user. envoy itself has no file capabilities.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libcap2-bin \
+    && cp /usr/bin/setpriv /usr/local/bin/envoy-netns-launch \
+    && setcap cap_sys_admin=p /usr/local/bin/envoy-netns-launch \
+    && getcap /usr/local/bin/envoy-netns-launch | grep -q 'cap_sys_admin=p$' \
+    && test -z "$(getcap /usr/local/bin/envoy)" \
+    && apt-get purge -y libcap2-bin \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
