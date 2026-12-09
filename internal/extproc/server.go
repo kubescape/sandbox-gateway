@@ -241,14 +241,15 @@ type Record struct {
 	// StopReason is how the provider said the response ended, in its own
 	// terms: the Anthropic stop_reason, the OpenAI chat finish_reason, or the
 	// OpenAI Responses status ("completed", "incomplete", "failed").
-	StopReason        string   `json:"stop_reason,omitempty"`
-	FirstChunkAfterMs float64  `json:"first_chunk_after_ms,omitempty"` // request EOS to first response chunk, as seen here
-	ChunkProcMaxUs    int64    `json:"chunk_proc_max_us"`
-	ChunkProcAvgUs    int64    `json:"chunk_proc_avg_us"`
-	EarlyEOS          bool     `json:"early_eos,omitempty"`
-	WatchdogFired     bool     `json:"watchdog_fired,omitempty"`
-	WebSocket         *WSStats `json:"websocket,omitempty"`
-	ObservabilityMode bool     `json:"observability_mode,omitempty"`
+	StopReason        string     `json:"stop_reason,omitempty"`
+	FirstChunkAfterMs float64    `json:"first_chunk_after_ms,omitempty"` // request EOS to first response chunk, as seen here
+	ChunkProcMaxUs    int64      `json:"chunk_proc_max_us"`
+	ChunkProcAvgUs    int64      `json:"chunk_proc_avg_us"`
+	EarlyEOS          bool       `json:"early_eos,omitempty"`
+	WatchdogFired     bool       `json:"watchdog_fired,omitempty"`
+	WebSocket         *WSStats   `json:"websocket,omitempty"`
+	MCP               *MCPRecord `json:"mcp,omitempty"`
+	ObservabilityMode bool       `json:"observability_mode,omitempty"`
 	// HeadersOnly: the route sends no body, so the request is decided at its headers.
 	HeadersOnly bool   `json:"headers_only,omitempty"`
 	Ended       string `json:"ended"` // eos | trailers | headers_only | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
@@ -369,6 +370,7 @@ type txn struct {
 	track              streamfmt.Tracker // items and stop reason of the response stream
 	eosSent            bool
 	emitted            bool
+	mcp                mcpState
 	admitted           bool   // holds a slot in the limits until the transaction ends
 	admittedPod        uint32 // the binding that slot belongs to
 
@@ -484,6 +486,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			t.rec.WatchdogFired = true
 		}
 		t.rec.Ended = how
+		t.rec.MCP = t.mcp.record()
 		if n := t.rec.ResponseChunks; n > 0 {
 			t.rec.ChunkProcAvgUs = t.procTotal.Microseconds() / int64(n)
 		}
@@ -661,6 +664,8 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if strings.EqualFold(h["upgrade"], "websocket") {
 			t.rec.WebSocket = &WSStats{}
 		}
+		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
+		t.mcp.headersSeen(t.rec.Method, t.headers)
 		// Only the first message carries it; a route Envoy runs headers-only sends NONE.
 		t.rec.HeadersOnly = req.GetProtocolConfig() != nil && req.GetProtocolConfig().GetRequestBodyMode() == extprocfilterv3.ProcessingMode_NONE
 		var sni, destination string
@@ -684,7 +689,6 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		// Only an attributed connection may cost a DNS lookup.
 		t.rec.NoSNI = nosni.IsName(sni)
 		t.rec.HostUnverified = s.hosts.hostUnverified(stream.Context(), t.rec.Authority, sni, destination)
-		t.headers = httpHeaders(v.RequestHeaders.GetHeaders())
 		if v.RequestHeaders.GetEndOfStream() {
 			t.reqEOSAt = time.Now()
 		}
@@ -750,6 +754,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if eos {
 			t.reqEOSAt = time.Now()
 		}
+		t.mcp.write(chunk)
 		if t.eval == nil || t.eval.decided {
 			return bodyResponse(chunk, eos), nil
 		}
@@ -1083,6 +1088,7 @@ func (t *txn) wsChunk(d *wsframe.Decoder, chunk []byte, in bool) {
 // trackEvent follows the items and the stop reason of the response stream, in
 // whichever of the known formats it arrives.
 func (t *txn) trackEvent(ev sse.Event) {
+	t.mcp.event(ev)
 	t.track.Event(ev)
 	if t.track.StopReason != "" {
 		t.rec.StopReason = t.track.StopReason

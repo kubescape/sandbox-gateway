@@ -57,6 +57,8 @@ type Request struct {
 	// HostUnverified: the gateway could not tie Host to the connection. Such a
 	// host never satisfies an allow or an exception; a deny still matches.
 	HostUnverified bool
+	// MCP is set for an MCP request (see MCPRequest).
+	MCP *MCPRequest
 }
 
 // Verdict is the evaluator's decision for one request.

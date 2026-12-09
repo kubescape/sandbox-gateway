@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -17,8 +18,8 @@ import (
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
-// errEncodedBody is what Classify reads from a body with a content encoding.
-var errEncodedBody = errors.New("extproc: request body has a content encoding")
+// errEncodedBody is what Classify reads from a body with a content encoding or a charset other than UTF-8.
+var errEncodedBody = errors.New("extproc: request body has a content encoding or charset")
 
 // errBodyUnsent is what Classify reads on a headers-only route, so a model rule fails closed.
 var errBodyUnsent = errors.New("extproc: the route sends no request body")
@@ -27,10 +28,28 @@ type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
-// encodedBody reports a request body sent with a content encoding.
+// encodedBody reports a body the scanners cannot read as sent: any content encoding, or a charset other than UTF-8.
 func encodedBody(h http.Header) bool {
-	ce := strings.TrimSpace(h.Get("Content-Encoding"))
-	return ce != "" && !strings.EqualFold(ce, "identity")
+	for _, v := range h.Values("Content-Encoding") {
+		for ce := range strings.SplitSeq(v, ",") {
+			if ce = strings.TrimSpace(ce); ce != "" && !strings.EqualFold(ce, "identity") {
+				return true
+			}
+		}
+	}
+	for _, v := range h.Values("Content-Type") {
+		_, params, err := mime.ParseMediaType(v)
+		if err != nil {
+			if strings.Contains(strings.ToLower(v), "charset") {
+				return true // a charset that cannot be parsed is not known to be UTF-8
+			}
+			continue
+		}
+		if cs, ok := params["charset"]; ok && !strings.EqualFold(cs, "utf-8") {
+			return true
+		}
+	}
+	return false
 }
 
 // errAborted closes the body pipe when the transaction ends before the body
@@ -161,7 +180,7 @@ func (s *Server) decide(t *txn) (blocked *extprocv3.ProcessingResponse, meta *st
 	req := plugin.Request{
 		Workload: t.workload(), Sections: t.sections, Degraded: t.rec.Degraded,
 		Host: t.rec.Authority, Method: t.rec.Method, Path: t.rec.Path,
-		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel,
+		Headers: t.headers, Model: cls.model, HasModel: cls.hasModel, MCP: t.mcp.classify(cls.hasModel, t.bodyUnsent),
 		HostUnverified: t.rec.HostUnverified,
 	}
 	ev := s.cfg.Evaluator
@@ -238,7 +257,13 @@ func (s *Server) block(t *txn, v plugin.Verdict) *extprocv3.ProcessingResponse {
 		body    []byte
 	}
 	ev, provider := s.cfg.Evaluator, t.rec.Provider
+	t.mcp.fix()
+	mcpReq := t.mcp.req // the class decide gave it; nil when Classify never returned
 	a, err := run(s.calls, t.ctx, callbackBudget, func(context.Context) answer {
+		if d, ok := ev.(plugin.MCPDenier); ok && mcpReq != nil {
+			st, h, b := d.MCPDenyResponse(*mcpReq, v)
+			return answer{st, h, b}
+		}
 		st, h, b := ev.DenyResponse(provider, v)
 		return answer{st, h, b}
 	})
