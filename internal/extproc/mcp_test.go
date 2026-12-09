@@ -1,6 +1,9 @@
 package extproc
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -315,24 +318,42 @@ func TestMCPCharset(t *testing.T) {
 	}
 }
 
-// encodedBody is shared with Classify: every Content-Encoding value counts, and so does a charset other than UTF-8.
-func TestEncodedBody(t *testing.T) {
+// classifyBody decodes one gzip or deflate coding and reads an ASCII-compatible charset while 7-bit; any other body fails to read.
+func TestClassifyBody(t *testing.T) {
+	const b, utf8Body, latin1Body = `{"model":"m"}`, `{"m":"\u00e9"}`, "{\"m\":\"\xe9\"}"
+	var gz, zl bytes.Buffer
+	gw, zw := gzip.NewWriter(&gz), zlib.NewWriter(&zl)
+	_, _ = gw.Write([]byte(b))
+	_, _ = zw.Write([]byte(b))
+	_ = gw.Close()
+	_ = zw.Close()
 	for _, tc := range []struct {
-		h       http.Header
-		encoded bool
+		h    http.Header
+		body string
+		want string // what Classify reads; "" is a body that fails to read
 	}{
-		{http.Header{}, false},
-		{http.Header{"Content-Encoding": {"identity"}}, false},
-		{http.Header{"Content-Encoding": {"gzip"}}, true},
-		{http.Header{"Content-Encoding": {"identity", "gzip"}}, true},
-		{http.Header{"Content-Encoding": {"identity, br"}}, true},
-		{http.Header{"Content-Type": {"application/json; charset=utf-8"}}, false},
-		{http.Header{"Content-Type": {"application/json; charset=iso-8859-1"}}, true},
-		{http.Header{"Content-Type": {"application/json", "text/plain; charset=utf-16"}}, true},
-		{http.Header{"Content-Type": {"application/json; charset=utf-7; ;"}}, true},
+		{http.Header{}, b, b},
+		{http.Header{"Content-Encoding": {"identity"}}, b, b},
+		{http.Header{"Content-Encoding": {"gzip"}}, gz.String(), b},
+		{http.Header{"Content-Encoding": {"identity", "X-Gzip"}}, gz.String(), b},
+		{http.Header{"Content-Encoding": {"deflate"}}, zl.String(), b},
+		{http.Header{"Content-Encoding": {"gzip"}}, b, ""},
+		{http.Header{"Content-Encoding": {"gzip"}}, "", ""},
+		{http.Header{"Content-Encoding": {"deflate"}}, "", ""},
+		{http.Header{"Content-Encoding": {"identity, br"}}, b, ""},
+		{http.Header{"Content-Encoding": {"gzip", "gzip"}}, gz.String(), ""},
+		{http.Header{"Content-Type": {"application/json; charset=utf-8"}}, b, b},
+		{http.Header{"Content-Type": {"application/json; charset=utf8"}}, utf8Body, utf8Body},
+		{http.Header{"Content-Type": {"application/json; charset=iso-8859-1"}}, b, b},
+		{http.Header{"Content-Type": {"application/json; charset=iso-8859-1"}}, latin1Body, ""},
+		{http.Header{"Content-Type": {"application/json", "text/plain; charset=utf-16"}}, b, ""},
+		{http.Header{"Content-Type": {"application/json; charset=utf-7; ;"}}, b, ""},
 	} {
-		if got := encodedBody(tc.h); got != tc.encoded {
-			t.Errorf("%v: encoded %v", tc.h, got)
+		rc := classifyBody(tc.h, strings.NewReader(tc.body))
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if (err == nil) != (tc.want != "") || (err == nil && string(got) != tc.want) {
+			t.Errorf("%v %q: read %q, %v", tc.h, tc.body, got, err)
 		}
 	}
 }

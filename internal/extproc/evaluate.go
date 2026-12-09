@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -18,7 +17,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 )
 
-// errEncodedBody is what Classify reads from a body with a content encoding or a charset other than UTF-8.
+// errEncodedBody is what Classify reads from a body whose coding or charset it cannot read as UTF-8.
 var errEncodedBody = errors.New("extproc: request body has a content encoding or charset")
 
 // errBodyUnsent is what Classify reads on a headers-only route, so a model rule fails closed.
@@ -28,33 +27,39 @@ type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
-// encodedBody reports a body the scanners cannot read as sent: any content encoding, or a charset other than UTF-8.
-func encodedBody(h http.Header) bool {
-	for _, v := range h.Values("Content-Encoding") {
-		for ce := range strings.SplitSeq(v, ",") {
-			if ce = strings.TrimSpace(ce); ce != "" && !strings.EqualFold(ce, "identity") {
-				return true
-			}
-		}
+// classifyBody is r as Classify reads it: decoded from one gzip or deflate coding, and 7-bit under an ASCII-compatible charset; any other body fails to read.
+func classifyBody(h http.Header, r io.Reader) io.ReadCloser {
+	coding, bad := contentCoding(h)
+	cs := bodyCharset(h)
+	if bad || cs == charsetForeign {
+		return io.NopCloser(errReader{errEncodedBody})
 	}
-	return foreignCharset(h)
+	body := io.NopCloser(r)
+	if coding != "" {
+		body = newDecoder(coding, r)
+	}
+	if cs == charsetASCII {
+		body = &sevenBit{ReadCloser: body}
+	}
+	return body
 }
 
-// foreignCharset reports a Content-Type charset that is not known to be UTF-8.
-func foreignCharset(h http.Header) bool {
-	for _, v := range h.Values("Content-Type") {
-		_, params, err := mime.ParseMediaType(v)
-		if err != nil {
-			if strings.Contains(strings.ToLower(v), "charset") {
-				return true // a charset that cannot be parsed is not known to be UTF-8
-			}
-			continue
-		}
-		if cs, ok := params["charset"]; ok && !strings.EqualFold(cs, "utf-8") {
-			return true
-		}
+// sevenBit fails, from its first NUL or byte over 0x7f on, a body read as UTF-8 under an ASCII-compatible charset.
+type sevenBit struct {
+	io.ReadCloser
+	err error
+}
+
+func (r *sevenBit) Read(p []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
 	}
-	return false
+	n, err := r.ReadCloser.Read(p)
+	if highByte(p[:n]) {
+		r.err = errEncodedBody
+		return 0, r.err
+	}
+	return n, err
 }
 
 // errAborted closes the body pipe when the transaction ends before the body
@@ -94,17 +99,14 @@ func (s *Server) startEvaluation(t *txn, noBody bool) *extprocv3.ProcessingRespo
 		_ = pw.Close()
 	}
 	ev, host, path := s.cfg.Evaluator, t.rec.Authority, t.rec.Path
-	var body io.Reader = pr
-	if encodedBody(t.headers) {
-		body = errReader{errEncodedBody} // bytes Classify cannot read as sent
-	}
+	body := classifyBody(t.headers, pr)
 	if t.bodyUnsent {
-		body = errReader{errBodyUnsent}
+		body = io.NopCloser(errReader{errBodyUnsent})
 	}
 	cl, err := begin(s.calls, t.ctx, func(context.Context) classified {
 		// Classify may stop reading before the end; closing the read end then
 		// lets later writes return at once.
-		defer func() { _ = pr.Close() }()
+		defer func() { _ = body.Close(); _ = pr.Close() }()
 		provider, model, has := ev.Classify(host, path, body)
 		return classified{provider, model, has}
 	})

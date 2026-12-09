@@ -9,8 +9,9 @@
 // and the evaluator is reported unavailable.
 //
 // Classify returning hasModel with an empty model means the request carries
-// a model that could not be read. The framework gives Classify a body that
-// fails to read when the request has a content encoding.
+// a model that could not be read. The framework gives Classify the body
+// decoded from one gzip or deflate coding; a body in another coding or a
+// charset it cannot read as UTF-8, or one that fails to decode, fails to read.
 //
 // The declarations below are the contract as written. Additions to this
 // package must not change them.

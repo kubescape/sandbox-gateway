@@ -172,6 +172,11 @@ func (m *mcpState) unreadableJSON() bool {
 	return len(rest) > 0 && len(rest) < len(m.head) && strings.IndexByte("{[ \t\r\n", rest[0]) >= 0
 }
 
+// highByte reports a NUL or a byte over 0x7f, which an ASCII-compatible charset does not read as UTF-8.
+func highByte(p []byte) bool {
+	return slices.ContainsFunc(p, func(c byte) bool { return c == 0 || c >= 0x80 })
+}
+
 func hasPrefix(b []byte, prefixes ...string) bool {
 	for _, p := range prefixes {
 		if bytes.HasPrefix(b, []byte(p)) {
@@ -219,7 +224,7 @@ func (m *mcpState) scan(p []byte) (done bool) {
 		m.head = append(m.head, p[:n]...)
 	}
 	if m.charset == charsetASCII && !m.highBytes {
-		m.highBytes = slices.ContainsFunc(p, func(c byte) bool { return c == 0 || c >= 0x80 })
+		m.highBytes = highByte(p)
 	}
 	_, _ = m.body.Write(p)
 	// The scanner stopped (not JSON, or data after the message), and the head is read: the rest changes nothing.
@@ -307,32 +312,71 @@ func newInflater(coding string, scan func([]byte) bool) *inflater {
 	return f
 }
 
-// inflate decodes r to scan until scan is done, up to maxInflated bytes; a coding that fails, runs over or is followed by data is an error.
+// inflate decodes r to scan until scan is done; the decoder's errors are inflate's.
 func inflate(coding string, r io.Reader, scan func([]byte) bool) error {
-	br := bufio.NewReader(r) // the decoders read from it as is, so data after the stream stays in it
-	var dec io.Reader
-	var err error
-	if coding == "deflate" {
-		dec, err = zlib.NewReader(br)
-	} else {
-		dec, err = gzip.NewReader(br)
-	}
-	if err != nil {
+	dec := newDecoder(coding, r)
+	defer func() { _ = dec.Close() }()
+	if _, err := io.Copy(scanWriter(scan), dec); !errors.Is(err, errScanDone) {
 		return err
-	}
-	n, err := io.CopyN(scanWriter(scan), dec, maxInflated+1)
-	switch {
-	case errors.Is(err, errScanDone):
-		return nil
-	case n > maxInflated:
-		return errInflateTooBig
-	case !errors.Is(err, io.EOF):
-		return err
-	}
-	if _, err := br.ReadByte(); err == nil {
-		return errInflateTrailer
 	}
 	return nil
+}
+
+// decoder reads r through one gzip or deflate coding, up to maxInflated bytes; a coding that fails, runs over or is followed by data is an error.
+type decoder struct {
+	coding string
+	br     *bufio.Reader // the decoders read from it as is, so data after the stream stays in it
+	dec    io.ReadCloser // opened by the first Read, which reads the header
+	n      int
+	err    error
+}
+
+func newDecoder(coding string, r io.Reader) *decoder {
+	return &decoder{coding: coding, br: bufio.NewReader(r)}
+}
+
+func (d *decoder) Read(p []byte) (int, error) {
+	if d.err != nil {
+		return 0, d.err
+	}
+	if d.dec == nil {
+		if d.dec, d.err = openDecoder(d.coding, d.br); d.err != nil {
+			if errors.Is(d.err, io.EOF) {
+				d.err = io.ErrUnexpectedEOF // an empty body is no stream in the coding
+			}
+			return 0, d.err
+		}
+	}
+	n, err := d.dec.Read(p)
+	d.n += n
+	switch {
+	case d.n > maxInflated:
+		err = errInflateTooBig
+	case errors.Is(err, io.EOF):
+		if _, e := d.br.ReadByte(); e == nil {
+			err = errInflateTrailer
+		}
+	}
+	d.err = err
+	return n, err
+}
+
+func (d *decoder) Close() error {
+	if d.dec == nil {
+		return nil
+	}
+	return d.dec.Close()
+}
+
+func openDecoder(coding string, r io.Reader) (io.ReadCloser, error) {
+	if coding == "deflate" {
+		return zlib.NewReader(r)
+	}
+	z, err := gzip.NewReader(r)
+	if err != nil {
+		return nil, err // not a nil *gzip.Reader in the interface
+	}
+	return z, nil
 }
 
 // errScanDone stops the decoder once the scanner needs no more.
