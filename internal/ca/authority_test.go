@@ -270,7 +270,7 @@ func TestANoSNINameGetsItsDestinationsIPSAN(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(c.IPAddresses) != 1 || c.IPAddresses[0].String() != ip || len(c.DNSNames) != 0 || c.Subject.CommonName != name {
+		if len(c.IPAddresses) != 1 || c.IPAddresses[0].String() != ip || len(c.DNSNames) != 0 || c.Subject.CommonName != "" {
 			t.Fatalf("%s: IP SANs %v, DNS SANs %v, CN %q", name, c.IPAddresses, c.DNSNames, c.Subject.CommonName)
 		}
 	}

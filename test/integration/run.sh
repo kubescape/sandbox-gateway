@@ -2,7 +2,7 @@
 # One streamed call through Envoy to the mock provider.
 # Pass: the client, trusting only the gateway CA, reads the whole stream (end_turn), and the
 # processor's transaction record shows it parsed the same stream and named the pod. The
-# processor runs a test evaluator: a request for "denied-model" gets its 403. Refusals
+# processor runs a test evaluator: a request for "denied-model" gets its 403, gzip-encoded too. Refusals
 # checked too: a source that is no pod on the node, a connection with no recorded
 # destination, and a connection that is not in the connection table. A client must not be
 # able to choose the address the processor looks it up by, with an X-Forwarded-For header
@@ -10,7 +10,7 @@
 # kernel tables.
 #
 # The node controller's rules are watched too: a leaf minted on demand for any SNI over
-# ADS; a refused name, an IP-literal SNI and a ClientHello with no SNI failing at once; a
+# ADS, an in-cluster service name included; a refused name, an IP-literal SNI and a ClientHello with no SNI failing at once; a
 # handshake whose leaf never comes bounded by transport_socket_connect_timeout; the plain
 # HTTP and L4 chains to the original destination; the health listener's three paths; leaf
 # renewal; a node controller restart under a live connection; a node controller outage; a
@@ -314,6 +314,15 @@ echo "minted: $minted_before -> $minted_after"
 envoylog access '"sni":"any-' tls-access.json
 grep -q '"chain":"tls"' generated/tls-access.json
 
+echo "--- an in-cluster service name is minted when the intermediate's constraints allow it"
+# The stand-in intermediate has no name constraints, as a narrowed operator's allows every service but its own.
+"${COMPOSE[@]}" run --rm -T client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
+  --host "svc-$RANDOM.default.svc.cluster.local" --wait 0 | tee generated/incluster-sni.json
+grep -q '"stop_reason":"end_turn"' generated/incluster-sni.json
+grep -q '"leaf_issuer":"Kubescape Sandbox Gateway' generated/incluster-sni.json
+ncstats | grep -Eo '"RefusedInCluster":[0-9]+' | tee generated/refused-incluster.txt
+grep -q '"RefusedInCluster":0' generated/refused-incluster.txt
+
 echo "--- Envoy sends its access log to the node controller, which touches each SNI"
 until_stats '"access_log":\{[^}]*"touched":[1-9]'
 ncstats | grep -Eo '"access_log":\{[^}]*\}' | tee generated/access-log-stats.txt
@@ -510,6 +519,29 @@ sleep 1
 "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | tail -1 | tee generated/denied-record.json
 grep -q '"rule":"it.denied-model"' generated/denied-record.json
 grep -q '"ended":"denied"' generated/denied-record.json
+
+echo "--- a gzip body is decoded for Classify: the denied model in it gets the 403"
+# encpost CODING: POSTs stdin as it-pod to api.anthropic.com through the gateway with that Content-Encoding; prints the body, then the status.
+encpost() { "${COMPOSE[@]}" run --rm -T --no-deps curl -sS --cacert /certs/ca.crt --connect-to api.anthropic.com:443:envoy:18443 \
+  -H 'content-type: application/json' -H "content-encoding: $1" --data-binary @- -w '\n%{http_code}\n' https://api.anthropic.com/v1/messages 2>&1; }
+lastrecord() { sleep 1; "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"api.anthropic.com"' | tail -1 | tee "generated/$1"; }
+deniedbody='{"model":"denied-model","stream":true,"max_tokens":8,"messages":[]}'
+printf '%s' "$deniedbody" | gzip -c | encpost gzip | tee generated/gzip-denied.txt
+tail -1 generated/gzip-denied.txt | grep -qx 403
+grep -q 'denied by the integration test evaluator' generated/gzip-denied.txt
+lastrecord gzip-denied-record.json
+grep -q '"rule":"it.denied-model"' generated/gzip-denied-record.json
+grep -q '"model":"denied-model"' generated/gzip-denied-record.json
+# Negative control: br is not decoded, so the same model is unknown and the test evaluator allows it.
+printf '%s' "$deniedbody" | encpost br | tee generated/br-denied.txt
+if grep -q 'denied by the integration test evaluator' generated/br-denied.txt; then
+  echo "FAIL: a br body was read"; exit 1
+fi
+lastrecord br-denied-record.json
+grep -q '"rule":"it.allow"' generated/br-denied-record.json
+if grep -q '"model":"denied-model"' generated/br-denied-record.json; then
+  echo "FAIL: a br body's model was read"; exit 1
+fi
 
 echo "--- the address the processor sees is the socket's, whatever the client claims"
 forged=198.51.100.77

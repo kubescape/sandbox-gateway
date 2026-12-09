@@ -23,10 +23,8 @@ const DefaultName = "no-sni.refused.invalid"
 // Refusals. Each one goes back to Envoy as removed_resources.
 var (
 	ErrRefusedName = errors.New("ads: name is never minted")
-	// ErrInClusterName refuses svc and cluster.local names, which the operator's intermediate cannot sign.
-	ErrInClusterName = errors.New("ads: svc and cluster.local names cannot be signed by the node intermediate")
-	ErrOverCap       = errors.New("ads: the node's name cap is reached")
-	ErrRateLimited   = errors.New("ads: the mint rate limit is reached")
+	ErrOverCap     = errors.New("ads: the node's name cap is reached")
+	ErrRateLimited = errors.New("ads: the mint rate limit is reached")
 )
 
 // Leaves mints and holds leaf certificates. *ca.Authority satisfies it.
@@ -35,6 +33,8 @@ type Leaves interface {
 	Leaf(name string) (ca.Leaf, error)
 	// Forget drops the leaf held for name.
 	Forget(name string)
+	// Signable reports whether the current intermediate may sign a leaf for name.
+	Signable(name string) bool
 }
 
 // MinterConfig bounds minting. Zero values take the defaults below.
@@ -120,7 +120,7 @@ type Counts struct {
 	// RefusedName counts names that are never minted (DefaultName, .invalid,
 	// IP literals, not a hostname).
 	RefusedName int64
-	// RefusedInCluster counts svc and cluster.local names.
+	// RefusedInCluster counts names the intermediate's name constraints forbid (ca.ErrNameConstrained).
 	RefusedInCluster int64
 	Released         int64
 	// Readmitted counts released names minted again without a token.
@@ -160,37 +160,16 @@ func NewMinter(leaves Leaves, cfg MinterConfig) *Minter {
 	}
 }
 
-// inClusterDomains are the cluster DNS suffixes the operator's intermediate may not sign; short names still mint.
-var inClusterDomains = []string{"svc", "cluster.local"}
-
-// neverMinted are domains with no leaf on the SNI path.
-var neverMinted = append([]string{"invalid"}, inClusterDomains...)
-
-// inCluster reports whether name is one of inClusterDomains or under one.
-func inCluster(name string) bool {
-	n := strings.ToLower(name)
-	for _, d := range inClusterDomains {
-		if n == d || strings.HasSuffix(n, "."+d) {
-			return true
-		}
-	}
-	return false
-}
-
 // Mintable reports whether name may ever get a leaf on the SNI path: a
-// hostname outside the neverMinted domains. An IP literal is refused;
-// IP-SAN leaves come only from the SNI-less path (NoSNIChain).
+// hostname outside the reserved .invalid domain. An IP literal is refused;
+// IP-SAN leaves come only from the SNI-less path (NoSNIChain). The
+// intermediate's name constraints are checked apart, per request.
 func Mintable(name string) bool {
 	if !validHostname(name) {
 		return false
 	}
 	n := strings.ToLower(name)
-	for _, d := range neverMinted {
-		if n == d || strings.HasSuffix(n, "."+d) {
-			return false
-		}
-	}
-	return true
+	return n != "invalid" && !strings.HasSuffix(n, ".invalid")
 }
 
 // validHostname reports whether name is a hostname and not an IP literal.
@@ -238,12 +217,12 @@ func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, e
 		}
 		limited, capped = false, false
 	} else if !Mintable(name) {
-		if validHostname(name) && inCluster(name) {
-			m.refusedInCluster.Add(1)
-			return ca.Leaf{}, ErrInClusterName
-		}
 		m.refusedName.Add(1)
 		return ca.Leaf{}, ErrRefusedName
+	}
+	if !m.leaves.Signable(name) {
+		m.constrained(name)
+		return ca.Leaf{}, ca.ErrNameConstrained
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -254,6 +233,10 @@ func (m *Minter) get(ctx context.Context, name string, limited bool) (ca.Leaf, e
 			m.names[name] = m.cfg.Now()
 			m.mu.Unlock()
 			leaf, err := m.leaves.Leaf(name)
+			if errors.Is(err, ca.ErrNameConstrained) {
+				m.constrained(name)
+				return ca.Leaf{}, err
+			}
 			if m.stillCached(name) {
 				return leaf, err
 			}
@@ -343,6 +326,9 @@ func (m *Minter) mint(ctx context.Context, name string, limited, capped bool, do
 		}
 	}
 	leaf, err = m.leaves.Leaf(name)
+	if errors.Is(err, ca.ErrNameConstrained) {
+		m.refusedInCluster.Add(1) // the intermediate changed after the check in get
+	}
 	if err != nil {
 		return ca.Leaf{}, err
 	}
@@ -361,10 +347,24 @@ func (m *Minter) Current(name string) (leaf ca.Leaf, ok bool, err error) {
 		return ca.Leaf{}, false, nil
 	}
 	leaf, err = m.leaves.Leaf(name)
+	if errors.Is(err, ca.ErrNameConstrained) {
+		m.constrained(name)
+		return ca.Leaf{}, true, err
+	}
 	if !m.stillCached(name) {
 		return ca.Leaf{}, false, nil
 	}
 	return leaf, true, err
+}
+
+// constrained counts a refusal by the name constraints and releases name if it is cached, so a narrower intermediate drops it.
+func (m *Minter) constrained(name string) {
+	m.refusedInCluster.Add(1)
+	m.mu.Lock()
+	if _, ok := m.names[name]; ok {
+		m.releaseLocked(name)
+	}
+	m.mu.Unlock()
 }
 
 // stillCached reports whether name is still cached after a Leaf call made
@@ -415,6 +415,7 @@ func (m *Minter) Sweep() []string {
 		if now.Sub(used) >= m.idleDeadline(name) {
 			gone = append(gone, name)
 			m.releaseLocked(name)
+			m.releasedN.Add(1)
 			m.rememberLocked(name, now)
 		}
 	}
@@ -470,7 +471,6 @@ func (m *Minter) releaseLocked(name string) {
 	if nosni.IsName(name) {
 		m.uncapped--
 	}
-	m.releasedN.Add(1)
 	lc := strings.ToLower(name)
 	m.lower[lc] = slices.DeleteFunc(m.lower[lc], func(n string) bool { return n == name })
 	if len(m.lower[lc]) == 0 {

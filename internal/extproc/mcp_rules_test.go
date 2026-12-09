@@ -503,3 +503,139 @@ func TestInflateStopsWhenTheScannerIsDone(t *testing.T) {
 		})
 	}
 }
+
+// wide writes ASCII s in UTF-16 (size 2) or UTF-32 (size 4) with no byte order mark.
+func wide(s string, size int, bigEndian bool) string {
+	var b strings.Builder
+	for i := range len(s) {
+		u := make([]byte, size)
+		u[size-1] = s[i]
+		if !bigEndian {
+			slices.Reverse(u)
+		}
+		b.Write(u)
+	}
+	return b.String()
+}
+
+// flipByte flips one bit of s at i, counted from the end when negative.
+func flipByte(s string, i int) string {
+	b := []byte(s)
+	if i < 0 {
+		i += len(b)
+	}
+	b[i] ^= 1
+	return string(b)
+}
+
+// A provider body in one gzip or deflate coding, or in an ASCII-compatible charset while 7-bit, reaches Classify decoded; any other is an unknown model.
+func TestEncodedModelBodies(t *testing.T) {
+	const allowed, other = "claude-opus-5-5", "gpt-5"
+	body := func(model string) string { return `{"model":"` + model + `","max_tokens":8,"messages":[]}` }
+	gz, ct, ce := "content-encoding", "content-type", "gzip"
+	for _, c := range []struct {
+		name  string
+		kv    []string
+		body  string
+		chunk int    // send the body in chunks of this size; 0 is one chunk
+		model string // "" is an unknown model
+	}{
+		{"gzip, approved model", []string{gz, ce}, gzipped(t, body(allowed)), 0, allowed},
+		{"gzip, other model", []string{gz, ce}, gzipped(t, body(other)), 0, other},
+		{"x-gzip", []string{gz, "x-gzip"}, gzipped(t, body(allowed)), 0, allowed},
+		{"deflate, approved model", []string{gz, "Deflate"}, zlibbed(t, body(allowed)), 0, allowed},
+		{"deflate, other model", []string{gz, "deflate"}, zlibbed(t, body(other)), 0, other},
+		{"identity and gzip", []string{gz, "identity", gz, ce}, gzipped(t, body(allowed)), 0, allowed},
+		{"gzip in small chunks", []string{gz, ce}, gzipped(t, body(allowed)), 3, allowed},
+		{"deflate in small chunks, other model", []string{gz, "deflate"}, zlibbed(t, body(other)), 2, other},
+		{"gzip under the cap", []string{gz, ce}, gzipped(t, `{"model":"`+allowed+`","pad":"`+strings.Repeat(" ", 1<<20)+`"}`), 0, allowed},
+		{"us-ascii", []string{ct, "application/json; charset=us-ascii"}, body(allowed), 0, allowed},
+		{"windows-1252, other model", []string{ct, "application/json; charset=windows-1252"}, body(other), 0, other},
+		{"gzip and latin-1", []string{gz, ce, ct, "application/json; charset=ISO-8859-1"}, gzipped(t, body(allowed)), 0, allowed},
+		{"br", []string{gz, "br"}, "\x0b\x02\x80" + body(allowed), 0, ""},
+		{"zstd", []string{gz, "zstd"}, body(allowed), 0, ""},
+		{"two codings", []string{gz, "gzip, gzip"}, gzipped(t, gzipped(t, body(allowed))), 0, ""},
+		{"gzip twice in two headers", []string{gz, ce, gz, ce}, gzipped(t, gzipped(t, body(allowed))), 0, ""},
+		{"raw deflate", []string{gz, "deflate"}, rawDeflated(t, body(allowed)), 0, ""},
+		{"gzip, an empty body", []string{gz, ce}, "", 0, ""},
+		{"truncated gzip", []string{gz, ce}, gzipped(t, body(allowed))[:30], 0, ""},
+		{"gzip with a bad CRC", []string{gz, ce}, flipByte(gzipped(t, body(allowed)), -8), 0, ""},
+		{"gzip with a bad length", []string{gz, ce}, flipByte(gzipped(t, body(allowed)), -1), 0, ""},
+		{"deflate with a bad checksum", []string{gz, "deflate"}, flipByte(zlibbed(t, body(allowed)), -1), 0, ""},
+		// Go's gzip reads data after a member as the next member's header, so it fails there, before the trailer check; deflate hits that check.
+		{"gzip then data", []string{gz, ce}, gzipped(t, body(allowed)) + body(allowed), 0, ""},
+		{"gzip then zero padding", []string{gz, ce}, gzipped(t, body(allowed)) + "\x00\x00\x00\x00", 0, ""},
+		{"deflate then data", []string{gz, "deflate"}, zlibbed(t, body(allowed)) + "x", 0, ""},
+		{"gzip over the cap, model first", []string{gz, ce}, gzipped(t, `{"model":"`+allowed+`","pad":"`+strings.Repeat(" ", maxInflated)+`"}`), 0, ""},
+		{"gzip of UTF-16", []string{gz, ce}, gzipped(t, string([]byte{0xff, 0xfe, '{', 0, '"', 0})), 0, ""},
+		{"latin-1, a high byte", []string{ct, "application/json; charset=ISO-8859-1"}, `{"model":"` + allowed + `","x":"caf` + "\xe9" + `"}`, 0, ""},
+		{"us-ascii, a NUL", []string{ct, "application/json; charset=us-ascii"}, `{"model":"` + allowed + `","x":"` + "\x00" + `"}`, 0, ""},
+		{"gzip and us-ascii, a high byte", []string{gz, ce, ct, "application/json; charset=us-ascii"}, gzipped(t, `{"model":"`+allowed+`","x":"`+"\xff"+`"}`), 0, ""},
+		{"UTF-7", []string{ct, "application/json; charset=utf-7"}, body(allowed), 0, ""},
+		{"UTF-16LE, no BOM, no charset", nil, wide(body(other), 2, false), 0, ""},
+		{"UTF-16BE, no BOM, no charset", nil, wide(body(other), 2, true), 0, ""},
+		{"UTF-16LE, no BOM, utf-8 charset", []string{ct, "application/json; charset=utf-8"}, wide(body(other), 2, false), 0, ""},
+		{"gzip of UTF-16LE, no BOM", []string{gz, ce}, gzipped(t, wide(body(other), 2, false)), 0, ""},
+		{"gzip of UTF-16BE, no BOM", []string{gz, ce}, gzipped(t, wide(body(other), 2, true)), 0, ""},
+		{"UTF-32LE, no BOM", nil, wide(body(other), 4, false), 0, ""},
+		{"gzip of UTF-32BE, no BOM", []string{gz, ce}, gzipped(t, wide(body(other), 4, true)), 0, ""},
+		{"a NUL in a UTF-8 body", nil, `{"model":"` + allowed + `","x":"` + "\x00" + `"}`, 0, ""},
+		{"UTF-16", []string{ct, "application/json; charset=utf-16"}, body(allowed), 0, ""},
+		{"UTF-32", []string{ct, "application/json; charset=utf-32"}, body(allowed), 0, ""},
+		{"unknown charset", []string{ct, "application/json; charset=x-made-up"}, body(allowed), 0, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st, h := startWithRules(t)
+			kv := append([]string{":method", "POST", ":path", "/v1/messages", ":authority", "api.anthropic.com"}, c.kv...)
+			var r *extprocv3.ProcessingResponse
+			if c.chunk == 0 {
+				r = sendRaw(t, st, c.body, kv...)
+			} else {
+				must(t, st.Send(&extprocv3.ProcessingRequest{Attributes: srcAttrs(testSource),
+					Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hdrs(kv...)}}}))
+				recv(t, st)
+				for i := 0; i < len(c.body); i += c.chunk {
+					end := min(i+c.chunk, len(c.body))
+					sendBody(t, st, c.body[i:end], end == len(c.body))
+					if i > 0 || end == len(c.body) {
+						r = recv(t, st) // the first chunk is held back
+					}
+				}
+			}
+			blocked := c.model != allowed
+			if got := r.GetImmediateResponse() != nil; got != blocked {
+				t.Fatalf("blocked %v, want %v", got, blocked)
+			}
+			must(t, st.CloseSend())
+			rec := h.waitRecords(t, 1)[0]
+			rule := map[bool]string{true: "approvedModelProviders/http-confine", false: "approvedModelProviders/http-models"}[blocked]
+			if rec.Provider != "anthropic" || rec.Model != c.model || rec.ModelUnreadable != (c.model == "") || rec.Verdict.Rule != rule || rec.MCP != nil {
+				t.Fatalf("record: provider %q model %q unreadable %v rule %q MCP %+v", rec.Provider, rec.Model, rec.ModelUnreadable, rec.Verdict.Rule, rec.MCP)
+			}
+		})
+	}
+}
+
+// A model the path carries is read from the path whatever the body's coding; a Bedrock body model is decoded like any other.
+func TestEncodedBodyAndBedrockModels(t *testing.T) {
+	const host = "bedrock-runtime.us-east-1.amazonaws.com"
+	for _, c := range []struct {
+		name, path, coding, body, model string
+		unreadable                      bool
+	}{
+		{"path model, br body", "/model/anthropic.claude-opus-5-5/invoke", "br", "\x0b\x02\x80{}", "anthropic.claude-opus-5-5", false},
+		{"path model, gzip body", "/model/anthropic.claude-opus-5-5/invoke", "gzip", gzipped(t, `{"model":"other"}`), "anthropic.claude-opus-5-5", false},
+		{"async-invoke, gzip body", "/async-invoke", "gzip", gzipped(t, `{"modelId":"anthropic.claude-opus-5-5"}`), "anthropic.claude-opus-5-5", false},
+		{"async-invoke, br body", "/async-invoke", "br", `{"modelId":"anthropic.claude-opus-5-5"}`, "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st, h := startWithRules(t)
+			sendRaw(t, st, c.body, ":method", "POST", ":path", c.path, ":authority", host, "content-encoding", c.coding)
+			must(t, st.CloseSend())
+			rec := h.waitRecords(t, 1)[0]
+			if rec.Provider != "bedrock" || rec.Model != c.model || rec.ModelUnreadable != c.unreadable {
+				t.Fatalf("record: provider %q model %q unreadable %v", rec.Provider, rec.Model, rec.ModelUnreadable)
+			}
+		})
+	}
+}
