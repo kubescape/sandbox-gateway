@@ -24,6 +24,7 @@ import (
 	"time"
 
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
+	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"google.golang.org/grpc"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
@@ -34,6 +35,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/captureconfig"
 	"github.com/kubescape/sandbox-gateway/internal/controller"
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
+	"github.com/kubescape/sandbox-gateway/internal/failures"
 	"github.com/kubescape/sandbox-gateway/internal/gatewaysock"
 	"github.com/kubescape/sandbox-gateway/internal/intermediate"
 	"github.com/kubescape/sandbox-gateway/internal/nodestatus"
@@ -85,6 +87,9 @@ func main() {
 	captureFile := flag.String("capture-config-file", "/run/sandbox-gateway-capture/config.json", "where the downloaded capture config is written for the processor; read back for the routes, so point it at the processor's file when nothing is downloaded")
 	streamAll := flag.Bool("stream-all-bodies", false, "stream every request body to the processor, whatever the processor declares")
 	captureEvery := flag.Duration("capture-config-interval", captureconfig.DefaultInterval, "how often the capture config is downloaded")
+	failureEvery := flag.Duration("failure-report-interval", nodestatus.DefaultFailuresEvery, "how often the failure reports per pod and host are written to the node status")
+	failuresPerPod := flag.Int("failures-per-pod", failures.DefaultPerPod, "most hosts and kinds of failure kept per pod; the node keeps at most 64")
+	failureTTL := flag.Duration("failure-ttl", failures.DefaultTTL, "forget a pod's failure to a host not seen for this long")
 	debug := flag.String("debug-addr", "", "debug HTTP address (/stats, /debug/vars); it has no authentication, so keep it on loopback; empty disables")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -185,11 +190,14 @@ func main() {
 			chains.Touch(name)
 		}
 	}, 0)
+	// The same entries are counted as failures per pod and host, for the node status.
+	failed := failures.New(failures.Config{PerPod: *failuresPerPod, TTL: *failureTTL, Refusals: refusedNames{signable: authority.Signable}})
+	accessLog.OnEntry = failed.Observe
 	// The capture config the processor reads decides which routes stream bodies.
 	var captureCfg atomic.Pointer[capture.Config]
 	ctrl := &controller.Controller{
 		View: view, XDS: server, Log: log, NodeAddrs: localAddrs, Capture: captureCfg.Load,
-		Config: listeners,
+		Config: listeners, Pods: failed.SetPods,
 	}
 	captureWatch := &captureconfig.Watcher{Path: *captureFile, Log: log, OnChange: func(c capture.Config) {
 		captureCfg.Store(&c)
@@ -236,7 +244,12 @@ func main() {
 		Sources: nodestatus.Sources{
 			Envoy: admin.ServerInfo, Stats: admin.Stats, Processor: nodestatus.ProbeProcessor(*processorHealth),
 			NodeController: server.Connected, Names: minter.Counts, Certs: authority.State,
+			Failures: func() ([]v1alpha1.GatewayFailure, int64) {
+				r := failed.Report()
+				return r.Failures, r.Dropped
+			},
 		},
+		FailuresEvery: *failureEvery,
 	}
 	if client != nil {
 		go status.Run(ctx)
@@ -293,6 +306,8 @@ func main() {
 			"processor_bodies": bodies.Get(),
 			"capture_watch":    captureWatch.Stats(),
 			"access_log":       accessLog.Snapshot(),
+			"failures":         failed.Snapshot(),
+			"failure_report":   failed.Report(),
 			"ads": map[string]any{
 				"streams": server.Stats.Streams.Load(), "answered": server.Stats.Answered.Load(), "refused": server.Stats.Refused.Load(),
 				"renewed": server.Stats.Renewed.Load(), "released": server.Stats.Released.Load(),
@@ -328,7 +343,7 @@ func main() {
 	if err != nil {
 		fatal(log, "listen "+*accessLogListen, err)
 	}
-	ag := grpc.NewServer(grpc.MaxRecvMsgSize(accesslog.MaxMessageBytes))
+	ag := grpc.NewServer(grpc.MaxRecvMsgSize(accesslog.MaxMessageBytes), grpc.MaxConcurrentStreams(accesslog.MaxStreams))
 	accessLog.Register(ag)
 	go func() {
 		if err := ag.Serve(al); err != nil {
@@ -347,6 +362,11 @@ func main() {
 		fatal(log, "serve", err)
 	}
 }
+
+// refusedNames are the names the minter refuses on the SNI path: never mintable, or outside the intermediate's constraints.
+type refusedNames struct{ signable func(string) bool }
+
+func (r refusedNames) Refuses(name string) bool { return !ads.Mintable(name) || !r.signable(name) }
 
 func routeVars(s *ads.Server) map[string]any {
 	current, acked, rejected, reason := s.RouteVersion()

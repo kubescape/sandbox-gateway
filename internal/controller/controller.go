@@ -40,7 +40,9 @@ type Controller struct {
 	// on-node check. Nil means none beyond the pods' and loopback.
 	NodeAddrs func() []netip.Addr
 	// NoSNI returns the destinations that get a no-SNI chain. Nil means none.
-	NoSNI  func() []netip.AddrPort
+	NoSNI func() []netip.AddrPort
+	// Pods, when set, gets the selected pods of every synced snapshot.
+	Pods   func([]nodeview.Pod)
 	Config xds.Config
 	Log    *slog.Logger
 	// Every is how often the loop runs with nothing to react to. Default 30s.
@@ -123,6 +125,9 @@ func (c *Controller) Reconcile(_ context.Context) error {
 		return nil
 	}
 	snap := c.View.Snapshot()
+	if c.Pods != nil {
+		c.Pods(snap.Pods)
+	}
 	var pods []xds.Source
 	for _, p := range snap.Pods {
 		for _, a := range p.Addrs {

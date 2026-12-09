@@ -35,6 +35,15 @@ func serveTLS(addr, certFile, keyFile string, log *slog.Logger) {
 	}
 }
 
+// serveMTLS answers HTTPS only to a client with a certificate; the gateway sends none, so its upstream TLS fails.
+func serveMTLS(addr, certFile, keyFile string, log *slog.Logger) {
+	srv := &http.Server{Addr: addr, TLSConfig: &tls.Config{ClientAuth: tls.RequireAnyClientCert}}
+	log.Info("mock-anthropic mtls listening", "addr", addr)
+	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil {
+		log.Error("mtls serve", "error", err)
+	}
+}
+
 // writeUpstreamCert writes a CA (ca-certificates.crt, for Envoy's trust) and its leaf for mock-internal and the comma-separated ips (tls.crt, tls.key).
 func writeUpstreamCert(dir, ips string) error {
 	// Kept once written: compose re-runs this, and the mock already serves the first leaf.

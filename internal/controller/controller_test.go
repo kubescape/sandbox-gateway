@@ -107,6 +107,26 @@ func TestNothingIsBuiltBeforeTheViewSynced(t *testing.T) {
 	}
 }
 
+// The failure reports name pods by the same snapshot the listener is built from, and never by a half view.
+func TestPodsGetsEverySyncedSnapshot(t *testing.T) {
+	c, v, _ := newController()
+	var got [][]nodeview.Pod
+	c.Pods = func(p []nodeview.Pod) { got = append(got, p) }
+	v.synced = false
+	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1")}
+	_ = c.Reconcile(context.Background())
+	if len(got) != 0 {
+		t.Fatal("pods from a half view")
+	}
+	v.synced = true
+	if err := c.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || len(got[0]) != 1 || got[0][0].Name != "a" {
+		t.Fatalf("pods = %+v", got)
+	}
+}
+
 func TestSelectedPodsReachTheRedirectListenerAndOnNodeSourcesTheHealthOne(t *testing.T) {
 	c, v, out := newController()
 	v.snap.Pods = []nodeview.Pod{pod("a", "10.0.0.1", "fd00::1"), pod("b", "10.0.0.2")}
