@@ -33,7 +33,7 @@ type MCPRecord struct {
 }
 
 // maxInflated caps what a compressed request body is decoded to; past it the body is unreadable.
-const maxInflated = 16 << 20
+const maxInflated = 4 << 20
 
 // mcpState follows one transaction's MCP headers, its JSON-RPC body as it streams, and its event-stream response.
 type mcpState struct {
@@ -101,7 +101,7 @@ const (
 )
 
 // asciiCharsets are charsets whose 7-bit bytes are ASCII; a prefix ends in "-" or "125".
-var asciiCharsets = []string{"us-ascii", "ascii", "ansi_x3.4-1968", "utf8", "latin1", "latin-1", "l1", "cp819", "koi8-r", "koi8-u",
+var asciiCharsets = []string{"us-ascii", "ascii", "ansi_x3.4-1968", "latin1", "latin-1", "l1", "cp819", "koi8-r", "koi8-u",
 	"iso-8859-", "iso8859-", "iso_8859-", "windows-125", "cp125"}
 
 // bodyCharset is the least readable charset any Content-Type names.
@@ -121,7 +121,7 @@ func bodyCharset(h http.Header) charsetKind {
 		}
 		cs = strings.ToLower(strings.TrimSpace(cs))
 		switch {
-		case cs == "utf-8":
+		case cs == "utf-8" || cs == "utf8":
 		case charsetListed(asciiCharsets, cs):
 			worst = max(worst, charsetASCII)
 		default:
@@ -213,8 +213,8 @@ func (m *mcpState) write(chunk []byte) {
 	}
 }
 
-// scan reads decoded body bytes.
-func (m *mcpState) scan(p []byte) {
+// scan reads decoded body bytes; done once more bytes cannot change what the request is.
+func (m *mcpState) scan(p []byte) (done bool) {
 	if n := min(4-len(m.head), len(p)); n > 0 {
 		m.head = append(m.head, p[:n]...)
 	}
@@ -222,6 +222,8 @@ func (m *mcpState) scan(p []byte) {
 		m.highBytes = slices.ContainsFunc(p, func(c byte) bool { return c == 0 || c >= 0x80 })
 	}
 	_, _ = m.body.Write(p)
+	// The scanner stopped (not JSON, or data after the message), and the head is read: the rest changes nothing.
+	return m.body.Done() && len(m.head) == 4
 }
 
 // finish ends the body: the decoder, if any, has read all it got and its fields are the caller's again.
@@ -294,7 +296,7 @@ var (
 	errInflateTrailer = errors.New("extproc: data after the compressed body")
 )
 
-func newInflater(coding string, scan func([]byte)) *inflater {
+func newInflater(coding string, scan func([]byte) bool) *inflater {
 	pr, pw := io.Pipe()
 	f := &inflater{pw: pw, done: make(chan struct{})}
 	go func() {
@@ -305,8 +307,8 @@ func newInflater(coding string, scan func([]byte)) *inflater {
 	return f
 }
 
-// inflate decodes r to scan, up to maxInflated bytes; a coding that fails, runs over or is followed by data is an error.
-func inflate(coding string, r io.Reader, scan func([]byte)) error {
+// inflate decodes r to scan until scan is done, up to maxInflated bytes; a coding that fails, runs over or is followed by data is an error.
+func inflate(coding string, r io.Reader, scan func([]byte) bool) error {
 	br := bufio.NewReader(r) // the decoders read from it as is, so data after the stream stays in it
 	var dec io.Reader
 	var err error
@@ -320,6 +322,8 @@ func inflate(coding string, r io.Reader, scan func([]byte)) error {
 	}
 	n, err := io.CopyN(scanWriter(scan), dec, maxInflated+1)
 	switch {
+	case errors.Is(err, errScanDone):
+		return nil
 	case n > maxInflated:
 		return errInflateTooBig
 	case !errors.Is(err, io.EOF):
@@ -331,10 +335,15 @@ func inflate(coding string, r io.Reader, scan func([]byte)) error {
 	return nil
 }
 
-type scanWriter func([]byte)
+// errScanDone stops the decoder once the scanner needs no more.
+var errScanDone = errors.New("extproc: scanner done")
+
+type scanWriter func([]byte) bool
 
 func (w scanWriter) Write(p []byte) (int, error) {
-	w(p)
+	if w(p) {
+		return len(p), errScanDone
+	}
 	return len(p), nil
 }
 

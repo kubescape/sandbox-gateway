@@ -417,8 +417,10 @@ rules:
 		{"gzip then data", []string{"content-encoding", "gzip"}, gzipped(t, toolsList) + toolsCall, 0, true, unreadable, ""},
 		{"deflate then data", []string{"content-encoding", "deflate"}, zlibbed(t, toolsList) + toolsCall, 0, true, unreadable, ""},
 		{"gzip over the cap", []string{"content-encoding", "gzip"}, gzipped(t, strings.Repeat(" ", maxInflated)+toolsList), 0, true, unreadable, ""},
+		{"gzip over 5 MiB", []string{"content-encoding", "gzip"}, gzipped(t, strings.Repeat(" ", 5<<20)+toolsList), 0, true, unreadable, ""},
 		{"gzip of UTF-16", []string{"content-encoding", "gzip"}, gzipped(t, utf16), 0, true, unreadable, ""},
 		{"us-ascii, a call", []string{"content-type", "application/json; charset=us-ascii"}, toolsCall, 0, true, read, "tools/call"},
+		{"utf8 alias, a non-ASCII call", []string{"content-type", "application/json; charset=UTF8"}, strings.Replace(toolsCall, "rm", "café", 1), 0, true, read, "tools/call"},
 		{"latin-1, a high byte", []string{"content-type", "application/json; charset=ISO-8859-1"}, `{"name":"caf` + "\xe9" + `"}`, 0, true, unreadable, ""},
 		{"us-ascii, a NUL", []string{"content-type", "application/json; charset=us-ascii"}, "{\"a\":\"\x00\"}", 0, true, unreadable, ""},
 		{"UTF-7", []string{"content-type", "application/json; charset=utf-7"}, rest, 0, true, unreadable, ""},
@@ -432,6 +434,7 @@ rules:
 		{"us-ascii, other JSON", []string{"content-type", "application/json; charset=us-ascii"}, rest, 0, false, notMCP, ""},
 		{"latin-1, other JSON", []string{"content-type", "application/json; charset=iso-8859-1"}, rest, 0, false, notMCP, ""},
 		{"windows-1252, other JSON", []string{"content-type", "application/json; charset=windows-1252"}, rest, 0, false, notMCP, ""},
+		{"utf8 alias, non-ASCII JSON", []string{"content-type", "application/json; charset=utf8"}, `{"name":"café"}`, 0, false, notMCP, ""},
 		{"no JSON Content-Type", []string{"content-type", "text/plain", "content-type", "application/octet-stream"}, utf16, 0, false, notMCP, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -466,6 +469,36 @@ rules:
 			}
 			if got != c.want || (c.method != "" && !slices.Equal(m.Methods, []string{c.method})) {
 				t.Fatalf("MCP record %+v, want kind %d method %q", m, c.want, c.method)
+			}
+		})
+	}
+}
+
+// The decoder stops once the scanner can learn nothing more, so a large body that is not JSON-RPC costs no full decode.
+func TestInflateStopsWhenTheScannerIsDone(t *testing.T) {
+	filler := strings.Repeat("a", 3<<20)
+	for _, c := range []struct {
+		name  string
+		body  string
+		early bool
+	}{
+		{"not JSON", "x" + filler, true},
+		{"data after the message", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}x` + filler, true},
+		// Negative control: a message still open is decoded to its end.
+		{"message still open", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"x":"` + filler + `"}}`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var m mcpState
+			n := 0
+			err := inflate("gzip", strings.NewReader(gzipped(t, c.body)), func(p []byte) bool {
+				n += len(p)
+				return m.scan(p)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if early := n <= 64<<10; early != c.early || (!c.early && n != len(c.body)) {
+				t.Fatalf("decoded %d of %d bytes", n, len(c.body))
 			}
 		})
 	}
