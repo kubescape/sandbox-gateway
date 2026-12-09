@@ -174,6 +174,31 @@ rules:
 	check(t, evaluateMCP(t, "mcp.example.com", nil, false, s), want{action: "allow", mode: "enforce", rule: "default/other"})
 }
 
+// A method deny scoped to a server leaves the server's stream open and session close alone.
+func TestMCPScopedMethodDenySkipsNoBodyRequests(t *testing.T) {
+	t.Parallel()
+	s := section(t, "uid-x", "enforce", `
+default: {llm: deny, mcp: allow, other: audit}
+rules:
+  - name: no-calls-here
+    target: {mcp: {server: [mcp.example.com], method: [tools/call]}}
+    action: deny
+  - name: bad-server
+    target: {mcp: {server: [mcp.bad.example.com]}}
+    action: deny
+`)
+	allow := want{action: "allow", mode: "enforce", rule: "default/mcp"}
+	deny := want{action: "deny", mode: "enforce", rule: "no-calls-here"}
+	check(t, evaluateMCP(t, "mcp.example.com", &plugin.MCPRequest{ProtocolVersion: "2025-06-18"}, false, s), allow)
+	check(t, evaluateMCP(t, "mcp.example.com", &plugin.MCPRequest{HasSession: true}, false, s), allow)
+	check(t, evaluateMCP(t, "mcp.example.com", calls(call("tools/list", "1")), false, s), allow)
+	check(t, evaluateMCP(t, "mcp.example.com", calls(call("tools/call", "1")), false, s), deny)
+	check(t, evaluateMCP(t, "mcp.example.com", &plugin.MCPRequest{Unreadable: true}, false, s), deny)
+	// Negative controls: another server's calls, and a server-only deny, which decides a stream open from the server alone.
+	check(t, evaluateMCP(t, "mcp.other.example.com", calls(call("tools/call", "1")), false, s), allow)
+	check(t, evaluateMCP(t, "mcp.bad.example.com", &plugin.MCPRequest{ProtocolVersion: "2025-06-18"}, false, s), want{action: "deny", mode: "enforce", rule: "bad-server"})
+}
+
 // An unverified host satisfies an mcp.server deny but no allow or exception.
 func TestMCPUnverifiedHost(t *testing.T) {
 	t.Parallel()
@@ -296,6 +321,9 @@ func TestMCPDenyResponse(t *testing.T) {
 		"unreadable call":   {Batch: true, Calls: []plugin.MCPCall{call("tools/call", "1"), {Method: "tools/call", Unreadable: true}}},
 		"id not JSON":       *calls(call("tools/call", "{")),
 		"event stream, cut": {EventStream: true, Batch: true, Truncated: true, Calls: []plugin.MCPCall{call("tools/call", "1")}},
+		// The processor read one call, but the body holds more: a trailing message, an unfinished batch, a contradicting Mcp-Method.
+		"unreadable request":             {Unreadable: true, Calls: []plugin.MCPCall{call("ping", "1")}},
+		"unreadable batch, event stream": {EventStream: true, Batch: true, Unreadable: true, Calls: []plugin.MCPCall{call("ping", "1")}},
 	} {
 		status, h, body := e.MCPDenyResponse(r, v)
 		decode(t, body, &one)

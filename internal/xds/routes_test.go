@@ -57,6 +57,11 @@ var routeCases = []struct {
 	{"policy-model-rule-with-hosts", RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{modelRule("api.openai.com", "*.openai.azure.com")}}},
 	{"policy-model-rule-without-host", RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{modelRule()}}},
 	{"policy-mcp-method-rule", RouteInput{Capture: cfg(capture.LevelNone), Sections: []v1alpha1.HTTPSection{mcpMethodRule(nil, "mcp.example.com")}}},
+	{"policy-mcp-confinement", RouteInput{Capture: cfg(capture.LevelHeaders), Sections: []v1alpha1.HTTPSection{{
+		Default: v1alpha1.HTTPDefault{LLM: "allow", MCP: "deny", Other: "allow"},
+		Rules: []v1alpha1.HTTPRule{{Name: "c", Action: v1alpha1.ActionDeny, Target: v1alpha1.HTTPTarget{DestClass: []string{"mcp"}},
+			Except: []v1alpha1.HTTPException{{Target: &v1alpha1.HTTPTarget{MCP: &v1alpha1.HTTPMCPTarget{Server: []string{"mcp.example.com"}}}}}}},
+	}}}},
 }
 
 // mcpMethodRule is a policy rule that reads the JSON-RPC method from the body.
@@ -206,7 +211,7 @@ func pickRouteWith(t *testing.T, routes []*routev3.Route, r request, more map[st
 			sm := h.GetStringMatch()
 			switch {
 			case h.GetPresentMatch():
-				ok = ok && present
+				ok = ok && present != h.GetInvertMatch()
 			case sm.GetSafeRegex() != nil:
 				ok = ok && regexp.MustCompile(`^(?:`+sm.GetSafeRegex().GetRegex()+`)$`).MatchString(value)
 			case sm.GetExact() != "":
@@ -546,7 +551,7 @@ func TestMCPRequestsAlwaysStream(t *testing.T) {
 	}
 }
 
-// A rule that reads the MCP method streams its hosts and servers; one with neither streams every route.
+// A rule that reads the MCP method or names a server streams its hosts and servers; a method rule with neither streams every route.
 func TestMCPMethodRulesStreamTheirHosts(t *testing.T) {
 	server := request{"https", "mcp.example.com", "/mcp"}
 	other := request{"https", "example.org", "/"}
@@ -562,8 +567,8 @@ func TestMCPMethodRulesStreamTheirHosts(t *testing.T) {
 		{"method on a server pattern", mcpMethodRule(nil, "*.example.com"), true, false},
 		{"method on a host", mcpMethodRule([]string{"mcp.example.com"}), true, false},
 		{"method with neither streams every route", mcpMethodRule(nil), true, true},
-		// Negative control: the compiled confinement names servers only, and reads no body.
-		{"servers only", confine, false, false},
+		// The compiled confinement names servers only: they stream, so a request without the MCP headers is MCP by its body.
+		{"servers only", confine, true, false},
 	} {
 		routes := tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelHeaders), Sections: []v1alpha1.HTTPSection{c.section}})
 		if got, _ := pickRoute(t, routes, server); got != c.server {
@@ -571,6 +576,56 @@ func TestMCPMethodRulesStreamTheirHosts(t *testing.T) {
 		}
 		if got, _ := pickRoute(t, routes, other); got != c.other {
 			t.Errorf("%s: example.org streams %v, want %v", c.name, got, c.other)
+		}
+	}
+}
+
+// Under MCP confinement a POST whose body may be JSON streams on any host, so JSON-RPC without the MCP headers is still MCP.
+func TestMCPConfinementStreamsJSONPosts(t *testing.T) {
+	host := request{"https", "api.unlisted.example.com", "/rpc"}
+	section := func(def v1alpha1.HTTPDefaultAction, rules ...v1alpha1.HTTPRule) []v1alpha1.HTTPSection {
+		return []v1alpha1.HTTPSection{{Default: v1alpha1.HTTPDefault{LLM: "allow", MCP: def, Other: "allow"}, Rules: rules}}
+	}
+	confine := v1alpha1.HTTPRule{Name: "c", Action: v1alpha1.ActionDeny, Target: v1alpha1.HTTPTarget{DestClass: []string{"mcp"}},
+		Except: []v1alpha1.HTTPException{{Target: &v1alpha1.HTTPTarget{MCP: &v1alpha1.HTTPMCPTarget{Server: []string{"mcp.example.com"}}}}}}
+	serverAllow := v1alpha1.HTTPRule{Name: "s", Action: v1alpha1.ActionAllow, Target: v1alpha1.HTTPTarget{MCP: &v1alpha1.HTTPMCPTarget{Server: []string{"mcp.example.com"}}}}
+	inExcept := v1alpha1.HTTPRule{Name: "e", Action: v1alpha1.ActionDeny, Target: v1alpha1.HTTPTarget{Host: []string{"x.example.com"}},
+		Except: []v1alpha1.HTTPException{{Target: &v1alpha1.HTTPTarget{DestClass: []string{"mcp"}}}}}
+	hostRule := v1alpha1.HTTPRule{Name: "h", Action: v1alpha1.ActionDeny, Target: v1alpha1.HTTPTarget{Host: []string{"x.example.com"}}}
+	requests := []struct {
+		name    string
+		headers map[string]string
+		want    bool // under confinement
+	}{
+		{"JSON POST", map[string]string{":method": "POST", "content-type": "application/json"}, true},
+		{"JSON POST with a charset, any case", map[string]string{":method": "POST", "content-type": "Application/JSON; charset=utf-8"}, true},
+		{"+json POST", map[string]string{":method": "POST", "content-type": "application/vnd.api+json"}, true},
+		{"POST with no Content-Type", map[string]string{":method": "POST"}, true},
+		// Negative controls: another type, and a JSON GET.
+		{"text POST", map[string]string{":method": "POST", "content-type": "text/plain"}, false},
+		{"JSON GET", map[string]string{":method": "GET", "content-type": "application/json"}, false},
+	}
+	for _, c := range []struct {
+		name     string
+		sections []v1alpha1.HTTPSection
+		confined bool
+	}{
+		{"mcp default deny", section("deny"), true},
+		{"mcp default audit", section("audit"), true},
+		{"destClass mcp rule", section("allow", confine), true},
+		{"mcp.server rule", section("allow", serverAllow), true},
+		{"mcp.method rule", []v1alpha1.HTTPSection{mcpMethodRule([]string{"mcp.example.com"})}, true},
+		{"destClass mcp in an exception", section("allow", inExcept), true},
+		// Negative controls: no policy, an mcp default of allow, and rules that never name MCP.
+		{"no policy", nil, false},
+		{"mcp default allow", section("allow", hostRule), false},
+		{"model rule", []v1alpha1.HTTPSection{modelRule("api.openai.com")}, false},
+	} {
+		routes := tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelHeaders), Sections: c.sections})
+		for _, r := range requests {
+			if got, _ := pickRouteWith(t, routes, host, r.headers); got != (c.confined && r.want) {
+				t.Errorf("%s, %s: streams %v, want %v", c.name, r.name, got, c.confined && r.want)
+			}
 		}
 	}
 }

@@ -29,7 +29,8 @@ services:
       SANDBOX_GATEWAY_SOCKET_GID: "101"
     # No API server here: the node (its pods and their policy objects) is node.yaml.
     # Decrypted TLS requests go to the mock provider's cluster, not to the real hosts.
-    # IT_VIEW=node-flipped.yaml moves l4-audit-pod to enforce, for run.sh's mode change check.
+    # IT_VIEW=node-flipped.yaml moves l4-audit-pod to enforce, for run.sh's mode change check;
+    # node-mcp.yaml puts it-pod under MCP confinement, for the MCP job.
     command: ["--dev-self-signed", "--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
               "--node-name", "it-node", "--view-file", "/etc/it/${IT_VIEW:-node.yaml}",
               "--tls-cluster", "mock_anthropic",
@@ -51,6 +52,7 @@ services:
     - certs:/certs
     - ./node.yaml:/etc/it/node.yaml:ro
     - ./generated/node-flipped.yaml:/etc/it/node-flipped.yaml:ro
+    - ./generated/node-mcp.yaml:/etc/it/node-mcp.yaml:ro
     # The capture config the routes follow, written by run.sh; none at start, so every route streams.
     - ./generated/capture:/run/sandbox-gateway-capture:ro
     - envoy-admin:/run/sandbox-gateway

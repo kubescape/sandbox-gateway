@@ -158,7 +158,7 @@ func (r request) matchMCPServer(t *v1alpha1.HTTPTarget) (bool, bool) {
 	return true, r.mcp != nil && slices.ContainsFunc(t.MCP.Server, func(p string) bool { return matchHost(p, r.host) })
 }
 
-// matchMCPMethod: a deny needs any call listed, an allow every call; an unknown method satisfies a deny only, and no body skips it.
+// matchMCPMethod: a deny needs any call listed, an allow every call; an unknown method satisfies a deny only, and no body runs no listed method.
 func (r request) matchMCPMethod(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
 	if t.MCP == nil || len(t.MCP.Method) == 0 {
 		return false, false
@@ -169,6 +169,8 @@ func (r request) matchMCPMethod(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) 
 		return true, false
 	case m.Unreadable || m.Truncated:
 		return true, deny
+	case len(m.Calls) == 0 && deny:
+		return true, false // a method deny must not block the stream open or close of its server
 	case len(m.Calls) == 0:
 		return false, false
 	}

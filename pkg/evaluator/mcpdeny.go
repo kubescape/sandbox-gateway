@@ -42,7 +42,7 @@ func (*Evaluator) MCPDenyResponse(r plugin.MCPRequest, v plugin.Verdict) (int, h
 	}
 	h := http.Header{}
 	h.Set("Content-Type", "application/json")
-	unanswered := r.Truncated || slices.ContainsFunc(r.Calls, func(c plugin.MCPCall) bool { return c.Unreadable })
+	unanswered := r.Truncated || r.Unreadable || slices.ContainsFunc(r.Calls, func(c plugin.MCPCall) bool { return c.Unreadable })
 	switch {
 	case len(out) == 0 || unanswered:
 		return http.StatusForbidden, h, mustJSON(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: e})

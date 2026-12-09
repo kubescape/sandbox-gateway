@@ -1,8 +1,15 @@
 package extproc
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
+	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/sandbox-gateway/internal/sse"
@@ -25,6 +32,9 @@ type MCPRecord struct {
 	ServerRequests   []string `json:"server_requests,omitempty"`   // methods of the requests among them
 }
 
+// maxInflated caps what a compressed request body is decoded to; past it the body is unreadable.
+const maxInflated = 16 << 20
+
 // mcpState follows one transaction's MCP headers, its JSON-RPC body as it streams, and its event-stream response.
 type mcpState struct {
 	version    string
@@ -32,12 +42,16 @@ type mcpState struct {
 	methods    []string // the non-empty Mcp-Method headers
 	streamable bool     // a POST that accepts both JSON and an event stream, as MCP clients send
 	sseOnly    bool     // the client accepts an event stream and not JSON
-	encoded    bool     // the body has a content encoding or charset the scanner cannot read
-	jsonBody   bool     // the Content-Type is JSON, or there is none
-	charset    bool     // the Content-Type names a charset that is not UTF-8
-	head       []byte   // the body's first bytes, to spot UTF-16 and UTF-32
+	coding     string   // the one content coding the scanner undoes (gzip or deflate), or none
+	badCoding  bool     // a content coding it cannot undo, or one that failed
+	jsonBody   bool     // some Content-Type mentions JSON, or there is none
+	charset    charsetKind
+	highBytes  bool   // the decoded body has a NUL or a byte over 0x7f
+	head       []byte // the decoded body's first bytes, to spot UTF-16 and UTF-32
 	sawBody    bool
 	body       jsonrpc.Scanner
+	inflate    *inflater          // decodes a compressed body; it owns head, highBytes and body until finish
+	finished   bool               // the body is read: later bytes are not
 	fixed      bool               // the class is fixed: req is the request's class from then on
 	req        *plugin.MCPRequest // what Evaluate and block got: nil for a model request or before Classify returns
 	rec        *MCPRecord
@@ -54,30 +68,117 @@ func (m *mcpState) headersSeen(method string, h http.Header) {
 	jsonType, sse := accepts(h, "application/json"), accepts(h, "text/event-stream")
 	m.streamable = method == http.MethodPost && jsonType && sse
 	m.sseOnly = sse && !jsonType && !accepts(h, "application/*") && !accepts(h, "*/*")
-	m.encoded, m.charset, m.jsonBody = encodedBody(h), foreignCharset(h), jsonContent(h)
+	m.coding, m.badCoding = contentCoding(h)
+	m.charset, m.jsonBody = bodyCharset(h), jsonContent(h)
 }
 
-// jsonContent reports a JSON Content-Type, or none.
+// contentCoding returns the one coding the scanner can undo, or bad for any other coding or more than one.
+func contentCoding(h http.Header) (coding string, bad bool) {
+	var all []string
+	for _, v := range h.Values("Content-Encoding") {
+		for ce := range strings.SplitSeq(v, ",") {
+			if ce = strings.ToLower(strings.TrimSpace(ce)); ce != "" && ce != "identity" {
+				all = append(all, ce)
+			}
+		}
+	}
+	switch {
+	case len(all) == 0:
+		return "", false
+	case len(all) == 1 && (all[0] == "gzip" || all[0] == "x-gzip" || all[0] == "deflate"):
+		return all[0], false
+	}
+	return "", true
+}
+
+// charsetKind is how far the scanner, which reads UTF-8, can read a declared charset.
+type charsetKind int
+
+const (
+	charsetUTF8    charsetKind = iota // none, or UTF-8
+	charsetASCII                      // ASCII-compatible: read as is while the body is 7-bit
+	charsetForeign                    // UTF-7, UTF-16, UTF-32, any other, or one that does not parse
+)
+
+// asciiCharsets are charsets whose 7-bit bytes are ASCII; a prefix ends in "-" or "125".
+var asciiCharsets = []string{"us-ascii", "ascii", "ansi_x3.4-1968", "utf8", "latin1", "latin-1", "l1", "cp819", "koi8-r", "koi8-u",
+	"iso-8859-", "iso8859-", "iso_8859-", "windows-125", "cp125"}
+
+// bodyCharset is the least readable charset any Content-Type names.
+func bodyCharset(h http.Header) charsetKind {
+	worst := charsetUTF8
+	for _, v := range h.Values("Content-Type") {
+		_, params, err := mime.ParseMediaType(v)
+		if err != nil {
+			if strings.Contains(strings.ToLower(v), "charset") {
+				return charsetForeign
+			}
+			continue
+		}
+		cs, ok := params["charset"]
+		if !ok {
+			continue
+		}
+		cs = strings.ToLower(strings.TrimSpace(cs))
+		switch {
+		case cs == "utf-8":
+		case charsetListed(asciiCharsets, cs):
+			worst = max(worst, charsetASCII)
+		default:
+			return charsetForeign
+		}
+	}
+	return worst
+}
+
+// charsetListed reports cs equal to an entry, or extending an entry that ends in "-" or "125".
+func charsetListed(entries []string, cs string) bool {
+	for _, e := range entries {
+		if cs == e || ((strings.HasSuffix(e, "-") || strings.HasSuffix(e, "125")) && strings.HasPrefix(cs, e) && len(cs) > len(e)) {
+			return true
+		}
+	}
+	return false
+}
+
+// jsonContent reports a Content-Type that mentions JSON in any value, or none, as the routes stream them.
 func jsonContent(h http.Header) bool {
-	ct := h.Get("Content-Type")
-	if ct == "" {
+	vs := h.Values("Content-Type")
+	if len(vs) == 0 {
 		return true
 	}
-	t, _, _ := strings.Cut(ct, ";")
-	t = strings.ToLower(strings.TrimSpace(t))
-	return t == "application/json" || strings.HasSuffix(t, "+json")
+	for _, ct := range vs {
+		if strings.TrimSpace(ct) == "" || strings.Contains(strings.ToLower(ct), "json") {
+			return true
+		}
+	}
+	return false
 }
 
-// wideJSON: a JSON body with a charset other than UTF-8, or in UTF-16 or UTF-32 (a wide byte order mark, or NULs around a JSON start).
-func (m *mcpState) wideJSON() bool {
+// badBytes: the body's bytes are not UTF-8 the scanner can read, by its coding or its charset.
+func (m *mcpState) badBytes() bool {
+	return m.badCoding || m.charset == charsetForeign || (m.charset == charsetASCII && m.highBytes)
+}
+
+// unreadableJSON: a JSON body the scanner cannot read: a coding or charset it cannot undo, or UTF-16 or UTF-32 (a wide byte order mark, or NULs around a JSON start).
+func (m *mcpState) unreadableJSON() bool {
 	if !m.sawBody || !m.jsonBody {
 		return false
 	}
-	if m.charset || bytes.HasPrefix(m.head, []byte{0xfe, 0xff}) || bytes.HasPrefix(m.head, []byte{0xff, 0xfe}) {
+	if m.badBytes() || hasPrefix(m.head, "\xfe\xff", "\xff\xfe", "\x00\x00\xfe\xff") {
 		return true
 	}
 	rest := bytes.Trim(m.head, "\x00")
 	return len(rest) > 0 && len(rest) < len(m.head) && strings.IndexByte("{[ \t\r\n", rest[0]) >= 0
+}
+
+func hasPrefix(b []byte, prefixes ...string) bool {
+	for _, p := range prefixes {
+		if bytes.HasPrefix(b, []byte(p)) {
+			return true
+		}
+	}
+	return false
 }
 
 // accepts reports whether an Accept header lists the media type.
@@ -93,20 +194,55 @@ func accepts(h http.Header, mediaType string) bool {
 	return false
 }
 
-// write feeds a request body chunk to the scanner.
+// write feeds a request body chunk to the scanner, through the decoder for a compressed body.
 func (m *mcpState) write(chunk []byte) {
-	m.sawBody = m.sawBody || len(chunk) > 0
-	if n := min(4-len(m.head), len(chunk)); n > 0 {
-		m.head = append(m.head, chunk[:n]...)
+	if len(chunk) == 0 || m.finished {
+		return
 	}
-	_, _ = m.body.Write(chunk)
+	m.sawBody = true
+	switch {
+	case m.badCoding:
+		// Bytes the scanner cannot read: not scanned.
+	case m.coding != "":
+		if m.inflate == nil {
+			m.inflate = newInflater(m.coding, m.scan)
+		}
+		_, _ = m.inflate.pw.Write(chunk) // returns once the decoder has taken the chunk, or has stopped
+	default:
+		m.scan(chunk)
+	}
+}
+
+// scan reads decoded body bytes.
+func (m *mcpState) scan(p []byte) {
+	if n := min(4-len(m.head), len(p)); n > 0 {
+		m.head = append(m.head, p[:n]...)
+	}
+	if m.charset == charsetASCII && !m.highBytes {
+		m.highBytes = slices.ContainsFunc(p, func(c byte) bool { return c == 0 || c >= 0x80 })
+	}
+	_, _ = m.body.Write(p)
+}
+
+// finish ends the body: the decoder, if any, has read all it got and its fields are the caller's again.
+func (m *mcpState) finish() {
+	if m.finished {
+		return
+	}
+	m.finished = true
+	if m.inflate != nil {
+		_ = m.inflate.pw.Close()
+		<-m.inflate.done
+		m.badCoding = m.badCoding || m.inflate.err != nil
+	}
 }
 
 // request is the request as the evaluator sees it, nil without MCP headers, a JSON-RPC body or a JSON body it cannot read; unsent: the route did not send the body.
 func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
+	m.finish()
 	msg := m.body.Message()
 	rpc := msg.IsJSONRPC()
-	if m.version == "" && !m.hasSession && len(m.methods) == 0 && !m.streamable && !rpc && !m.wideJSON() {
+	if m.version == "" && !m.hasSession && len(m.methods) == 0 && !m.streamable && !rpc && !m.unreadableJSON() {
 		return nil
 	}
 	r := &plugin.MCPRequest{ProtocolVersion: m.version, HasSession: m.hasSession, EventStream: m.sseOnly}
@@ -119,7 +255,7 @@ func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
 		}
 	}
 	// A body not read in full, or a method header it contradicts, hides what the server will run.
-	if unsent || (m.sawBody && (m.encoded || !msg.Complete || msg.Trailing || !rpc)) {
+	if unsent || (m.sawBody && (m.badBytes() || !msg.Complete || msg.Trailing || !rpc)) {
 		r.Unreadable = true
 	}
 	for _, want := range m.methods {
@@ -130,11 +266,11 @@ func (m *mcpState) request(unsent bool) *plugin.MCPRequest {
 	return r
 }
 
-// classify fixes the class once Classify has run: a model request is not MCP, nor is one to a provider host unless its body is JSON-RPC or absent.
+// classify fixes the class once Classify has run: a model request is not MCP, nor is one to a provider host unless its body is JSON-RPC.
 func (m *mcpState) classify(provider string, hasModel, unsent bool) *plugin.MCPRequest {
+	m.finish()
 	m.fixed, m.req = true, nil
-	rpcOrNoBody := m.body.Message().IsJSONRPC() || (!m.sawBody && !unsent)
-	if !hasModel && (provider == "" || rpcOrNoBody) {
+	if !hasModel && (provider == "" || m.body.Message().IsJSONRPC()) {
 		m.req = m.request(unsent)
 	}
 	return m.req
@@ -143,6 +279,63 @@ func (m *mcpState) classify(provider string, hasModel, unsent bool) *plugin.MCPR
 // fix fixes the class as it stands, not MCP when Classify never returned, so the deny and the record agree.
 func (m *mcpState) fix() {
 	m.fixed = true
+}
+
+// inflater decodes a compressed body on its own goroutine, handing the decoded bytes to scan.
+type inflater struct {
+	pw   *io.PipeWriter
+	done chan struct{}
+	err  error // set before done closes
+}
+
+var (
+	errInflateDone    = errors.New("extproc: decoder stopped")
+	errInflateTooBig  = errors.New("extproc: decoded body over the cap")
+	errInflateTrailer = errors.New("extproc: data after the compressed body")
+)
+
+func newInflater(coding string, scan func([]byte)) *inflater {
+	pr, pw := io.Pipe()
+	f := &inflater{pw: pw, done: make(chan struct{})}
+	go func() {
+		defer close(f.done)
+		f.err = inflate(coding, pr, scan)
+		_ = pr.CloseWithError(errInflateDone) // a writer returns at once from then on
+	}()
+	return f
+}
+
+// inflate decodes r to scan, up to maxInflated bytes; a coding that fails, runs over or is followed by data is an error.
+func inflate(coding string, r io.Reader, scan func([]byte)) error {
+	br := bufio.NewReader(r) // the decoders read from it as is, so data after the stream stays in it
+	var dec io.Reader
+	var err error
+	if coding == "deflate" {
+		dec, err = zlib.NewReader(br)
+	} else {
+		dec, err = gzip.NewReader(br)
+	}
+	if err != nil {
+		return err
+	}
+	n, err := io.CopyN(scanWriter(scan), dec, maxInflated+1)
+	switch {
+	case n > maxInflated:
+		return errInflateTooBig
+	case !errors.Is(err, io.EOF):
+		return err
+	}
+	if _, err := br.ReadByte(); err == nil {
+		return errInflateTrailer
+	}
+	return nil
+}
+
+type scanWriter func([]byte)
+
+func (w scanWriter) Write(p []byte) (int, error) {
+	w(p)
+	return len(p), nil
 }
 
 // methodsAre reports whether calls hold a method and every method is want.

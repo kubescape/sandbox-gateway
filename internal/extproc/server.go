@@ -452,6 +452,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	t := &txn{ctx: ctx}
+	defer t.mcp.finish() // stops a body decoder still running
 	defer func() {
 		if t.admitted {
 			s.limits.release(t.admittedPod)

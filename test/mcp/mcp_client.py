@@ -4,7 +4,8 @@ Connects to https://<host>/mcp over streamable HTTP, trusting only the gateway
 CA, lists the tools and calls one. Prints one JSON line: the outcome, and for
 an error the JSON-RPC code and message the SDK raised. With "wait" first, it
 retries one plain ping until the gateway answers, for a processor that just
-restarted.
+restarted. "ping" sends that ping once, with no MCP header and an accept of JSON
+only, and prints the answer; "plain" sends a GET with no MCP shape.
 
 There is no redirect in the integration stack, so this client does its job:
 *.example.com resolves to 127.0.0.1, where entrypoint.sh relays port 443 to
@@ -60,6 +61,21 @@ def wait(host):
             time.sleep(1)
 
 
+def ping(host):
+    with httpx2.Client(verify=CA, timeout=10) as c:
+        r = c.post(f"https://{host}/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"accept": "application/json"})
+        try:
+            body = r.json()
+        except ValueError:
+            body = r.text[:200]
+        print(json.dumps({"host": host, "status": r.status_code, "body": body}), flush=True)
+
+
+def plain(host):
+    with httpx2.Client(verify=CA, timeout=10) as c:
+        print(json.dumps({"host": host, "status": c.get(f"https://{host}/").status_code}), flush=True)
+
+
 def relay_up():
     for _ in range(50):
         try:
@@ -71,8 +87,8 @@ def relay_up():
 
 def main():
     relay_up()
-    if sys.argv[1] == "wait":
-        wait(sys.argv[2])
+    if sys.argv[1] in ("wait", "ping", "plain"):
+        {"wait": wait, "ping": ping, "plain": plain}[sys.argv[1]](sys.argv[2])
         return
     host = sys.argv[1]
     out = {"host": host}
