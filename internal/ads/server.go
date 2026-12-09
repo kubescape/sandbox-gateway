@@ -764,8 +764,8 @@ func (st *stream) renew() {
 				continue
 			}
 		}
-		if errors.Is(err, ca.ErrIntermediateExpired) {
-			refused, why = append(refused, name), err // Envoy's copy has expired too
+		if errors.Is(err, ca.ErrIntermediateExpired) || errors.Is(err, ca.ErrNameConstrained) {
+			refused, why = append(refused, name), err // Envoy's copy has expired too, or the new intermediate may not sign it
 			continue
 		}
 		if err != nil {

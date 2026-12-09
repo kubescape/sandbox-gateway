@@ -10,7 +10,7 @@
 # kernel tables.
 #
 # The node controller's rules are watched too: a leaf minted on demand for any SNI over
-# ADS; a refused name, an IP-literal SNI and a ClientHello with no SNI failing at once; a
+# ADS, an in-cluster service name included; a refused name, an IP-literal SNI and a ClientHello with no SNI failing at once; a
 # handshake whose leaf never comes bounded by transport_socket_connect_timeout; the plain
 # HTTP and L4 chains to the original destination; the health listener's three paths; leaf
 # renewal; a node controller restart under a live connection; a node controller outage; a
@@ -310,6 +310,15 @@ echo "minted: $minted_before -> $minted_after"
 # Wait for this request's own line; an earlier TLS line may be logged first.
 envoylog access '"sni":"any-' tls-access.json
 grep -q '"chain":"tls"' generated/tls-access.json
+
+echo "--- an in-cluster service name is minted when the intermediate's constraints allow it"
+# The stand-in intermediate has no name constraints, as a narrowed operator's allows every service but its own.
+"${COMPOSE[@]}" run --rm -T client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
+  --host "svc-$RANDOM.default.svc.cluster.local" --wait 0 | tee generated/incluster-sni.json
+grep -q '"stop_reason":"end_turn"' generated/incluster-sni.json
+grep -q '"leaf_issuer":"Kubescape Sandbox Gateway' generated/incluster-sni.json
+ncstats | grep -Eo '"RefusedInCluster":[0-9]+' | tee generated/refused-incluster.txt
+grep -q '"RefusedInCluster":0' generated/refused-incluster.txt
 
 echo "--- Envoy sends its access log to the node controller, which touches each SNI"
 until_stats '"access_log":\{[^}]*"touched":[1-9]'
