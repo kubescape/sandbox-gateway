@@ -24,7 +24,7 @@
 # while an idle one is released. The failure reports: a pinned client, Redis over TLS, a
 # handshake closed with nothing sent, a refused name and an mTLS upstream each land in their
 # bucket for their pod and host; a flood stays within the caps; and with the node controller
-# down Envoy drops its log entries instead of buffering them.
+# down, or with a bootstrap from before the access_log cluster, Envoy's memory stays flat.
 #
 # Protocol detection, in both modes: a request line over 8 KiB reaches the HTTP chain, a split
 # ClientHello gets its leaf, a mixed-case SNI gets one lowercase leaf. With the module only
@@ -1394,6 +1394,10 @@ for i in 1 2; do
 done
 cat generated/pinned.txt
 until_failure "$pinned" "it-pod handshake_failed 2"
+# Over TLS 1.3 OpenSSL sends that alert in the clear where Envoy expects a record under the handshake keys,
+# so Envoy logs a bad record MAC; over TLS 1.2 the alert is readable as unknown_ca. Both are handshake_failed.
+"${COMPOSE[@]}" run --rm -T --no-deps curl -sS -o /dev/null --tls-max 1.2 --connect-to "$pinned:443:envoy:18443" "https://$pinned/" 2>/dev/null && exit 1
+until_failure "$pinned" "it-pod handshake_failed 3"
 ncstats | grep -Eo '"lastHandshakeFailure":"[^"]*"' | tee generated/pinned-reason.txt
 grep -q 'UNKNOWN_CA' generated/pinned-reason.txt
 # Negative control: the same client trusting the gateway's CA counts nothing.
@@ -1404,7 +1408,10 @@ no_failure "$trusted"
 # Redis over TLS: the decrypted bytes are not HTTP. Negative control: HTTP over the same chain.
 out=$(tlsc client --host "redis-$n.example.com" --send '*1\r\n$4\r\nPING\r\n')
 echo "redis: $out"
-echo "$out" | grep -q '^response HTTP/1.1 400'
+# Envoy answers 400 and closes at once; the client may read the answer or only the close.
+echo "$out" | grep -Eq '^(response HTTP/1.1 400|error EOF)'
+envoylog access "\"sni\":\"redis-$n.example.com\"" redis-access.json
+grep -q '"flags":"DPE"' generated/redis-access.json
 until_failure "redis-$n.example.com" "it-pod not_http_over_tls 1"
 out=$(tlsc client --host "http-$n.example.com")
 echo "http: $out"
@@ -1432,7 +1439,7 @@ echo "$out" | grep -q '^response HTTP/1.1 '
 no_failure "api-$n.svc.example.com"
 
 echo "--- failure reports: a flood of unique failures stays within the caps"
-heap() { ncget /debug/vars | grep -Eo '"HeapAlloc":[0-9]+' | grep -Eo '[0-9]+$'; }
+heap() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget http://node-controller:9101/debug/vars 2>/dev/null | grep -Eo '"HeapAlloc":[0-9]+' | grep -Eo '[0-9]+$'; }
 before=$(heap)
 raw client --hello --sni "flood-$n-%d.svc.cluster.local" --count 10000 | awk '{print $1}' | sort | uniq -c
 for _ in $(seq 1 20); do [ "$(failstat failures)" -ge 10000 ] && break; sleep 1; done
@@ -1446,24 +1453,48 @@ echo "node controller heap: $before -> $after bytes"
 [ "$(ncstats | grep -o '"pod":"it-pod"' | wc -l)" -le 16 ]
 [ "$after" -lt $((before + 32 * 1024 * 1024)) ]
 # The pinned client's pair has the higher count, so the flood's singles went first.
-until_failure "$pinned" "it-pod handshake_failed 2"
+until_failure "$pinned" "it-pod handshake_failed 3"
 
-echo "--- failure reports: with the node controller down, Envoy drops its log entries instead of buffering them"
+echo "--- failure reports: with the node controller down, Envoy's log does not grow its memory"
 # A cached name keeps working while the node controller is down; the client refuses its leaf each time.
-dropped=$(counter access_logs.grpc_access_log.logs_dropped); dropped=${dropped:-0}
+# Envoy hands each flush to a stream that fails to connect and is dropped (pending_failure_eject).
+ejected=$(counter cluster.access_log.upstream_rq_pending_failure_eject); ejected=${ejected:-0}
 "${COMPOSE[@]}" stop node-controller >/dev/null 2>&1
 mem=$(counter server.memory_allocated)
 tlsc client --host "$trusted" --ca none --count 3000 | awk '{print $1}' | sort | uniq -c
 sleep 3
-now_dropped=$(counter access_logs.grpc_access_log.logs_dropped); now_mem=$(counter server.memory_allocated)
-echo "logs_dropped: $dropped -> $now_dropped; Envoy memory_allocated: $mem -> $now_mem"
-[ "${now_dropped:-0}" -gt $((dropped + 1000)) ]
+now_ejected=$(counter cluster.access_log.upstream_rq_pending_failure_eject); now_mem=$(counter server.memory_allocated)
+echo "pending_failure_eject: $ejected -> $now_ejected; Envoy memory_allocated: $mem -> $now_mem"
+[ "${now_ejected:-0}" -gt "$ejected" ]
 [ "$now_mem" -lt $((mem + 8 * 1024 * 1024)) ]
 NC_NAME_CAP=1000 "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
 until_stats '"listeners":\{"acked":"[0-9a-f]+"'
 # Back up, the log reaches the new node controller.
 tlsc client --host "$trusted" --ca none | grep -q '^handshake_failed'
 until_failure "$trusted" "it-pod handshake_failed 1"
+
+echo "--- failure reports: with a bootstrap from before the access_log cluster, Envoy drops log entries instead of buffering them"
+# No cluster, no stream: the listener's HTTP-typed entries stop at its 16 KiB buffer and are counted as dropped.
+# TCP-typed entries have no such check and would grow Envoy's memory with every connection.
+awk '/^  - name: access_log$/ {skip = 1; next} skip && /^  - name: / {skip = 0} skip && /^  # / {next} !skip' generated/envoy.yaml > generated/envoy-nolog.yaml
+! grep -q 'name: access_log$' generated/envoy-nolog.yaml
+grep -q 'name: node_controller' generated/envoy-nolog.yaml
+ENVOY_CONFIG=envoy-nolog.yaml "${COMPOSE[@]}" up -d --no-deps envoy >/dev/null 2>&1
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 60s >/dev/null
+skew=skew-$n.example.com
+tlsc client --host "$skew" | grep -q '^response ' # minted and cached
+# A first round fills the buffers and warms Envoy; the next must not move its memory.
+tlsc client --host "$skew" --ca none --count 1000 | awk '{print $1}' | sort | uniq -c
+sleep 3
+mem=$(counter server.memory_allocated); dropped=$(counter access_logs.grpc_access_log.logs_dropped); dropped=${dropped:-0}
+tlsc client --host "$skew" --ca none --count 3000 | awk '{print $1}' | sort | uniq -c
+sleep 3
+now_mem=$(counter server.memory_allocated); now_dropped=$(counter access_logs.grpc_access_log.logs_dropped)
+echo "logs_dropped: $dropped -> $now_dropped; Envoy memory_allocated: $mem -> $now_mem"
+[ "${now_dropped:-0}" -ge $((dropped + 2900)) ]
+[ "$now_mem" -lt $((mem + 1024 * 1024)) ]
+"${COMPOSE[@]}" up -d --no-deps envoy >/dev/null 2>&1
+"${COMPOSE[@]}" run --rm -T --no-deps client streamcheck --addr envoy:18443 --ca /certs/ca.crt --wait 60s >/dev/null
 
 echo "--- failure reports: an upstream that wants a client certificate fails its TLS"
 NC_TLS_CLUSTER=orig_dst_tls "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1

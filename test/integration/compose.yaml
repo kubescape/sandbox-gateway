@@ -175,7 +175,8 @@ services:
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - envoy-admin:/run/sandbox-gateway
-    - ./generated/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    # ENVOY_CONFIG=envoy-nolog.yaml is a bootstrap from before the access_log cluster, for run.sh's skew check.
+    - ./generated/${ENVOY_CONFIG:-envoy.yaml}:/etc/envoy/envoy.yaml:ro
     - ../../deploy/envoy/run-envoy.sh:/etc/envoy/run-envoy.sh:ro
     # orig_dst_tls trusts /etc/ssl/certs/ca-certificates.crt: here, the mock's CA only.
     - upstream-certs:/etc/ssl/certs:ro
