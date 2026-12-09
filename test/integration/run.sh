@@ -1404,13 +1404,15 @@ fi
 
 # The failure reports, as the debug page shows them (with no API server there is no status object).
 # failures HOST: "<pod> <kind> <count>" for each report entry naming HOST.
-failures() { ncstats | grep -Eo "\"pod\":\"[^\"]*\",\"host\":\"$1\",\"kind\":\"[a-z_]*\",\"count\":[0-9]+" | sed -E 's/"pod":"([^"]*)","host":"[^"]*","kind":"([a-z_]*)","count":([0-9]+)/\1 \2 \3/' || true; }
+# The report itself: the status object shows the same entries.
+report() { ncstats | grep -Eo '"failure_report":\{"failures":(\[[^]]*\]|null)' || true; }
+failures() { report | grep -Eo "\"pod\":\"[^\"]*\",\"host\":\"$1\",\"kind\":\"[a-z_]*\",\"count\":[0-9]+" | sed -E 's/"pod":"([^"]*)","host":"[^"]*","kind":"([a-z_]*)","count":([0-9]+)/\1 \2 \3/' || true; }
 # until_failure HOST WANT: waits up to 20s for HOST's entry to be WANT; Envoy flushes its access log every second.
 until_failure() { local out; for _ in $(seq 1 20); do out=$(failures "$1"); [ "$out" = "$2" ] && { echo "$1: $out"; return 0; }; sleep 1; done; echo "FAIL: $1: '$out', want '$2'"; return 1; }
 # no_failure HOST: after the log had time to arrive, nothing names HOST.
 no_failure() { sleep 3; local out; out=$(failures "$1"); [ -z "$out" ] || { echo "FAIL: $1 counted: $out"; return 1; }; echo "$1: nothing, as it should be"; }
 failstat() { ncstats | grep -Eo '"failures":\{[^}]*\}' | grep -Eo "\"$1\":[0-9]+" | grep -Eo '[0-9]+$' || echo 0; }
-tlsc() { local svc=$1; shift; "${COMPOSE[@]}" run --rm -T --no-deps "$svc" tlsclient --addr envoy:18443 "$@" 2>&1 | grep -E '^(handshake_failed|closed|response|error)' || true; }
+tlsc() { local svc=$1; shift; "${COMPOSE[@]}" run --rm -T --no-deps "$svc" tlsclient --addr envoy:18443 "$@" 2>&1 | grep -E '^(handshake_failed|closed|response|reset|error)' || true; }
 
 echo "--- failure reports: each failure lands in its bucket, per pod and host"
 # A fresh node controller with room for this check's names (the cap check above filled 24).
@@ -1497,7 +1499,7 @@ echo "node controller heap: $before -> $after bytes"
 [ "$(failstat kept)" -le 64 ]
 [ "$(failstat evicted)" -ge $((10000 - 16)) ]
 [ "$(failstat dropped)" -ge $((10000 - 16)) ]
-[ "$(ncstats | grep -o '"pod":"it-pod"' | wc -l)" -le 16 ]
+[ "$(report | grep -o '"pod":"it-pod"' | wc -l)" -le 16 ]
 [ "$after" -lt $((before + 32 * 1024 * 1024)) ]
 # The pinned client's pair has the higher count, so the flood's singles went first.
 until_failure "$pinned" "it-pod handshake_failed 3"
