@@ -198,6 +198,11 @@ func TestNetnsSettingsAreChecked(t *testing.T) {
 		{NetnsUpstream: true, NetnsLinkDir: "/run/../netns"},
 		{NetnsUpstream: true, NetnsLinkDir: "/run/%START_TIME%"},
 		{NetnsUpstream: true, NetnsLinkDir: "/"},
+		{TLSCluster: OrigDstTLSNetnsCluster},
+		{TLSCluster: OrigDstNetnsCluster},
+		{PlainCluster: OrigDstNetnsCluster},
+		{NoSNICluster: OrigDstTLSNetnsCluster},
+		{ExtProcCluster: OrigDstNetnsCluster},
 	} {
 		if _, err := c.Egress(nil, nil); err == nil {
 			t.Errorf("%+v: accepted", c)
@@ -206,6 +211,14 @@ func TestNetnsSettingsAreChecked(t *testing.T) {
 	// A test stack's mock cluster is allowed: it is not the node's original destination.
 	if _, err := (Config{NetnsUpstream: true, TLSCluster: "mock"}).Egress(nil, nil); err != nil {
 		t.Fatal(err)
+	}
+	// With netns upstream off, Routes and Health refuse a netns cluster too.
+	off := Config{TLSCluster: OrigDstTLSNetnsCluster}
+	if _, err := off.Routes(RouteInput{}); err == nil {
+		t.Error("Routes accepted orig_dst_tls_netns with netns upstream off")
+	}
+	if _, err := off.Health(nil); err == nil {
+		t.Error("Health accepted orig_dst_tls_netns with netns upstream off")
 	}
 }
 

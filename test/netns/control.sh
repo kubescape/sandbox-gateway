@@ -4,7 +4,7 @@
 set -eu
 sed "s/FACTORY/$1/" /etc/netns/control.yaml >/tmp/control.yaml
 setpriv --reuid=101 --regid=101 --clear-groups --inh-caps=-all --bounding-set=-all,+sys_admin -- \
-  envoy-netns-launch --inh-caps +sys_admin --ambient-caps +sys_admin -- envoy -c /tmp/control.yaml --disable-hot-restart --log-level warn >/tmp/control.log 2>&1 &
+  envoy-netns-launch -- -c /tmp/control.yaml --disable-hot-restart --log-level warn >/tmp/control.log 2>&1 &
 pid=$!
 for _ in $(seq 1 50); do
   ip netns exec a netnsecho client -proto http -addr 10.99.1.1:28443 -host 10.99.0.1:8443 -want 10.99.1.2 >/dev/null 2>&1 && break

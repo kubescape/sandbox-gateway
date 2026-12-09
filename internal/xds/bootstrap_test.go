@@ -188,31 +188,13 @@ func runEnvoy(t *testing.T, cgroupFile, cgroupValue string, env ...string) (heap
 	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Stands in for setpriv: prints its own arguments, then runs what follows --.
-	if err := os.WriteFile(launch, []byte("#!/bin/sh\nwhile [ \"$1\" != -- ]; do printf 'launch %s\\n' \"$1\"; shift; done\nshift\nexec \"$@\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// The effective set the script reads after the launcher: CAPEFF=<hex> in env, default SYS_ADMIN only.
-	capEff := "0000000000200000"
-	var rest []string
-	for _, e := range env {
-		if v, ok := strings.CutPrefix(e, "CAPEFF="); ok {
-			capEff = v
-			continue
-		}
-		rest = append(rest, e)
-	}
-	env = rest
-	proc := filepath.Join(dir, "proc")
-	if err := os.MkdirAll(filepath.Join(proc, "self"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(proc, "self", "status"), []byte("Name:\tsh\nCapInh:\t0000000000200000\nCapEff:\t"+capEff+"\n"), 0o644); err != nil {
+	// Stands in for the launcher: prints "launch" and its arguments.
+	if err := os.WriteFile(launch, []byte("#!/bin/sh\necho launch \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	rendered := filepath.Join(dir, "envoy.yaml")
 	cmd := exec.Command("sh", "../../deploy/envoy/run-envoy.sh", "--log-level", "info")
-	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub, "ENVOY_NETNS_LAUNCH=" + launch, "PROC_DIR=" + proc,
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub, "ENVOY_NETNS_LAUNCH=" + launch,
 		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered}, env...)
 	out, err := cmd.Output()
 	if err != nil {
@@ -251,28 +233,28 @@ func TestRunEnvoySetsTheHeapFromTheMemoryLimit(t *testing.T) {
 }
 
 func TestRunEnvoyRaisesSysAdminOnlyForNetns(t *testing.T) {
-	launched := "launch --inh-caps\nlaunch +sys_admin\nlaunch --ambient-caps\nlaunch +sys_admin\n-c "
 	for _, tt := range []struct {
 		env  []string
 		want string
 	}{
 		{nil, "-c "},
 		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=false"}, "-c "},
-		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=true"}, launched},
+		// The launcher is the last step, and gets only Envoy's arguments.
+		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=true"}, "launch -- -c "},
 	} {
 		_, args, err := runEnvoy(t, "memory.max", "1000000000", tt.env...)
 		if err != nil || !strings.HasPrefix(args, tt.want) || !strings.HasSuffix(args, "--disable-hot-restart --log-level info") {
 			t.Errorf("%v: got %q, err %v; want it to start %q", tt.env, args, err, tt.want)
 		}
 	}
-	// The launcher could not raise it (no SYS_ADMIN in the container, or no-new-privileges): refuse to start.
-	for _, capEff := range []string{"0000000000000000", "0000000000001000", ""} {
-		if _, args, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "CAPEFF="+capEff); err == nil {
-			t.Errorf("CapEff %q: Envoy started without CAP_SYS_ADMIN: %q", capEff, args)
-		}
-	}
 	if _, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=yes"); err == nil {
 		t.Error("SANDBOX_GATEWAY_NETNS_UPSTREAM=yes was accepted")
+	}
+	// Refusals come before the launcher: it never starts on a bad heap limit.
+	_, _, err := runEnvoy(t, "memory.max", "max", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "no container memory limit") {
+		t.Errorf("no limit with the launcher: got %v", err)
 	}
 }
 

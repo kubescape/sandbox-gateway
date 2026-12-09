@@ -16,6 +16,7 @@ Envoy 1.40 is the minimum version. CI runs 1.40.2.
 | --- | --- |
 | `cmd/node-controller` | Delta ADS server. Serves Envoy its listeners and mints a leaf certificate on demand for each SNI, under a node-wide cap and mint rate limit. See [docs/features/node-controller.md](docs/features/node-controller.md). |
 | `cmd/processor` | Envoy external processor (`ext_proc`, full duplex streamed). Finds the pod that sent each request, parses requests and streamed responses, runs the stall watchdog, writes one record per transaction. See [docs/features/processor.md](docs/features/processor.md). |
+| `cmd/envoy-netns-launch` | Starts Envoy with `CAP_SYS_ADMIN` for upstream connections in the pod's network namespace; it runs nothing but `/usr/local/bin/envoy`. See [docs/features/node-controller.md](docs/features/node-controller.md). |
 | `pkg/plugin` | The interface an evaluator implements (contract C6), and the registry a build adds its evaluator to. |
 | `pkg/processor` | The processor program, for builds that add an exporter or an evaluator. |
 | `pkg/evaluator`, `pkg/providers` | The rule evaluator, and its provider registry: which hosts are model providers, where each puts the model, and each one's deny and stream-error shapes (from armoapi-go `armotypes/aiproviders`). |
