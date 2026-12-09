@@ -2,8 +2,8 @@
 // node signs with and the short-lived leaf certificates it mints per
 // hostname. Sandboxed pods trust the root the intermediate chains to.
 //
-// Which names may have a leaf is not decided here. The host set decides, and
-// the SDS server asks it before it asks for a leaf.
+// Beyond the intermediate's name constraints, which names may have a leaf is
+// not decided here. The minter decides before it asks for a leaf.
 package ca
 
 import (

@@ -17,8 +17,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/kubescape/sandbox-gateway/internal/nosni"
 )
 
 // ErrNoIntermediate is returned while the node has no intermediate to sign
@@ -43,6 +41,7 @@ type Authority struct {
 
 	mu       sync.Mutex
 	inter    *x509.Certificate
+	root     *x509.Certificate
 	key      crypto.Signer
 	interPEM []byte
 	rootFP   string
@@ -72,7 +71,7 @@ func Fingerprint(cert *x509.Certificate) string {
 // Replace installs a new intermediate, signed by root, and drops every leaf.
 func (a *Authority) Replace(inter *x509.Certificate, key crypto.Signer, root *x509.Certificate) {
 	a.mu.Lock()
-	a.inter, a.key = inter, key
+	a.inter, a.root, a.key = inter, root, key
 	a.interPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: inter.Raw})
 	a.rootFP = Fingerprint(root)
 	a.leaves = map[string]Leaf{}
@@ -88,18 +87,32 @@ func (a *Authority) Replaced() <-chan struct{} {
 	return a.replaced
 }
 
+// Signable reports whether the current intermediate and root may sign a leaf for name; true while there is no intermediate.
+func (a *Authority) Signable(name string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.signableLocked(name)
+}
+
+func (a *Authority) signableLocked(name string) bool {
+	return a.inter == nil || (permits(a.inter, name) && permits(a.root, name))
+}
+
 // Leaf returns the leaf for name, minting one when there is none or the one
 // held is past half its life. The certificate chain is the leaf followed by
 // the intermediate; the root is what clients trust and is not sent.
 //
-// Leaf mints for any name it is given. The caller decides which names may
-// have one.
+// Leaf mints for any name the name constraints allow. The caller decides
+// which of those names may have one.
 func (a *Authority) Leaf(name string) (Leaf, error) {
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.inter == nil {
 		return Leaf{}, ErrNoIntermediate
+	}
+	if !a.signableLocked(name) {
+		return Leaf{}, ErrNameConstrained
 	}
 	now := a.now()
 	if !now.Before(a.inter.NotAfter) {
@@ -157,12 +170,10 @@ func (a *Authority) mint(name string, now time.Time) (Leaf, error) {
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	// Clients check an IP literal against an IP SAN, never a DNS one; a no-SNI name stands for its destination's IP.
-	if ip := net.ParseIP(name); ip != nil {
+	if dns, ip := subject(name); ip != nil {
 		tmpl.IPAddresses = []net.IP{ip}
-	} else if dst, ok := nosni.Parse(name); ok {
-		tmpl.IPAddresses = []net.IP{dst.Addr().AsSlice()}
 	} else {
-		tmpl.DNSNames = []string{name}
+		tmpl.DNSNames = []string{dns}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, a.inter, key.Public(), a.key)
 	if err != nil {

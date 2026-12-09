@@ -195,6 +195,7 @@ type leaves struct{}
 
 func (leaves) Leaf(string) (ca.Leaf, error) { return ca.Leaf{}, nil }
 func (leaves) Forget(string)                {}
+func (leaves) Signable(string) bool         { return true }
 
 // A name with traffic is touched by its access log entries and survives idle-after; one without is released.
 func TestABusyNameSurvivesIdleAfterAndAnIdleOneIsReleased(t *testing.T) {

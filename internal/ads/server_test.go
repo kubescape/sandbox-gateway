@@ -38,6 +38,12 @@ func newRig(t *testing.T, cfg MinterConfig) *rig {
 	t.Helper()
 	clk := newClock()
 	a, issuer := authority(t, clk, time.Hour)
+	return newRigOn(t, cfg, clk, a, issuer)
+}
+
+// newRigOn is newRig over a given authority; issuer may be nil.
+func newRigOn(t *testing.T, cfg MinterConfig, clk *clock, a *ca.Authority, issuer *ca.SelfSigned) *rig {
+	t.Helper()
 	cfg.Now = clk.now
 	if cfg.Rate == 0 {
 		cfg.Rate = -1
@@ -221,7 +227,8 @@ func (h hangingLeaves) Leaf(string) (ca.Leaf, error) {
 	<-h.block
 	return ca.Leaf{}, ca.ErrNoIntermediate
 }
-func (hangingLeaves) Forget(string) {}
+func (hangingLeaves) Forget(string)        {}
+func (hangingLeaves) Signable(string) bool { return true }
 
 func TestALeafIsSignedForTheNameAsked(t *testing.T) {
 	r := newRig(t, MinterConfig{})
