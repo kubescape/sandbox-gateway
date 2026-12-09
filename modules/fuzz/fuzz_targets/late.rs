@@ -2,7 +2,15 @@
 
 use libfuzzer_sys::fuzz_target;
 use wire::late::{FirstBytes, Late, MAX_FIRST_BYTES};
-use wire::{Class, classify, looks_tls, tls_pending};
+use wire::{Class, MAX_PROXY, Proxy, classify, looks_tls, proxy_prefix, tls_pending};
+
+/// PROXY headers the seed's top bits put in front of the client's bytes: none, v1, v2, both.
+const HEADERS: [&[u8]; 4] = [
+    b"",
+    b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n",
+    b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c\xc6\x33\x64\x07\xc0\x00\x02\x01\x10\x92\x01\xbb",
+    b"PROXY UNKNOWN\r\n\r\n\r\n\0\r\nQUIT\n\x20\x00\x00\x00",
+];
 
 /// The verdict on these bytes, from classify's class.
 fn expected(buf: &[u8]) -> Option<Late> {
@@ -10,6 +18,7 @@ fn expected(buf: &[u8]) -> Option<Late> {
         Class::Tls { .. } => Some(Late::Tls),
         Class::Http { .. } | Class::HttpOverLimit => Some(Late::Http),
         Class::H2Preface => Some(Late::H2c),
+        Class::ProxyOverLimit => Some(Late::Proxy),
         Class::Need(_) if buf.len() < MAX_FIRST_BYTES => None,
         Class::Other if buf.len() < MAX_FIRST_BYTES && tls_pending(buf) => None,
         Class::Need(_) | Class::Other if looks_tls(buf) => Some(Late::Tls),
@@ -17,11 +26,28 @@ fn expected(buf: &[u8]) -> Option<Late> {
     }
 }
 
-// The first byte seeds the read sizes; the rest is what the client sends.
+// The first byte seeds the read sizes and a PROXY header; the rest is what the client sends.
 fuzz_target!(|data: &[u8]| {
-    let Some((&seed, input)) = data.split_first() else {
+    let Some((&seed, client)) = data.split_first() else {
         return;
     };
+    let header = HEADERS[usize::from(seed >> 6)];
+    let prefixed = [header, client].concat();
+    let input = &prefixed[..];
+    // Behind a header, the client's bytes decide as they would alone.
+    if !header.is_empty()
+        && proxy_prefix(client) == Proxy::Absent
+        && client.len() <= MAX_FIRST_BYTES - MAX_PROXY
+    {
+        let mut alone = FirstBytes::default();
+        let mut behind = FirstBytes::default();
+        assert_eq!(behind.feed(input), alone.feed(client), "behind {header:?}");
+        assert_eq!(
+            behind.finish(),
+            alone.finish(),
+            "finished behind {header:?}"
+        );
+    }
     let kept = &input[..input.len().min(MAX_FIRST_BYTES)];
     let whole = FirstBytes::default().feed(input);
     // One feed gives classify's class, mapped, or waits exactly when classify does.

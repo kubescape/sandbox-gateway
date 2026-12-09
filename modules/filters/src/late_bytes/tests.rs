@@ -13,6 +13,7 @@ const TLS: EnvoyCounterId = EnvoyCounterId(0);
 const HTTP: EnvoyCounterId = EnvoyCounterId(1);
 const RESET: EnvoyCounterId = EnvoyCounterId(2);
 const SERVER_FIRST: EnvoyCounterId = EnvoyCounterId(3);
+const PROXY: EnvoyCounterId = EnvoyCounterId(4);
 
 const SHORT_HOLD: Duration = Duration::from_millis(50);
 
@@ -22,6 +23,7 @@ fn filter(mode: Mode) -> LateBytes {
         Counters {
             tls: TLS,
             http: HTTP,
+            proxy: PROXY,
             reset: RESET,
             server_first: SERVER_FIRST,
         },
@@ -486,4 +488,87 @@ fn a_tls_or_http_verdict_forgets_the_pair() {
     buf.set(&[b"EHLO pod\r\n"]);
     l.on_read(&mut f, 10, false);
     assert!(server_first::known(&key));
+}
+
+const PROXY_V1: &[u8] = b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n";
+
+#[test]
+fn enforce_resets_tls_or_http_behind_a_proxy_header() {
+    let lenient: &[u8] = b"GET  /x HTTP/1.1\r\nHost: a\r\n\r\n";
+    for (bytes, counter, proto, details) in [
+        ([PROXY_V1, GO_PQ_H2].concat(), TLS, "tls", "late_bytes_tls"),
+        (
+            [PROXY_V1, lenient].concat(),
+            HTTP,
+            "http",
+            "late_bytes_http",
+        ),
+        (lenient.to_vec(), HTTP, "http", "late_bytes_http"),
+    ] {
+        let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+        counted(&mut f, counter);
+        flagged(&mut f, proto);
+        reset(&mut f, details);
+        let mut l = filter(Mode::Enforce);
+        l.on_new_connection(&mut f);
+        buf.set(&[&bytes]);
+        assert_eq!(l.on_read(&mut f, bytes.len(), false), Status::StopIteration);
+    }
+}
+
+#[test]
+fn audit_flags_tls_behind_a_proxy_header_and_lets_it_through() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    counted(&mut f, TLS);
+    flagged(&mut f, "tls");
+    let mut l = filter(Mode::Audit);
+    l.on_new_connection(&mut f);
+    let bytes = [PROXY_V1, GO_PQ_H2].concat();
+    buf.set(&[&bytes]);
+    assert_eq!(l.on_read(&mut f, bytes.len(), false), Status::Continue);
+}
+
+#[test]
+fn a_proxy_header_past_the_limit_is_flagged() {
+    let long = [b"PROXY UNKNOWN ".as_slice(), &[b'x'; 200]].concat();
+    for mode in [Mode::Audit, Mode::Enforce] {
+        let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+        counted(&mut f, PROXY);
+        flagged(&mut f, "proxy");
+        if mode == Mode::Enforce {
+            reset(&mut f, "late_bytes_proxy");
+        }
+        let mut l = filter(mode);
+        l.on_new_connection(&mut f);
+        buf.set(&[&long]);
+        let want = match mode {
+            Mode::Audit => Status::Continue,
+            Mode::Enforce => Status::StopIteration,
+        };
+        assert_eq!(l.on_read(&mut f, long.len(), false), want);
+    }
+}
+
+#[test]
+fn other_bytes_behind_a_proxy_header_pass() {
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    let bytes = [PROXY_V1, b"*1\r\n$4\r\nPING\r\n"].concat();
+    buf.set(&[&bytes]);
+    // No counter, no metadata, no close: the mock fails on any of them.
+    assert_eq!(l.on_read(&mut f, bytes.len(), false), Status::Continue);
+}
+
+#[test]
+fn enforce_resets_a_v1_header_ended_by_a_bare_lf() {
+    let probe = [b"PROXY UNKNOWN\nx\r\n".as_slice(), GO_PQ_H2].concat();
+    let (mut f, buf) = conn("10.0.0.1", "203.0.113.1");
+    counted(&mut f, PROXY);
+    flagged(&mut f, "proxy");
+    reset(&mut f, "late_bytes_proxy");
+    let mut l = filter(Mode::Enforce);
+    l.on_new_connection(&mut f);
+    buf.set(&[&probe]);
+    assert_eq!(l.on_read(&mut f, probe.len(), false), Status::StopIteration);
 }

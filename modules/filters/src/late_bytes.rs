@@ -1,4 +1,4 @@
-//! The `late_bytes` network filter on the L4 chains: catches a TLS or HTTP client whose bytes came too late for `sniff`, and learns server-first destinations.
+//! The `late_bytes` network filter on the L4 chains: catches a TLS or HTTP client whose bytes came too late for `sniff` or follow a PROXY header, and learns server-first destinations.
 
 use crate::server_first::{self, Key};
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_network_connection_close_type as CloseType;
@@ -40,6 +40,7 @@ pub enum Mode {
 struct Counters {
     tls: EnvoyCounterId,
     http: EnvoyCounterId,
+    proxy: EnvoyCounterId,
     reset: EnvoyCounterId,
     server_first: EnvoyCounterId,
 }
@@ -67,6 +68,7 @@ impl Config {
             counters: Counters {
                 tls: counter("late_bytes_tls")?,
                 http: counter("late_bytes_http")?,
+                proxy: counter("late_bytes_proxy")?,
                 reset: counter("late_bytes_reset")?,
                 server_first: counter("late_bytes_server_first")?,
             },
@@ -160,6 +162,7 @@ impl LateBytes {
             Late::Other => return Status::Continue,
             Late::Tls => (self.counters.tls, "late_bytes_tls"),
             Late::Http | Late::H2c => (self.counters.http, "late_bytes_http"),
+            Late::Proxy => (self.counters.proxy, "late_bytes_proxy"),
         };
         envoy.set_dynamic_metadata_string(METADATA, "late_proto", late.as_str());
         let _ = envoy.increment_counter(counter, 1);

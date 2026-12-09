@@ -12,7 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use wire::{Class, Version, nosni};
+use wire::{Class, Proxy, Version, nosni};
 
 /// The filter_name the listener config gives.
 pub const NAME: &str = "sniff";
@@ -57,12 +57,16 @@ pub enum Verdict {
     Wait { tls: bool },
     /// TLS-looking bytes that are not an acceptable ClientHello: close.
     Deny,
-    /// Anything else: the L4 chain.
+    /// Anything else, or a PROXY header: the L4 chain.
     L4,
 }
 
 /// Decides on the first `buf` bytes of a connection; `buf` holds at most `MAX_READ` bytes.
 pub fn decide(buf: &[u8]) -> Verdict {
+    // The TLS and HTTP chains can't take a PROXY header; late_bytes judges what follows it by the pod's mode.
+    if let Proxy::Header(_) = wire::proxy_prefix(buf) {
+        return Verdict::L4;
+    }
     match wire::classify(buf) {
         // Only the filter names a connection in the made-up namespace.
         Class::Tls { sni: Some(s), .. } if nosni::is_server_name(&s) => Verdict::Deny,
@@ -73,7 +77,7 @@ pub fn decide(buf: &[u8]) -> Verdict {
         Class::Http { version, .. } => Verdict::Http {
             drain: wire::crlf_prefix(buf),
             protocol: match version {
-                Version::Http10 => "http/1.0",
+                Version::Http09 | Version::Http10 => "http/1.0",
                 Version::Http11 => "http/1.1",
             },
         },
@@ -93,6 +97,7 @@ pub fn decide(buf: &[u8]) -> Verdict {
         Class::Other if buf.len() < MAX_READ && wire::tls_pending(buf) => {
             Verdict::Wait { tls: false }
         }
+        Class::ProxyOverLimit => Verdict::L4,
         Class::Need(_) | Class::Other if wire::looks_tls(buf) => Verdict::Deny,
         Class::Need(_) | Class::Other => Verdict::L4,
     }

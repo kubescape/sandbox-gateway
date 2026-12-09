@@ -1,9 +1,15 @@
 //! The client's first bytes on a connection the L4 chain carries: is a TLS or HTTP client hiding there?
 
-use crate::{Class, MAX_HELLO, MAX_RECORDS, classify, crlf_prefix, http, looks_tls, tls_pending};
+use crate::{
+    Class, MAX_HELLO, MAX_LEADING_CRLF, MAX_PROXY, MAX_RECORDS, MAX_REQUEST_LINE, Proxy, classify,
+    crlf_prefix, http, line_start, looks_tls, payload, proxy_prefix, tls_pending,
+};
 
-/// Most bytes kept before a verdict: the largest ClientHello the classifier takes, in `MAX_RECORDS` records.
-pub const MAX_FIRST_BYTES: usize = 4 + MAX_HELLO + 5 * MAX_RECORDS;
+/// Most bytes kept before a verdict: PROXY headers, then the largest ClientHello the classifier takes, in `MAX_RECORDS` records.
+pub const MAX_FIRST_BYTES: usize = MAX_PROXY + 4 + MAX_HELLO + 5 * MAX_RECORDS;
+
+// A request line decides before the buffer is full.
+const _: () = assert!(MAX_PROXY + MAX_LEADING_CRLF + MAX_REQUEST_LINE < MAX_FIRST_BYTES);
 
 /// What a connection's first client bytes are, as the L4 chain sees them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +20,8 @@ pub enum Late {
     Http,
     /// The HTTP/2 preface.
     H2c,
+    /// A PROXY protocol header past the classifier's limit.
+    Proxy,
     /// Neither: what the L4 chain is for.
     Other,
 }
@@ -25,6 +33,7 @@ impl Late {
             Late::Tls => "tls",
             Late::Http => "http",
             Late::H2c => "h2c",
+            Late::Proxy => "proxy",
             Late::Other => "other",
         }
     }
@@ -36,7 +45,12 @@ pub struct FirstBytes {
     buf: Vec<u8>,
     // Bytes classify asked for before it can decide anything new.
     need: usize,
+    // Once only a request line can decide: where it starts in buf, and how far it is parsed.
+    line: Option<(usize, http::Line)>,
     verdict: Option<Late>,
+    // Bytes classified, for the tests' linear-work check.
+    #[cfg(test)]
+    work: usize,
 }
 
 impl FirstBytes {
@@ -52,9 +66,28 @@ impl FirstBytes {
         if self.need > 0 && self.buf.len() < MAX_FIRST_BYTES {
             return None;
         }
-        match classify(&self.buf) {
+        #[cfg(test)]
+        {
+            let n = if self.line.is_some() {
+                take.len()
+            } else {
+                self.buf.len()
+            };
+            self.work = self.work.saturating_add(n);
+        }
+        let class = match &mut self.line {
+            // Parsing on from where the line stopped keeps a request line sent a byte at a time linear.
+            Some((start, line)) => line
+                .resume(self.buf.get(*start..).unwrap_or_default())
+                .unwrap_or(Class::Need(1)),
+            None => classify(&self.buf),
+        };
+        match class {
             Class::Need(n) if self.buf.len() < MAX_FIRST_BYTES => {
                 self.need = n;
+                if self.line.is_none() {
+                    self.line = line_start(&self.buf).map(|start| (start, http::Line::default()));
+                }
                 None
             }
             // Bytes that may still start a TLS record or an SSLv2 hello wait until looks_tls can tell.
@@ -71,8 +104,13 @@ impl FirstBytes {
         if let Some(v) = self.verdict {
             return v;
         }
-        let line = self.buf.get(crlf_prefix(&self.buf)..).unwrap_or_default();
-        // A request line cut after its method and space is HTTP: no other protocol starts that way and stops.
+        // A header cut short is other: bytes that come later are still judged.
+        if matches!(proxy_prefix(&self.buf), Proxy::Need(_)) {
+            return Late::Other;
+        }
+        let rest = payload(&self.buf);
+        let line = rest.get(crlf_prefix(rest)..).unwrap_or_default();
+        // A request line cut after its method and blank is HTTP: no other protocol starts that way and stops.
         if http::past_method(line) {
             Late::Http
         } else {
@@ -89,6 +127,7 @@ impl FirstBytes {
     fn decide(&mut self, v: Late) -> Late {
         self.verdict = Some(v);
         self.buf = Vec::new();
+        self.line = None;
         v
     }
 }
@@ -99,6 +138,7 @@ fn verdict(c: &Class, buf: &[u8]) -> Late {
         Class::Tls { .. } => Late::Tls,
         Class::Http { .. } | Class::HttpOverLimit => Late::Http,
         Class::H2Preface => Late::H2c,
+        Class::ProxyOverLimit => Late::Proxy,
         // A record the classifier refuses may still be one a TLS server takes, as may an SSLv2 hello.
         Class::Need(_) | Class::Other if looks_tls(buf) => Late::Tls,
         Class::Need(_) | Class::Other => Late::Other,

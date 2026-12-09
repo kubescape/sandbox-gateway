@@ -1,7 +1,8 @@
 // Command rawconn writes raw bytes to the gateway and reports how it answered.
 // With -hello it sends a hand-built TLS ClientHello carrying any SNI, an IP
 // literal included, which Go's TLS client never sends; -pad and -split make it
-// large and spread it over several records and writes. With -send or -hex it
+// large and spread it over several records and writes; -prefix puts bytes (a
+// PROXY header) in front of it. With -send or -hex it
 // writes other bytes, after -delay. -starttls reads a greeting, asks for
 // STARTTLS and sends the ClientHello after the answer. -hold keeps an echo
 // connection open, checking each ping comes back.
@@ -43,7 +44,9 @@ func main() {
 	starttls := flag.Bool("starttls", false, "read a greeting, send STARTTLS, read the answer, then send a ClientHello")
 	hold := flag.Duration("hold", 0, "keep the connection this long, sending a ping every -ping-every that must be echoed")
 	pingEvery := flag.Duration("ping-every", 500*time.Millisecond, "with -hold, how often to ping")
+	prefix := flag.String("prefix", "", "with -hello, bytes to send in front of the ClientHello, in its first write (\\r\\n escapes allowed)")
 	flag.Parse()
+	unescape := strings.NewReplacer(`\r`, "\r", `\n`, "\n").Replace
 	if *starttls {
 		fmt.Println(startTLS(*addr, records(clientHello(*sni, *pad), *split), *timeout))
 		return
@@ -58,11 +61,12 @@ func main() {
 			if strings.Contains(name, "%d") {
 				name = fmt.Sprintf(name, i)
 			}
-			fmt.Println(probe(*addr, records(clientHello(name, *pad), *split), *delay, *gap, *timeout))
+			writes := records(clientHello(name, *pad), *split)
+			writes[0] = append([]byte(unescape(*prefix)), writes[0]...)
+			fmt.Println(probe(*addr, writes, *delay, *gap, *timeout))
 		}
 		return
 	}
-	unescape := strings.NewReplacer(`\r`, "\r", `\n`, "\n").Replace
 	payload := []byte(unescape(*send))
 	if *hexBytes != "" {
 		var err error

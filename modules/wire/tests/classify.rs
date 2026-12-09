@@ -1,8 +1,8 @@
 #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // panics are test failures here
 
 use wire::{
-    Class, MAX_HELLO, MAX_LEADING_CRLF, MAX_RECORDS, MAX_REQUEST_LINE, Version, classify,
-    crlf_prefix,
+    Class, MAX_HELLO, MAX_LEADING_CRLF, MAX_PROXY, MAX_RECORDS, MAX_REQUEST_LINE, Proxy, Version,
+    classify, crlf_prefix, proxy_prefix,
 };
 
 const GO_PQ_H2: &[u8] = include_bytes!("../testdata/go-pq-h2.bin");
@@ -386,20 +386,27 @@ fn http_need_is_one_byte() {
 
 #[test]
 fn http_rejects() {
-    let cases: [&[u8]; 13] = [
-        b"GET  / HTTP/1.1\r\n",
-        b"GET / HTTP/2.0\r\n",
-        b"GET / HTTP/1.2\r\n",
-        b"GET / HTTP/1.1 \r\n",
+    let cases: &[&[u8]] = &[
+        b"GET / HTTP/1.\r\n",
+        b"GET / HTTP/.1\r\n",
+        b"GET / HTTP/1\r\n",
+        b"GET / HTTP/1.1.1\r\n",
         b"GET / HTTP/1.1\rX",
+        b"GET / HTTP/1.1 \r x",
         b"GET /\x01 HTTP/1.1\r\n",
         b"GET /\x7f HTTP/1.1\r\n",
-        b"GET\t/ HTTP/1.1\r\n",
+        b"GET\x0b/ HTTP/1.1\r\n",
         b"GET / http/1.1\r\n",
+        b"GET / HTTP/1.1x\r\n",
+        b"GET / H\r\n",
+        b"GET \r\n",
+        b"FOO /\r\n",
+        b"get /\r\n",
+        b"GET x\r\n",
+        b"GET /x y\r\n",
         b"(GET) / HTTP/1.1\r\n",
         b" GET / HTTP/1.1\r\n",
         b"GET / HTTPS",
-        b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n",
     ];
     for c in cases {
         assert_eq!(
@@ -409,8 +416,10 @@ fn http_rejects() {
             String::from_utf8_lossy(c)
         );
     }
-    assert_eq!(classify(&[b'A'; 33]), Class::Other, "method over 32");
-    assert_eq!(classify(&[b'A'; 32]), Class::Need(1));
+    // Long token methods are HTTP, as nginx and Go take them.
+    assert_eq!(classify(&[b'A'; 1000]), Class::Need(1));
+    let long = [&[b'A'; 1000][..], b" / HTTP/1.1\r\n"].concat();
+    check_prefixes(&long, &http(&"A".repeat(1000), Version::Http11));
 }
 
 #[test]
@@ -460,9 +469,10 @@ fn leading_crlf() {
         check_prefixes(&req, &http("GET", Version::Http11));
         // No TLS stack or h2 server skips empty lines.
         check_prefixes(&[&crlf[..], GO_TLS12].concat(), &Class::Other);
+        // After empty lines the preface is only a request line, as an HTTP/1 server reads it.
         check_prefixes(
             &[&crlf[..], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"].concat(),
-            &Class::Other,
+            &http("PRI", Version::Http11),
         );
         assert_eq!(classify(&crlf), Class::Need(1));
     }
@@ -571,4 +581,294 @@ fn random_bytes_never_panic() {
             assert!(n >= 1);
         }
     }
+}
+
+#[test]
+fn lenient_request_lines() {
+    let v11 = Version::Http11;
+    let cases: &[(&[u8], &str, Version)] = &[
+        (b"GET  /  HTTP/1.1\r\n", "GET", v11),
+        (b"GET\t/\tHTTP/1.1\r\n", "GET", v11),
+        (b"POST \t /x  \t HTTP/1.0\n", "POST", Version::Http10),
+        (b"GET / HTTP/1.1 \r\n", "GET", v11),
+        (b"GET / HTTP/1.1\t \n", "GET", v11),
+        (b"GET / HTTP/1.1\r\r\n", "GET", v11),
+        (b"GET / HTTP/1.0 \r\r\n", "GET", Version::Http10),
+        (b"PROPFIND  /dav HTTP/1.1\r\n", "PROPFIND", v11),
+        // HTTP/0.9: a simple method and a path, no version.
+        (b"GET /\r\n", "GET", Version::Http09),
+        (b"GET /x?y=1\n", "GET", Version::Http09),
+        (b"HEAD  /a \r\n", "HEAD", Version::Http09),
+        (b"DELETE /x\r\r\n", "DELETE", Version::Http09),
+    ];
+    for (line, method, version) in cases {
+        check_prefixes(line, &http(method, *version));
+        check_prefixes(&[&b"\r\n"[..], line].concat(), &http(method, *version));
+    }
+    // Blanks count toward the line limit.
+    let blanks = [b"GET".as_slice(), &vec![b' '; MAX_REQUEST_LINE]].concat();
+    assert_eq!(classify(&blanks), Class::HttpOverLimit);
+    assert_eq!(classify(&blanks[..MAX_REQUEST_LINE - 1]), Class::Need(1));
+}
+
+#[test]
+fn binary_and_text_protocols_stay_other() {
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "MongoDB OP_MSG",
+            b"\x2a\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\xdd\x07\x00\x00\x00\x00\x00\x00\x00",
+        ),
+        (
+            "MongoDB OP_MSG of 278 bytes",
+            b"\x16\x01\x00\x00\x2a\x00\x00\x00",
+        ),
+        ("Redis RESP", b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n"),
+        ("Redis inline", b"PING\r\n"),
+        ("Redis inline GET", b"GET key\r\n"),
+        ("Redis inline SET", b"SET /k v\r\n"),
+        ("memcached", b"get /k\r\n"),
+        ("Postgres SSLRequest", b"\x00\x00\x00\x08\x04\xd2\x16\x2f"),
+        (
+            "Postgres startup",
+            b"\x00\x00\x00\x25\x00\x03\x00\x00user\x00postgres\x00database\x00db\x00\x00",
+        ),
+        (
+            "MySQL handshake response",
+            b"\x55\x00\x00\x01\x8d\xa6\xff\x09\x00\x00\x00\x01\x21\x00\x00\x00",
+        ),
+        ("SMTP", b"EHLO client.example\r\n"),
+        ("FTP", b"USER anonymous\r\n"),
+        ("NATS", b"CONNECT {\"verbose\":false}\r\n"),
+        ("SSH", b"SSH-2.0-OpenSSH_9.6\r\n"),
+    ];
+    for (name, b) in cases {
+        assert_eq!(classify(b), Class::Other, "{name}");
+        assert_eq!(proxy_prefix(b), Proxy::Absent, "{name}");
+    }
+}
+
+const V1: &[u8] = b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\r\n";
+
+/// A v2 header: PROXY command over TCP/IPv4, then `body`.
+fn v2(body: &[u8]) -> Vec<u8> {
+    [
+        b"\r\n\r\n\0\r\nQUIT\n".as_slice(),
+        &[0x21, 0x11],
+        &u16be(body.len()),
+        body,
+    ]
+    .concat()
+}
+
+fn v2_ipv4() -> Vec<u8> {
+    v2(&[198, 51, 100, 7, 192, 0, 2, 1, 0x10, 0x92, 1, 0xbb])
+}
+
+#[test]
+fn proxy_headers_are_skipped() {
+    let tls12 = tls(Some("example.org"), &["http/1.1"]);
+    let get = &b"GET / HTTP/1.1\r\n"[..];
+    let headers: [&[u8]; 6] = [
+        V1,
+        b"PROXY TCP6 2001:db8::1 2001:db8::2 4242 443\r\n",
+        b"PROXY UNKNOWN\r\n",
+        b"PROXY UNKNOWN anything at all\r\n",
+        &v2_ipv4(),
+        &v2(&[]),
+    ];
+    for h in headers {
+        assert_eq!(proxy_prefix(h), Proxy::Header(h.len()), "{h:?}");
+        check_prefixes(&[h, GO_TLS12].concat(), &tls12);
+        check_prefixes(&[h, get].concat(), &http("GET", Version::Http11));
+        check_prefixes(
+            &[h, b"\r\nGET  / HTTP/1.0\n"].concat(),
+            &http("GET", Version::Http10),
+        );
+        check_prefixes(&[h, b"SSH-2.0-x\r\n"].concat(), &Class::Other);
+        check_prefixes(
+            &[h, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"].concat(),
+            &Class::H2Preface,
+        );
+        assert_eq!(classify(h), Class::Need(1), "{h:?}");
+    }
+    // Stacked headers, as an L4 proxy that keeps the bytes would forward them.
+    let stacked = [V1, &v2_ipv4(), GO_TLS12].concat();
+    check_prefixes(&stacked, &tls12);
+    // A v2 header's version and command are not checked: servers that refuse them see no TLS either.
+    let mut odd = v2_ipv4();
+    odd[12] = 0xff;
+    check_prefixes(&[&odd[..], GO_TLS12].concat(), &tls12);
+}
+
+#[test]
+fn need_is_exact_inside_a_v2_header() {
+    let h = v2(&[0; 200]);
+    for k in 12..16 {
+        assert_eq!(classify(&h[..k]), Class::Need(16 - k), "prefix {k}");
+    }
+    for k in 16..h.len() {
+        assert_eq!(classify(&h[..k]), Class::Need(h.len() - k), "prefix {k}");
+    }
+    assert_eq!(classify(&h), Class::Need(1));
+}
+
+#[test]
+fn proxy_headers_are_bounded() {
+    // v1 must end within 107 bytes.
+    let fits = [b"PROXY UNKNOWN ".as_slice(), &[b'x'; 91], b"\r\n"].concat();
+    assert_eq!(fits.len(), 107);
+    check_prefixes(
+        &[&fits[..], GO_TLS12].concat(),
+        &tls(Some("example.org"), &["http/1.1"]),
+    );
+    let long = [b"PROXY UNKNOWN ".as_slice(), &[b'x'; 92], b"\r\n"].concat();
+    check_prefixes(&[&long[..], GO_TLS12].concat(), &Class::ProxyOverLimit);
+    // v2 must end within MAX_PROXY bytes.
+    let at_cap = v2(&vec![0; MAX_PROXY - 16]);
+    check_prefixes(
+        &[&at_cap[..], GO_TLS12].concat(),
+        &tls(Some("example.org"), &["http/1.1"]),
+    );
+    let over = v2(&vec![0; MAX_PROXY - 15]);
+    assert_eq!(classify(&over[..16]), Class::ProxyOverLimit);
+    assert_eq!(classify(&over[..15]), Class::Need(1));
+    assert_eq!(proxy_prefix(&over[..16]), Proxy::OverLimit);
+    // A v2 length of 65535 is refused at the length bytes.
+    assert_eq!(
+        classify(&[&v2(&[])[..14], &[0xff, 0xff]].concat()),
+        Class::ProxyOverLimit
+    );
+    // Stacked headers share the cap.
+    let mut stacked = Vec::new();
+    while stacked.len() + V1.len() <= MAX_PROXY {
+        stacked.extend(V1);
+    }
+    check_prefixes(
+        &[&stacked[..], b"GET / HTTP/1.1\r\n"].concat(),
+        &http("GET", Version::Http11),
+    );
+    stacked.extend(V1);
+    assert_eq!(
+        classify(&[&stacked[..], GO_TLS12].concat()),
+        Class::ProxyOverLimit
+    );
+}
+
+#[test]
+fn proxy_lookalikes() {
+    // Cut headers wait.
+    for cut in [
+        &V1[..5],
+        &V1[..20],
+        &V1[..V1.len() - 1],
+        b"\r\n\r\n\0\r\nQU",
+    ] {
+        assert_eq!(classify(cut), Class::Need(1), "{cut:?}");
+        assert!(matches!(proxy_prefix(cut), Proxy::Need(_)), "{cut:?}");
+    }
+    // A v1 line that is also a request line is HTTP, with method PROXY.
+    check_prefixes(b"PROXY TCP4 HTTP/1.1\r\n", &http("PROXY", Version::Http11));
+    assert_eq!(proxy_prefix(b"PROXY TCP4 HTTP/1.1\r\n"), Proxy::Absent);
+    // Other protocol words, or a header after CR/LF, are no header.
+    for b in [
+        &b"PROXY UDP4 1.2.3.4 5.6.7.8 1 2\r\n"[..],
+        b"PROXY tcp4 1.2.3.4 5.6.7.8 1 2\r\n",
+        b"\r\nPROXY TCP4 1.2.3.4 5.6.7.8 1 2\r\n",
+        b"\r\n\r\n\0\r\nQUIT\r",
+    ] {
+        assert_eq!(proxy_prefix(b), Proxy::Absent, "{b:?}");
+        assert_eq!(classify(&[b, GO_TLS12].concat()), Class::Other, "{b:?}");
+    }
+    check_prefixes(b"PROXY / HTTP/1.1\r\n", &http("PROXY", Version::Http11));
+}
+
+#[test]
+fn any_http_version_is_http() {
+    let v11 = Version::Http11;
+    let cases: &[(&[u8], Version)] = &[
+        (b"GET / HTTP/1.2\r\n", v11),
+        (b"GET / HTTP/1.10\r\n", v11),
+        (b"GET / HTTP/01.1\r\n", v11),
+        (b"GET / HTTP/1.00\r\n", Version::Http10),
+        (b"GET / HTTP/001.0 \r\n", Version::Http10),
+        (b"GET / HTTP/2.0\r\n", v11),
+        (b"GET / HTTP/0.9\r\n", v11),
+        (b"GET / HTTP/99999999999.99999999999\r\n", v11),
+    ];
+    for (line, version) in cases {
+        check_prefixes(line, &http("GET", *version));
+    }
+}
+
+#[test]
+fn http09_takes_paths_and_http_urls() {
+    for line in [
+        &b"GET http://host/x\r\n"[..],
+        b"GET HTTPS://host/x \r\n",
+        b"HEAD Http://h\n",
+    ] {
+        check_prefixes(
+            line,
+            &http(
+                &String::from_utf8_lossy(&line[..line.iter().position(|&b| b == b' ').unwrap()]),
+                Version::Http09,
+            ),
+        );
+    }
+    for line in [
+        &b"GET ftp://host/x\r\n"[..],
+        b"GET http:/x\r\n",
+        b"GET httpx://h\r\n",
+        b"GET host/x\r\n",
+    ] {
+        assert_eq!(classify(line), Class::Other, "{line:?}");
+    }
+}
+
+/// Probes where a server ends a v1 header at the first CRLF, past a bare LF.
+fn bare_lf_probes() -> Vec<Vec<u8>> {
+    vec![
+        b"PROXY UNKNOWN\nx\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n".to_vec(),
+        [b"PROXY UNKNOWN\nx\r\n".as_slice(), GO_TLS12].concat(),
+        [
+            b"PROXY TCP4 198.51.100.7 192.0.2.1 4242 443\n".as_slice(),
+            GO_TLS12,
+        ]
+        .concat(),
+    ]
+}
+
+#[test]
+fn a_v1_header_must_end_with_crlf() {
+    for p in bare_lf_probes() {
+        assert_eq!(proxy_prefix(&p), Proxy::OverLimit, "{p:?}");
+        check_prefixes(&p, &Class::ProxyOverLimit);
+    }
+    // CRs before the CRLF are part of the header.
+    check_prefixes(
+        &[b"PROXY UNKNOWN \r\r\n".as_slice(), GO_TLS12].concat(),
+        &tls(Some("example.org"), &["http/1.1"]),
+    );
+    // A bare-LF line that is a request line is still HTTP.
+    check_prefixes(b"PROXY TCP4 HTTP/1.1\n", &http("PROXY", Version::Http11));
+}
+
+#[test]
+fn a_request_line_after_stacked_headers_is_http_whatever_room_is_left() {
+    let mut stacked = Vec::new();
+    while stacked.len() + V1.len() + 22 <= MAX_PROXY {
+        stacked.extend(V1);
+    }
+    stacked.extend(v2(&vec![0; MAX_PROXY - stacked.len() - 16 - 6]));
+    let room = MAX_PROXY - stacked.len();
+    let line = b"PROXY TCP4 HTTP/1.1\r\n";
+    assert!(room < line.len(), "room {room}");
+    check_prefixes(
+        &[&stacked[..], line].concat(),
+        &http("PROXY", Version::Http11),
+    );
+    assert_eq!(
+        proxy_prefix(&[&stacked[..], line].concat()),
+        Proxy::Header(stacked.len())
+    );
 }
