@@ -2,7 +2,7 @@
 # One streamed call through Envoy to the mock provider.
 # Pass: the client, trusting only the gateway CA, reads the whole stream (end_turn), and the
 # processor's transaction record shows it parsed the same stream and named the pod. The
-# processor runs a test evaluator: a request for "denied-model" gets its 403. Refusals
+# processor runs a test evaluator: a request for "denied-model" gets its 403, gzip-encoded too. Refusals
 # checked too: a source that is no pod on the node, a connection with no recorded
 # destination, and a connection that is not in the connection table. A client must not be
 # able to choose the address the processor looks it up by, with an X-Forwarded-For header
@@ -516,6 +516,29 @@ sleep 1
 "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | tail -1 | tee generated/denied-record.json
 grep -q '"rule":"it.denied-model"' generated/denied-record.json
 grep -q '"ended":"denied"' generated/denied-record.json
+
+echo "--- a gzip body is decoded for Classify: the denied model in it gets the 403"
+# encpost CODING: POSTs stdin as it-pod to api.anthropic.com through the gateway with that Content-Encoding; prints the body, then the status.
+encpost() { "${COMPOSE[@]}" run --rm -T --no-deps curl -sS --cacert /certs/ca.crt --connect-to api.anthropic.com:443:envoy:18443 \
+  -H 'content-type: application/json' -H "content-encoding: $1" --data-binary @- -w '\n%{http_code}\n' https://api.anthropic.com/v1/messages 2>&1; }
+lastrecord() { sleep 1; "${COMPOSE[@]}" logs --no-color --no-log-prefix processor | grep '"msg":"transaction"' | grep '"authority":"api.anthropic.com"' | tail -1 | tee "generated/$1"; }
+deniedbody='{"model":"denied-model","stream":true,"max_tokens":8,"messages":[]}'
+printf '%s' "$deniedbody" | gzip -c | encpost gzip | tee generated/gzip-denied.txt
+tail -1 generated/gzip-denied.txt | grep -qx 403
+grep -q 'denied by the integration test evaluator' generated/gzip-denied.txt
+lastrecord gzip-denied-record.json
+grep -q '"rule":"it.denied-model"' generated/gzip-denied-record.json
+grep -q '"model":"denied-model"' generated/gzip-denied-record.json
+# Negative control: br is not decoded, so the same model is unknown and the test evaluator allows it.
+printf '%s' "$deniedbody" | encpost br | tee generated/br-denied.txt
+if grep -q 'denied by the integration test evaluator' generated/br-denied.txt; then
+  echo "FAIL: a br body was read"; exit 1
+fi
+lastrecord br-denied-record.json
+grep -q '"rule":"it.allow"' generated/br-denied-record.json
+if grep -q '"model":"denied-model"' generated/br-denied-record.json; then
+  echo "FAIL: a br body's model was read"; exit 1
+fi
 
 echo "--- the address the processor sees is the socket's, whatever the client claims"
 forged=198.51.100.77
