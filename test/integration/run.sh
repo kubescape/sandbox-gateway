@@ -21,7 +21,10 @@
 # headers-only route sends the processor no body and does not ask for identity; and the
 # capture config's first match holds where Envoy's domain precedence would differ. The access
 # log reaches the node controller, and a name with a long stream is kept past the idle time
-# while an idle one is released.
+# while an idle one is released. The failure reports: a pinned client, Redis over TLS, a
+# handshake closed with nothing sent, a refused name and an mTLS upstream each land in their
+# bucket for their pod and host; a flood stays within the caps; and with the node controller
+# down Envoy drops its log entries instead of buffering them.
 #
 # Protocol detection, in both modes: a request line over 8 KiB reaches the HTTP chain, a split
 # ClientHello gets its leaf, a mixed-case SNI gets one lowercase leaf. With the module only
@@ -1366,6 +1369,119 @@ if module_only; then
   record6 '"authority":"[fd30::99]"' v6-nosni-wrong-record.json
   grep -q '"host_unverified":true' generated/v6-nosni-wrong-record.json
 fi
+
+# The failure reports, as the debug page shows them (with no API server there is no status object).
+# failures HOST: "<pod> <kind> <count>" for each report entry naming HOST.
+failures() { ncstats | grep -Eo "\"pod\":\"[^\"]*\",\"host\":\"$1\",\"kind\":\"[a-z_]*\",\"count\":[0-9]+" | sed -E 's/"pod":"([^"]*)","host":"[^"]*","kind":"([a-z_]*)","count":([0-9]+)/\1 \2 \3/' || true; }
+# until_failure HOST WANT: waits up to 20s for HOST's entry to be WANT; Envoy flushes its access log every second.
+until_failure() { local out; for _ in $(seq 1 20); do out=$(failures "$1"); [ "$out" = "$2" ] && { echo "$1: $out"; return 0; }; sleep 1; done; echo "FAIL: $1: '$out', want '$2'"; return 1; }
+# no_failure HOST: after the log had time to arrive, nothing names HOST.
+no_failure() { sleep 3; local out; out=$(failures "$1"); [ -z "$out" ] || { echo "FAIL: $1 counted: $out"; return 1; }; echo "$1: nothing, as it should be"; }
+failstat() { ncstats | grep -Eo '"failures":\{[^}]*\}' | grep -Eo "\"$1\":[0-9]+" | grep -Eo '[0-9]+$' || echo 0; }
+tlsc() { local svc=$1; shift; "${COMPOSE[@]}" run --rm -T --no-deps "$svc" tlsclient --addr envoy:18443 "$@" 2>&1 | grep -E '^(handshake_failed|closed|response|error)' || true; }
+
+echo "--- failure reports: each failure lands in its bucket, per pod and host"
+# A fresh node controller with room for this check's names (the cap check above filled 24).
+NC_NAME_CAP=1000 "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+n=$RANDOM
+# A pinned client: curl trusts only its own bundle, so it refuses the gateway's leaf with unknown_ca. Twice, so the pair outranks the flood below.
+pinned=pinned-$n.example.com
+for i in 1 2; do
+  if "${COMPOSE[@]}" run --rm -T --no-deps curl -sS -o /dev/null --connect-to "$pinned:443:envoy:18443" "https://$pinned/" 2> generated/pinned.txt; then
+    echo "FAIL: curl trusted the gateway's leaf"; exit 1
+  fi
+done
+cat generated/pinned.txt
+until_failure "$pinned" "it-pod handshake_failed 2"
+ncstats | grep -Eo '"lastHandshakeFailure":"[^"]*"' | tee generated/pinned-reason.txt
+grep -q 'UNKNOWN_CA' generated/pinned-reason.txt
+# Negative control: the same client trusting the gateway's CA counts nothing.
+trusted=trusted-$n.example.com
+"${COMPOSE[@]}" run --rm -T --no-deps curl -sS -o /dev/null -w '%{http_code}\n' --cacert /certs/ca.crt --connect-to "$trusted:443:envoy:18443" "https://$trusted/"
+no_failure "$trusted"
+
+# Redis over TLS: the decrypted bytes are not HTTP. Negative control: HTTP over the same chain.
+out=$(tlsc client --host "redis-$n.example.com" --send '*1\r\n$4\r\nPING\r\n')
+echo "redis: $out"
+echo "$out" | grep -q '^response HTTP/1.1 400'
+until_failure "redis-$n.example.com" "it-pod not_http_over_tls 1"
+out=$(tlsc client --host "http-$n.example.com")
+echo "http: $out"
+echo "$out" | grep -q '^response HTTP/1.1 '
+no_failure "http-$n.example.com"
+
+# A handshake closed with nothing sent counts only once it repeats for that pod and host. Each entry touches its name.
+touched=$(ncstats | grep -Eo '"access_log":\{[^}]*\}' | grep -Eo '"touched":[0-9]+' | grep -Eo '[0-9]+$')
+tlsc client --host "closed-$n.example.com" --close | grep -q '^closed$'
+no_failure "closed-$n.example.com"
+tlsc client --host "closed-$n.example.com" --close | grep -q '^closed$'
+until_failure "closed-$n.example.com" "it-pod closed_without_request 2"
+now=$(ncstats | grep -Eo '"access_log":\{[^}]*\}' | grep -Eo '"touched":[0-9]+' | grep -Eo '[0-9]+$')
+echo "touched: $touched -> $now"
+[ "$now" -ge $((touched + 2)) ]
+
+# A name the minter refuses. Negative control: a look-alike is minted and works.
+out=$(tlsc client --host "api-$n.svc.cluster.local")
+echo "refused: $out"
+echo "$out" | grep -q '^handshake_failed'
+until_failure "api-$n.svc.cluster.local" "it-pod refused_name 1"
+out=$(tlsc client --host "api-$n.svc.example.com")
+echo "look-alike: $out"
+echo "$out" | grep -q '^response HTTP/1.1 '
+no_failure "api-$n.svc.example.com"
+
+echo "--- failure reports: a flood of unique failures stays within the caps"
+heap() { ncget /debug/vars | grep -Eo '"HeapAlloc":[0-9]+' | grep -Eo '[0-9]+$'; }
+before=$(heap)
+raw client --hello --sni "flood-$n-%d.svc.cluster.local" --count 10000 | awk '{print $1}' | sort | uniq -c
+for _ in $(seq 1 20); do [ "$(failstat failures)" -ge 10000 ] && break; sleep 1; done
+ncstats | grep -Eo '"failures":\{[^}]*\}' | tee generated/flood-stats.txt
+after=$(heap)
+echo "node controller heap: $before -> $after bytes"
+[ "$(failstat failures)" -ge 10000 ]
+[ "$(failstat kept)" -le 64 ]
+[ "$(failstat evicted)" -ge $((10000 - 16)) ]
+[ "$(failstat dropped)" -ge $((10000 - 16)) ]
+[ "$(ncstats | grep -o '"pod":"it-pod"' | wc -l)" -le 16 ]
+[ "$after" -lt $((before + 32 * 1024 * 1024)) ]
+# The pinned client's pair has the higher count, so the flood's singles went first.
+until_failure "$pinned" "it-pod handshake_failed 2"
+
+echo "--- failure reports: with the node controller down, Envoy drops its log entries instead of buffering them"
+# A cached name keeps working while the node controller is down; the client refuses its leaf each time.
+dropped=$(counter access_logs.grpc_access_log.logs_dropped); dropped=${dropped:-0}
+"${COMPOSE[@]}" stop node-controller >/dev/null 2>&1
+mem=$(counter server.memory_allocated)
+tlsc client --host "$trusted" --ca none --count 3000 | awk '{print $1}' | sort | uniq -c
+sleep 3
+now_dropped=$(counter access_logs.grpc_access_log.logs_dropped); now_mem=$(counter server.memory_allocated)
+echo "logs_dropped: $dropped -> $now_dropped; Envoy memory_allocated: $mem -> $now_mem"
+[ "${now_dropped:-0}" -gt $((dropped + 1000)) ]
+[ "$now_mem" -lt $((mem + 8 * 1024 * 1024)) ]
+NC_NAME_CAP=1000 "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+# Back up, the log reaches the new node controller.
+tlsc client --host "$trusted" --ca none | grep -q '^handshake_failed'
+until_failure "$trusted" "it-pod handshake_failed 1"
+
+echo "--- failure reports: an upstream that wants a client certificate fails its TLS"
+NC_TLS_CLUSTER=orig_dst_tls "${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+until_stats '"listeners":\{"acked":"[0-9a-f]+"'
+# nosni-pod-a's connections go to the mock's :8443, which wants a client certificate; the gateway sends none.
+out=$(tlsc client-nosni-a --host mock-internal)
+echo "mtls: $out"
+echo "$out" | grep -q '^response HTTP/1.1 503'
+until_failure mock-internal "nosni-pod-a upstream_tls_failed 1"
+# Negative control: it-pod's go to :443, which does not.
+out=$(tlsc client --host mock-internal)
+echo "tls: $out"
+echo "$out" | grep -q '^response HTTP/1.1 404'
+sleep 3
+failures mock-internal | tee generated/mtls-control.txt
+[ "$(cat generated/mtls-control.txt)" = "nosni-pod-a upstream_tls_failed 1" ]
+"${COMPOSE[@]}" up -d --no-deps node-controller >/dev/null 2>&1
+until_stats '"listeners":\{"acked":"[0-9a-f]+"'
 
 echo "--- envoy access log"
 "${COMPOSE[@]}" logs --no-color --no-log-prefix envoy | grep '"kind":"access"' | tail -1

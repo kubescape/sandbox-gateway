@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync/atomic"
 
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	datav3 "github.com/envoyproxy/go-control-plane/envoy/data/accesslog/v3"
 	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/service/accesslog/v3"
 	"google.golang.org/grpc"
@@ -21,6 +22,9 @@ const ChainTag = "chain"
 
 // MaxMessageBytes bounds one message from Envoy; Envoy flushes at 16 KiB.
 const MaxMessageBytes = 1 << 20
+
+// MaxStreams bounds the streams open at once; Envoy opens one per worker and logger.
+const MaxStreams = 1024
 
 // Entry is what the gateway reads from one access log entry.
 type Entry struct {
@@ -40,6 +44,12 @@ type Entry struct {
 	// BytesReceived counts the bytes read from the pod.
 	BytesReceived uint64
 	Flags         *datav3.ResponseFlags
+	// Destination is the downstream local address: the original destination.
+	Destination netip.AddrPort
+	// Protocol is the HTTP version; on a connection entry, unset means no bytes reached the HTTP layer.
+	Protocol datav3.HTTPAccessLogEntry_HTTPVersion
+	// Details is the response code details, which carry an upstream reset's TLS error.
+	Details string
 }
 
 // Stats are the receiver's counters.
@@ -127,6 +137,8 @@ func (s *Server) StreamAccessLogs(stream grpc.ClientStreamingServer[accesslogv3.
 		for _, h := range msg.GetHttpLogs().GetLogEntry() {
 			e := common(log, h.GetCommonProperties())
 			e.BytesReceived = h.GetCommonProperties().GetDownstreamWireBytesReceived()
+			e.Protocol = h.GetProtocolVersion()
+			e.Details = h.GetResponse().GetResponseCodeDetails()
 			s.offer(e)
 		}
 		for _, t := range msg.GetTcpLogs().GetLogEntry() {
@@ -155,12 +167,21 @@ func common(log string, c *datav3.AccessLogCommon) Entry {
 		UpstreamFailure:   c.GetUpstreamTransportFailureReason(),
 		Flags:             c.GetResponseFlags(),
 	}
-	if sa := c.GetDownstreamRemoteAddress().GetSocketAddress(); sa != nil {
-		if a, err := netip.ParseAddr(sa.GetAddress()); err == nil {
-			e.Source = netip.AddrPortFrom(a.Unmap(), uint16(sa.GetPortValue()))
-		}
-	}
+	e.Source = addrPort(c.GetDownstreamRemoteAddress())
+	e.Destination = addrPort(c.GetDownstreamLocalAddress())
 	return e
+}
+
+func addrPort(a *corev3.Address) netip.AddrPort {
+	sa := a.GetSocketAddress()
+	if sa == nil {
+		return netip.AddrPort{}
+	}
+	ip, err := netip.ParseAddr(sa.GetAddress())
+	if err != nil {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ip.Unmap(), uint16(sa.GetPortValue()))
 }
 
 // Snapshot returns the counters for the debug page.

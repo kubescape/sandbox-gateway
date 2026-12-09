@@ -24,6 +24,7 @@ func main() {
 	tlsAddr := flag.String("tls-listen", ":8443", "Q5: a TLS listener with its own self-signed leaf (CN mock-internal), standing in for an in-cluster :443 service")
 	tlsCert := flag.String("tls-cert", "", "serve -tls-listen with this certificate (PEM) instead of a self-signed one")
 	tlsKey := flag.String("tls-key", "", "the key of -tls-cert (PEM)")
+	mtlsAddr := flag.String("mtls-listen", "", "with -tls-cert: a TLS listener that wants a client certificate, as an mTLS upstream does; empty turns it off")
 	writeCert := flag.String("write-upstream-cert", "", "write a CA and a leaf for mock-internal and -upstream-ip to this directory, then exit")
 	upstreamIP := flag.String("upstream-ip", "172.30.0.30", "with -write-upstream-cert: the IP SANs of the leaf, comma-separated")
 	flag.Parse()
@@ -111,6 +112,9 @@ func main() {
 		}
 	}))
 	go serveTLS(*tlsAddr, *tlsCert, *tlsKey, log)
+	if *mtlsAddr != "" {
+		go serveMTLS(*mtlsAddr, *tlsCert, *tlsKey, log)
+	}
 	log.Info("mock-anthropic listening", "addr", *addr)
 	if err := http.ListenAndServe(*addr, nil); err != nil {
 		log.Error("serve", "error", err)

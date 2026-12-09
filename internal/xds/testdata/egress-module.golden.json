@@ -703,5 +703,30 @@
     }
   ],
   "listenerFiltersTimeout": "1s",
-  "continueOnListenerFiltersTimeout": true
+  "continueOnListenerFiltersTimeout": true,
+  "accessLog": [
+    {
+      "name": "envoy.access_loggers.http_grpc",
+      "typedConfig": {
+        "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+        "commonConfig": {
+          "logName": "egress_conn",
+          "grpcService": {
+            "envoyGrpc": {
+              "clusterName": "access_log"
+            }
+          },
+          "transportApiVersion": "V3",
+          "bufferFlushInterval": "1s",
+          "bufferSizeBytes": 16384,
+          "customTags": [
+            {
+              "tag": "chain",
+              "value": "%FILTER_CHAIN_NAME%"
+            }
+          ]
+        }
+      }
+    }
+  ]
 }
