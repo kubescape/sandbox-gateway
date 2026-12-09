@@ -25,21 +25,22 @@ func netnsConfigs() map[string]Config {
 	}
 }
 
-// matcherChains is every chain name an action of the matcher names.
-func matcherChains(t *testing.T, l *listenerv3.Listener) []string {
+// walkJSON calls visit on every object in m's JSON; parsed, since protojson's spacing varies between builds.
+func walkJSON(t *testing.T, m proto.Message, visit func(map[string]any)) {
 	t.Helper()
-	js, err := protojson.Marshal(l.GetFilterChainMatcher())
+	js, err := protojson.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var tree any
+	if err := json.Unmarshal(js, &tree); err != nil {
+		t.Fatal(err)
+	}
 	var walk func(any)
-	var out []string
 	walk = func(v any) {
 		switch v := v.(type) {
 		case map[string]any:
-			if v["@type"] == "type.googleapis.com/google.protobuf.StringValue" {
-				out = append(out, v["value"].(string))
-			}
+			visit(v)
 			for _, x := range v {
 				walk(x)
 			}
@@ -49,11 +50,18 @@ func matcherChains(t *testing.T, l *listenerv3.Listener) []string {
 			}
 		}
 	}
-	var tree any
-	if err := json.Unmarshal(js, &tree); err != nil {
-		t.Fatal(err)
-	}
 	walk(tree)
+}
+
+// matcherChains is every chain name an action of the matcher names.
+func matcherChains(t *testing.T, l *listenerv3.Listener) []string {
+	t.Helper()
+	var out []string
+	walkJSON(t, l.GetFilterChainMatcher(), func(o map[string]any) {
+		if o["@type"] == "type.googleapis.com/google.protobuf.StringValue" {
+			out = append(out, o["value"].(string))
+		}
+	})
 	slices.Sort(out)
 	return slices.Compact(out)
 }
@@ -132,13 +140,11 @@ func TestNetnsChainsGoOnlyToTheNetnsClusters(t *testing.T) {
 		}
 		var used []string
 		collect := func(m proto.Message) {
-			js, err := protojson.Marshal(m)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, part := range strings.Split(string(js), `"cluster":"`)[1:] {
-				used = append(used, part[:strings.Index(part, `"`)])
-			}
+			walkJSON(t, m, func(o map[string]any) {
+				if cl, ok := o["cluster"].(string); ok {
+					used = append(used, cl)
+				}
+			})
 		}
 		collect(l)
 		for _, rc := range routes {

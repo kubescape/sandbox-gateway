@@ -252,14 +252,21 @@ if [ "${NETNS:-}" = 1 ]; then
   docker build -q -t "sandbox-gateway/envoy-netns:$IT_TAG" --build-arg "ENVOY_IMAGE=sandbox-gateway/envoy:$IT_TAG" \
     --build-arg "FIXTURES_IMAGE=sandbox-gateway/test-fixtures:$IT_TAG" ../netns >/dev/null
 
-  echo "--- envoy-netns does not exec without CAP_SYS_ADMIN and does with it; envoy needs no capability"
-  if docker run --rm --user 101:101 --cap-drop ALL --entrypoint /usr/local/bin/envoy-netns "sandbox-gateway/envoy:$IT_TAG" --version >generated/netns-nocap.txt 2>&1; then
-    fail "envoy-netns ran without CAP_SYS_ADMIN"
-  fi
-  cat generated/netns-nocap.txt
-  grep -qi 'operation not permitted' generated/netns-nocap.txt
-  docker run --rm --user 101:101 --cap-drop ALL --cap-add SYS_ADMIN --entrypoint /usr/local/bin/envoy-netns "sandbox-gateway/envoy:$IT_TAG" --version
-  docker run --rm --user 101:101 --cap-drop ALL --entrypoint /usr/local/bin/envoy "sandbox-gateway/envoy:$IT_TAG" --version
+  # runenvoy DOCKER-ARGS: run-envoy.sh as uid 101 with SANDBOX_GATEWAY_NETNS_UPSTREAM=true, Envoy only printing its version.
+  runenvoy() {
+    docker run --rm --user 101:101 --cap-drop ALL "$@" -e SANDBOX_GATEWAY_NETNS_UPSTREAM=true -e ENVOY_MAX_HEAP_BYTES=100000000 \
+      -e ENVOY_BOOTSTRAP=/b/envoy.yaml -e ENVOY_RENDERED=/tmp/envoy.yaml -v "$PWD/../../deploy/envoy:/b:ro" \
+      --entrypoint sh "sandbox-gateway/envoy:$IT_TAG" /b/run-envoy.sh --version
+  }
+  echo "--- with SANDBOX_GATEWAY_NETNS_UPSTREAM=true, Envoy starts only where SYS_ADMIN can be raised"
+  runenvoy --cap-add SYS_ADMIN
+  for opts in "" "--cap-add SYS_ADMIN --security-opt no-new-privileges"; do
+    # shellcheck disable=SC2086 # opts is a list of options
+    if runenvoy $opts >generated/netns-nocap.txt 2>&1; then
+      fail "Envoy started without CAP_SYS_ADMIN (docker run $opts)"
+    fi
+    echo "refused with '$opts': $(grep -v '^$' generated/netns-nocap.txt | tail -1)"
+  done
 
   "${COMPOSE[@]}" --profile netns up -d node-controller processor origdst envoy-netns
   for _ in $(seq 1 60); do
@@ -275,11 +282,12 @@ if [ "${NETNS:-}" = 1 ]; then
   done
   ns a -proto l4 -addr 10.99.1.1:18443 -want 10.99.1.2
 
-  echo "--- Envoy is envoy-netns, uid 101, with CAP_SYS_ADMIN and nothing else"
-  "${COMPOSE[@]}" exec -T envoy-netns grep -E '^(Name|Uid|CapEff):' /proc/1/status | tee generated/netns-envoy-status.txt
-  grep -Eq '^Name:[[:space:]]+envoy-netns$' generated/netns-envoy-status.txt
+  echo "--- Envoy is uid 101 with CAP_SYS_ADMIN, ambient, and nothing else"
+  "${COMPOSE[@]}" exec -T envoy-netns grep -E '^(Name|Uid|CapPrm|CapEff|CapAmb):' /proc/1/status | tee generated/netns-envoy-status.txt
+  grep -Eq '^Name:[[:space:]]+envoy$' generated/netns-envoy-status.txt
   grep -Eq '^Uid:[[:space:]]+101[[:space:]]' generated/netns-envoy-status.txt
   grep -Eq '^CapEff:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
+  grep -Eq '^CapAmb:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
 
   echo "--- positive control: a connection from the node's namespace shows the node's address"
   "${COMPOSE[@]}" exec -T envoy-netns netnsecho client -proto l4 -addr 10.99.0.1:8443 -want 10.99.0.1
@@ -346,9 +354,9 @@ done
 "${COMPOSE[@]}" logs --no-color --no-log-prefix origdst | tail -3
 "${COMPOSE[@]}" logs --no-color origdst | grep -q 'attached: SO_ORIGINAL_DST'
 
-echo "--- Envoy runs without CAP_SYS_ADMIN: with -netns-upstream off it is the binary with no file capability"
+echo "--- Envoy runs without CAP_SYS_ADMIN and no ambient capability: the launcher is unused"
 for _ in $(seq 1 30); do
-  "${COMPOSE[@]}" exec -T envoy grep -E '^(Name|CapEff):' /proc/1/status > generated/envoy-status.txt 2>/dev/null \
+  "${COMPOSE[@]}" exec -T envoy grep -E '^(Name|CapEff|CapAmb):' /proc/1/status > generated/envoy-status.txt 2>/dev/null \
     && grep -Eq '^Name:[[:space:]]+envoy$' generated/envoy-status.txt && break
   sleep 1
 done
@@ -356,6 +364,7 @@ cat generated/envoy-status.txt
 grep -Eq '^Name:[[:space:]]+envoy$' generated/envoy-status.txt
 caps=$(awk '/^CapEff:/ {print $2}' generated/envoy-status.txt)
 [ $((0x$caps & 0x200000)) = 0 ]
+grep -Eq '^CapAmb:[[:space:]]+0000000000000000$' generated/envoy-status.txt
 
 # Helpers for the checks below. Each prints httpget's result line: "<status> <body>".
 result() { grep -E '^[0-9]{3} ' | tail -1 || true; }
@@ -625,7 +634,8 @@ grep -q '^404' generated/health-other.txt
 echo "--- the health listener refuses a source that is not on the node"
 out=$(health client-unknown /healthz/envoy)
 echo "$out"
-echo "$out" | grep -Eq '^000 .*(connection reset|EOF)'
+# Go says "server closed idle connection" when the reset comes before it wrote the request.
+echo "$out" | grep -Eq '^000 .*(connection reset|EOF|server closed idle connection)'
 
 echo "--- the test evaluator blocks a request for the denied model, with its DenyResponse"
 "${COMPOSE[@]}" run --rm -T client streamcheck --addr envoy:18443 --ca /certs/ca.crt \
@@ -1409,7 +1419,8 @@ grep -q '^200 ok' generated/v6-health.txt
 health6 client6 /healthz/certs | grep -q '^200 '
 out=$(health6 client6-unknown /healthz/envoy)
 echo "unknown: $out"
-echo "$out" | grep -Eq '^000 .*(connection reset|EOF)'
+# Go says "server closed idle connection" when the reset comes before it wrote the request.
+echo "$out" | grep -Eq '^000 .*(connection reset|EOF|server closed idle connection)'
 
 echo "--- IPv6: plain HTTP goes to the IPv6 original destination; a Host naming it verifies, another does not"
 "${COMPOSE[@]}" run --rm -T --no-deps client6-other httpget -host '[fd30::30]:8080' "http://$gw6:18443/v1/plain6-check" 2>&1 | result | tee generated/v6-plain.txt

@@ -196,7 +196,7 @@ services:
       admin-dir: { condition: service_completed_successfully }
       upstream-cert: { condition: service_completed_successfully }
     entrypoint: ["sh", "/etc/netns/setup.sh"]
-    # run-envoy.sh runs envoy-netns, the copy with CAP_SYS_ADMIN as a file capability.
+    # run-envoy.sh starts Envoy through envoy-netns-launch, with CAP_SYS_ADMIN ambient.
     environment: { SANDBOX_GATEWAY_NETNS_UPSTREAM: "true" }
     command: ["--log-level", "info", "--component-log-level", "upstream:debug,connection:debug"]
     mem_limit: 1g
