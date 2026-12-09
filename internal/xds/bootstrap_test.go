@@ -184,13 +184,16 @@ func runEnvoy(t *testing.T, cgroupFile, cgroupValue string, env ...string) (heap
 			t.Fatal(err)
 		}
 	}
-	stub := filepath.Join(dir, "envoy")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho \"$@\"\n"), 0o755); err != nil {
+	stub, netnsStub := filepath.Join(dir, "envoy"), filepath.Join(dir, "envoy-netns")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho plain \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(netnsStub, []byte("#!/bin/sh\necho netns \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	rendered := filepath.Join(dir, "envoy.yaml")
 	cmd := exec.Command("sh", "../../deploy/envoy/run-envoy.sh", "--log-level", "info")
-	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub,
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub, "ENVOY_NETNS_BIN=" + netnsStub,
 		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered}, env...)
 	out, err := cmd.Output()
 	if err != nil {
@@ -222,9 +225,28 @@ func TestRunEnvoySetsTheHeapFromTheMemoryLimit(t *testing.T) {
 		if err != nil || heap != tt.want {
 			t.Errorf("%s: heap %d, err %v; want %d", tt.name, heap, err, tt.want)
 		}
-		if !strings.HasPrefix(args, "-c ") || !strings.HasSuffix(args, "--disable-hot-restart --log-level info") {
+		if !strings.HasPrefix(args, "plain -c ") || !strings.HasSuffix(args, "--disable-hot-restart --log-level info") {
 			t.Errorf("%s: envoy got %q", tt.name, args)
 		}
+	}
+}
+
+func TestRunEnvoyRunsTheCapableBinaryOnlyForNetns(t *testing.T) {
+	for _, tt := range []struct {
+		env  []string
+		want string
+	}{
+		{nil, "plain"},
+		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=false"}, "plain"},
+		{[]string{"SANDBOX_GATEWAY_NETNS_UPSTREAM=true"}, "netns"},
+	} {
+		_, args, err := runEnvoy(t, "memory.max", "1000000000", tt.env...)
+		if err != nil || !strings.HasPrefix(args, tt.want+" -c ") {
+			t.Errorf("%v: envoy got %q, err %v; want the %s binary", tt.env, args, err, tt.want)
+		}
+	}
+	if _, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=yes"); err == nil {
+		t.Error("SANDBOX_GATEWAY_NETNS_UPSTREAM=yes was accepted")
 	}
 }
 

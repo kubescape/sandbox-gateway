@@ -252,13 +252,14 @@ if [ "${NETNS:-}" = 1 ]; then
   docker build -q -t "sandbox-gateway/envoy-netns:$IT_TAG" --build-arg "ENVOY_IMAGE=sandbox-gateway/envoy:$IT_TAG" \
     --build-arg "FIXTURES_IMAGE=sandbox-gateway/test-fixtures:$IT_TAG" ../netns >/dev/null
 
-  echo "--- the image's Envoy does not exec without CAP_SYS_ADMIN, and does with it"
-  if docker run --rm --user 101:101 --cap-drop ALL --entrypoint /usr/local/bin/envoy "sandbox-gateway/envoy:$IT_TAG" --version >generated/netns-nocap.txt 2>&1; then
-    fail "Envoy ran without CAP_SYS_ADMIN"
+  echo "--- envoy-netns does not exec without CAP_SYS_ADMIN and does with it; envoy needs no capability"
+  if docker run --rm --user 101:101 --cap-drop ALL --entrypoint /usr/local/bin/envoy-netns "sandbox-gateway/envoy:$IT_TAG" --version >generated/netns-nocap.txt 2>&1; then
+    fail "envoy-netns ran without CAP_SYS_ADMIN"
   fi
   cat generated/netns-nocap.txt
   grep -qi 'operation not permitted' generated/netns-nocap.txt
-  docker run --rm --user 101:101 --cap-drop ALL --cap-add SYS_ADMIN --entrypoint /usr/local/bin/envoy "sandbox-gateway/envoy:$IT_TAG" --version
+  docker run --rm --user 101:101 --cap-drop ALL --cap-add SYS_ADMIN --entrypoint /usr/local/bin/envoy-netns "sandbox-gateway/envoy:$IT_TAG" --version
+  docker run --rm --user 101:101 --cap-drop ALL --entrypoint /usr/local/bin/envoy "sandbox-gateway/envoy:$IT_TAG" --version
 
   "${COMPOSE[@]}" --profile netns up -d node-controller processor origdst envoy-netns
   for _ in $(seq 1 60); do
@@ -274,9 +275,9 @@ if [ "${NETNS:-}" = 1 ]; then
   done
   ns a -proto l4 -addr 10.99.1.1:18443 -want 10.99.1.2
 
-  echo "--- Envoy is uid 101 with CAP_SYS_ADMIN and nothing else"
+  echo "--- Envoy is envoy-netns, uid 101, with CAP_SYS_ADMIN and nothing else"
   "${COMPOSE[@]}" exec -T envoy-netns grep -E '^(Name|Uid|CapEff):' /proc/1/status | tee generated/netns-envoy-status.txt
-  grep -Eq '^Name:[[:space:]]+envoy$' generated/netns-envoy-status.txt
+  grep -Eq '^Name:[[:space:]]+envoy-netns$' generated/netns-envoy-status.txt
   grep -Eq '^Uid:[[:space:]]+101[[:space:]]' generated/netns-envoy-status.txt
   grep -Eq '^CapEff:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
 
@@ -344,6 +345,17 @@ for _ in $(seq 1 60); do
 done
 "${COMPOSE[@]}" logs --no-color --no-log-prefix origdst | tail -3
 "${COMPOSE[@]}" logs --no-color origdst | grep -q 'attached: SO_ORIGINAL_DST'
+
+echo "--- Envoy runs without CAP_SYS_ADMIN: with -netns-upstream off it is the binary with no file capability"
+for _ in $(seq 1 30); do
+  "${COMPOSE[@]}" exec -T envoy grep -E '^(Name|CapEff):' /proc/1/status > generated/envoy-status.txt 2>/dev/null \
+    && grep -Eq '^Name:[[:space:]]+envoy$' generated/envoy-status.txt && break
+  sleep 1
+done
+cat generated/envoy-status.txt
+grep -Eq '^Name:[[:space:]]+envoy$' generated/envoy-status.txt
+caps=$(awk '/^CapEff:/ {print $2}' generated/envoy-status.txt)
+[ $((0x$caps & 0x200000)) = 0 ]
 
 # Helpers for the checks below. Each prints httpget's result line: "<status> <body>".
 result() { grep -E '^[0-9]{3} ' | tail -1 || true; }
