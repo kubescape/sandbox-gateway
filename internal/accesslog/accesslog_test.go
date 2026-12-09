@@ -233,9 +233,7 @@ func TestTheFieldsTheFailureReportsReadAreParsed(t *testing.T) {
 	var mu sync.Mutex
 	var entries []Entry
 	s.OnEntry = func(e Entry) { mu.Lock(); entries = append(entries, e); mu.Unlock() }
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go s.Run(ctx)
+	go s.Run(t.Context())
 	c := serve(t, s)
 	conn := tlsCommon("redis.example.com")
 	conn.DownstreamLocalAddress = addr("::ffff:172.30.0.30", 443)

@@ -191,7 +191,7 @@ func main() {
 		}
 	}, 0)
 	// The same entries are counted as failures per pod and host, for the node status.
-	failed := failures.New(failures.Config{PerPod: *failuresPerPod, TTL: *failureTTL, Refusals: refusedNames{}})
+	failed := failures.New(failures.Config{PerPod: *failuresPerPod, TTL: *failureTTL, Refusals: refusedNames{signable: authority.Signable}})
 	accessLog.OnEntry = failed.Observe
 	// The capture config the processor reads decides which routes stream bodies.
 	var captureCfg atomic.Pointer[capture.Config]
@@ -363,10 +363,10 @@ func main() {
 	}
 }
 
-// refusedNames are the names the minter never mints on the SNI path.
-type refusedNames struct{}
+// refusedNames are the names the minter refuses on the SNI path: never mintable, or outside the intermediate's constraints.
+type refusedNames struct{ signable func(string) bool }
 
-func (refusedNames) Refuses(name string) bool { return !nosni.IsName(name) && !ads.Mintable(name) }
+func (r refusedNames) Refuses(name string) bool { return !ads.Mintable(name) || !r.signable(name) }
 
 func routeVars(s *ads.Server) map[string]any {
 	current, acked, rejected, reason := s.RouteVersion()

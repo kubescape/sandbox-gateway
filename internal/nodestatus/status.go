@@ -142,8 +142,17 @@ type Writer struct {
 	failuresAt time.Time
 }
 
-// Build reads every source and returns the status as of now.
+// Build reads every source and returns the status as of now, with the failure report as it is now, not as last written.
 func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
+	st := w.build(ctx)
+	if w.Sources.Failures != nil {
+		st.Failures, st.FailuresDropped = w.Sources.Failures()
+	}
+	return st
+}
+
+// build is Build with the failure report as last read, which Tick writes at most once a FailuresEvery.
+func (w *Writer) build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 	// Run and the debug server both build; reads in order keep the shed count's baseline right.
 	w.buildMu.Lock()
 	defer w.buildMu.Unlock()
@@ -271,7 +280,7 @@ func (w *Writer) Tick(ctx context.Context) (wrote bool, err error) {
 		gap = 5 * time.Second
 	}
 	w.readFailures(w.now())
-	st := w.Build(ctx)
+	st := w.build(ctx)
 	now := w.now()
 	w.mu.Lock()
 	last, lastAt := w.last, w.lastAt

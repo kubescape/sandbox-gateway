@@ -438,3 +438,22 @@ func TestFailuresAreWrittenAtMostOnceAnInterval(t *testing.T) {
 		t.Fatalf("after the interval: %+v, %d reads", st.Failures, wd.reads)
 	}
 }
+
+// The debug page builds with the report as it is now; the written status keeps the interval.
+func TestBuildShowsTheCurrentFailures(t *testing.T) {
+	wd := newWorld()
+	w, client := writer(wd, node("node-a"))
+	wd.failures = []v1alpha1.GatewayFailure{failure("a.example.com", 1, wd.now)}
+	if _, err := w.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wd.failures = []v1alpha1.GatewayFailure{failure("a.example.com", 7, wd.now)}
+	if st := w.Build(context.Background()); len(st.Failures) != 1 || st.Failures[0].Count != 7 {
+		t.Fatalf("built %+v", st.Failures)
+	}
+	wd.now = wd.now.Add(10 * time.Second)
+	_, _ = w.Tick(context.Background())
+	if _, st := read(t, client); st.Failures[0].Count != 1 {
+		t.Fatalf("written %+v within the interval", st.Failures)
+	}
+}

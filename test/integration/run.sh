@@ -1470,20 +1470,25 @@ now=$(ncstats | grep -Eo '"access_log":\{[^}]*\}' | grep -Eo '"touched":[0-9]+' 
 echo "touched: $touched -> $now"
 [ "$now" -ge $((touched + 2)) ]
 
-# A name the minter refuses. Negative control: a look-alike is minted and works.
-out=$(tlsc client --host "api-$n.svc.cluster.local")
+# A name the minter refuses: .invalid is never minted. Negative controls: a look-alike works, and so does an
+# in-cluster name, which the stand-in intermediate's constraints allow.
+out=$(tlsc client --host "Refused-$n.example.invalid")
 echo "refused: $out"
 echo "$out" | grep -q '^handshake_failed'
-until_failure "api-$n.svc.cluster.local" "it-pod refused_name 1"
-out=$(tlsc client --host "api-$n.svc.example.com")
+until_failure "refused-$n.example.invalid" "it-pod refused_name 1"
+out=$(tlsc client --host "refused-$n.example.com")
 echo "look-alike: $out"
 echo "$out" | grep -q '^response HTTP/1.1 '
-no_failure "api-$n.svc.example.com"
+no_failure "refused-$n.example.com"
+out=$(tlsc client --host "api-$n.default.svc.cluster.local")
+echo "in-cluster: $out"
+echo "$out" | grep -q '^response HTTP/1.1 '
+no_failure "api-$n.default.svc.cluster.local"
 
 echo "--- failure reports: a flood of unique failures stays within the caps"
 heap() { "${COMPOSE[@]}" run --rm -T --no-deps sock-probe httpget http://node-controller:9101/debug/vars 2>/dev/null | grep -Eo '"HeapAlloc":[0-9]+' | grep -Eo '[0-9]+$'; }
 before=$(heap)
-raw client --hello --sni "flood-$n-%d.svc.cluster.local" --count 10000 | awk '{print $1}' | sort | uniq -c
+raw client --hello --sni "flood-$n-%d.example.invalid" --count 10000 | awk '{print $1}' | sort | uniq -c
 for _ in $(seq 1 20); do [ "$(failstat failures)" -ge 10000 ] && break; sleep 1; done
 ncstats | grep -Eo '"failures":\{[^}]*\}' | tee generated/flood-stats.txt
 after=$(heap)

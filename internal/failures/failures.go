@@ -15,7 +15,6 @@ import (
 
 	"github.com/kubescape/sandbox-gateway/internal/accesslog"
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
-	"github.com/kubescape/sandbox-gateway/internal/nosni"
 	"github.com/kubescape/sandbox-gateway/internal/xds"
 )
 
@@ -145,9 +144,10 @@ func (a *Aggregator) Observe(e accesslog.Entry) {
 	if !ok {
 		return
 	}
-	host := e.ServerName
-	// The status schema takes hosts up to a DNS name's 253 characters.
-	if host == "" || nosni.IsName(host) || len(host) > maxHost {
+	// One key per name in any case, as the minter and the module treat it.
+	host := strings.ToLower(e.ServerName)
+	// The status schema takes hosts up to a DNS name's 253 characters; a no-SNI chain's made-up name says less than its destination.
+	if host == "" || noSNIChain(e.Chain) || len(host) > maxHost {
 		if !e.Destination.IsValid() {
 			return
 		}
@@ -168,9 +168,14 @@ func (a *Aggregator) Observe(e accesslog.Entry) {
 	}
 	k := key{p, host, kind}
 	if c, ok := a.counts[k]; ok {
-		c.n++
-		c.last = now
-		return
+		if now.Sub(c.last) < a.cfg.TTL {
+			c.n++
+			c.last = now
+			return
+		}
+		// Past the TTL it starts over, not from its stale count.
+		a.removeLocked(k)
+		a.stats.Expired++
 	}
 	a.expireLocked(now)
 	first := now
@@ -219,7 +224,8 @@ func (a *Aggregator) classify(e accesslog.Entry) (v1alpha1.GatewayFailureKind, b
 			return "", false
 		}
 		switch {
-		case e.ServerName != "" && a.cfg.Refusals != nil && a.cfg.Refusals.Refuses(e.ServerName):
+		// Only the SNI chain's names come from the client; a no-SNI chain's are the gateway's own.
+		case e.Chain == xds.TLSChain && e.ServerName != "" && a.cfg.Refusals != nil && a.cfg.Refusals.Refuses(e.ServerName):
 			return v1alpha1.GatewayFailureRefusedName, true
 		// Envoy keeps a TLS reason on every close, so a reset after requests has one too: only a connection that never spoke HTTP failed its handshake.
 		case e.DownstreamFailure != "" && e.Protocol == datav3.HTTPAccessLogEntry_PROTOCOL_UNSPECIFIED:
@@ -247,9 +253,9 @@ const maxHost = 253
 const tlsError = "TLS_error"
 
 // tlsChain reports whether chain decrypts: the TLS chain or a no-SNI one.
-func tlsChain(chain string) bool {
-	return chain == xds.TLSChain || strings.HasPrefix(chain, xds.NoSNIChain+"-")
-}
+func tlsChain(chain string) bool { return chain == xds.TLSChain || noSNIChain(chain) }
+
+func noSNIChain(chain string) bool { return strings.HasPrefix(chain, xds.NoSNIChain+"-") }
 
 // evictLocked drops the weakest pair among those match picks: the lowest count, then the oldest.
 func (a *Aggregator) evictLocked(match func(key) bool) {

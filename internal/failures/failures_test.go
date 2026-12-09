@@ -35,7 +35,7 @@ func newAgg(t *testing.T, cfg Config) (*Aggregator, *clock) {
 	c := &clock{now: time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)}
 	cfg.Now = c.Now
 	if cfg.Refusals == nil {
-		cfg.Refusals = refusals{"api.svc.cluster.local": true}
+		cfg.Refusals = refusals{"api.svc.cluster.local": true, "ip-172-30-0-30-p443.nosni.invalid": true}
 	}
 	a := New(cfg)
 	a.SetPods([]nodeview.Pod{
@@ -98,6 +98,10 @@ func TestEachFailureLandsInItsBucket(t *testing.T) {
 			e.Chain = "nosni-ip-172-30-0-30-p443"
 			e.DownstreamFailure = unknownCA; e.Protocol = 0
 		}), v1alpha1.GatewayFailureHandshake, "172.30.0.30:443"},
+		{"a client sending a made-up no-SNI name on the SNI chain", with(conn("ip-172-30-0-30-p443.nosni.invalid"), func(e *accesslog.Entry) {
+			e.DownstreamFailure = "TLS_error:x"
+			e.Protocol = 0
+		}), v1alpha1.GatewayFailureRefusedName, "ip-172-30-0-30-p443.nosni.invalid"},
 		{"no SNI with the stock inspectors", with(conn(""), func(e *accesslog.Entry) { e.DownstreamFailure = unknownCA; e.Protocol = 0 }), v1alpha1.GatewayFailureHandshake, "172.30.0.30:443"},
 	}
 	for _, c := range cases {
@@ -340,5 +344,43 @@ func TestPairsOfPodsThatLeftAreForgotten(t *testing.T) {
 	}
 	if s := a.Snapshot(); s.Gone != 1 || s.Kept != 1 || s.Waiting != 0 {
 		t.Fatalf("stats %+v", s)
+	}
+}
+
+// A name in any case is one key, so its closes meet the repeat threshold together.
+func TestTheHostIsOneKeyInAnyCase(t *testing.T) {
+	a, _ := newAgg(t, Config{})
+	a.Observe(with(conn("API.Example.com"), func(e *accesslog.Entry) { e.Protocol = 0 }))
+	a.Observe(with(conn("api.example.com"), func(e *accesslog.Entry) { e.Protocol = 0 }))
+	r := a.Report()
+	if len(r.Failures) != 1 || r.Failures[0].Host != "api.example.com" || r.Failures[0].Count != 2 {
+		t.Fatalf("report %+v", r.Failures)
+	}
+}
+
+// A pair seen again past the TTL starts over: no stale count, no stale firstSeen.
+func TestAPairPastTheTTLStartsOver(t *testing.T) {
+	a, c := newAgg(t, Config{TTL: time.Hour})
+	for range 5 {
+		a.Observe(failed(1))
+	}
+	c.advance(2 * time.Hour)
+	a.Observe(failed(1))
+	r := a.Report()
+	if len(r.Failures) != 1 || r.Failures[0].Count != 1 || !r.Failures[0].FirstSeen.Equal(&r.Failures[0].LastSeen) || a.Snapshot().Expired != 1 {
+		t.Fatalf("report %+v, stats %+v", r.Failures, a.Snapshot())
+	}
+}
+
+// The no-SNI chains' names are the gateway's own: the refusal check never applies there.
+func TestRefusalsApplyOnlyOnTheSNIChain(t *testing.T) {
+	a, _ := newAgg(t, Config{Refusals: refusals{"ip-172-30-0-30-p443.nosni.invalid": true}})
+	a.Observe(with(conn("ip-172-30-0-30-p443.nosni.invalid"), func(e *accesslog.Entry) {
+		e.Chain = "nosni-ip-172-30-0-30-p443"
+		e.DownstreamFailure = unknownCA
+		e.Protocol = 0
+	}))
+	if r := a.Report(); len(r.Failures) != 1 || r.Failures[0].Kind != v1alpha1.GatewayFailureHandshake {
+		t.Fatalf("report %+v", r.Failures)
 	}
 }
