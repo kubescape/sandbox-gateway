@@ -217,7 +217,7 @@ The tests split these into records of many sizes. They also build a Chrome-shape
 
 ## CI
 
-`.github/workflows/modules.yaml` runs on changes under `modules/` or `build/envoy/`:
+`.github/workflows/modules.yaml` runs on changes under `modules/`, `build/envoy/` or `cmd/envoy-netns-launch/` (the Envoy image builds the launcher):
 - **Rust fmt, clippy and tests**: `cargo fmt --check`, `cargo clippy -D warnings` with and without features, and `cargo test` with all features, on Rust 1.97.1. The job installs libclang for the SDK's bindgen.
 - **Fuzz classify**, **Fuzz late** and **Fuzz nosni**: 3, 3 and 1 minutes per PR, and 30, 30 and 5 nightly. `nosni` runs with `-max_len=256`, the others with 24,576 (the matrix in `modules.yaml`).
 - **Envoy image with modules**: builds `build/envoy/Dockerfile` for amd64 and arm64, then runs the amd64 image without `SYS_ADMIN`: `envoy --version`, `envoy-netns-launch -- --version` refusing with `cannot raise CAP_SYS_ADMIN`, the module directory, `envoy --mode validate` on a listener with the `sniff` filter and its `nosni` settings and a chain with `late_bytes`, and a check that the shipped module has no panic trigger. The modules compile in `ubuntu:22.04` pinned to the digest Envoy v1.40.2's image is built from. That makes them link against the glibc Envoy runs with (2.35). The image is built, not pushed.

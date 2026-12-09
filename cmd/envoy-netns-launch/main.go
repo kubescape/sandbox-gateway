@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -140,11 +141,7 @@ func cleanEnv(env []string) []string {
 		if strings.HasPrefix(k, "LD_") || strings.HasPrefix(k, "MALLOC_") || k == "ENVOY_DYNAMIC_MODULES_SEARCH_PATH" {
 			continue
 		}
-		unsafe := false
-		for _, u := range unsafeEnv {
-			unsafe = unsafe || k == u
-		}
-		if !unsafe {
+		if !slices.Contains(unsafeEnv, k) {
 			out = append(out, e)
 		}
 	}
