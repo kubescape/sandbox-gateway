@@ -33,12 +33,13 @@ services:
     # node-mcp.yaml puts it-pod under MCP confinement, for the MCP job.
     command: ["--dev-self-signed", "--gen-ca", "--ca-cert", "/certs/ca.crt", "--ca-key", "/certs/ca.key",
               "--node-name", "it-node", "--view-file", "/etc/it/${IT_VIEW:-node.yaml}",
-              # The netns job sends them to the real TLS cluster, from the pod's namespace (NC_TLS_CLUSTER, NC_NETNS_UPSTREAM).
+              # NC_TLS_CLUSTER=orig_dst_tls sends them to the real destination, for run.sh's mTLS upstream check;
+              # the netns job sends them to orig_dst_tls_netns, from the pod's namespace (with NC_NETNS_UPSTREAM).
               "--tls-cluster", "${NC_TLS_CLUSTER:-mock_anthropic}", "--netns-upstream=${NC_NETNS_UPSTREAM:-false}",
               # Small and fast on purpose, so run.sh can watch the rules work: leaves that
               # live 40 seconds, so they are renewed during the run, a short handshake
               # bound for the hung case, and a cap the last check fills.
-              "--name-cap", "24", "--leaf-ttl", "40s", "--renew-every", "${NC_RENEW_EVERY:-5s}",
+              "--name-cap", "${NC_NAME_CAP:-24}", "--leaf-ttl", "40s", "--renew-every", "${NC_RENEW_EVERY:-5s}",
               # A long stream is logged every second; NC_IDLE_AFTER shortens idle release for run.sh's busy-name check.
               "--access-log-flush-interval", "${NC_ACCESS_LOG_FLUSH:-1s}", "--idle-after", "${NC_IDLE_AFTER:-20m}",
               # NC_TLS_CONNECT_TIMEOUT changes the TLS chain, for run.sh's drain check.
@@ -98,7 +99,8 @@ services:
     # :443 (TLS) for it-pod and :8080 (plain HTTP) for other-pod. Plain HTTP and L4
     # connections must land here.
     # Its TLS leaf has an IP SAN for this address, from a CA Envoy trusts, as a real upstream's would.
-    command: ["mock-anthropic", "--listen", ":8080", "--tls-listen", ":443",
+    # :8443 wants a client certificate, as an mTLS upstream does; nosni-pod-a's connections are recorded as going there.
+    command: ["mock-anthropic", "--listen", ":8080", "--tls-listen", ":443", "--mtls-listen", ":8443",
               "--tls-cert", "/upstream/tls.crt", "--tls-key", "/upstream/tls.key"]
     volumes:
     - upstream-certs:/upstream:ro
@@ -176,7 +178,8 @@ services:
     volumes:
     - run-gateway:/run/kubescape-sandbox
     - envoy-admin:/run/sandbox-gateway
-    - ./generated/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    # ENVOY_CONFIG=envoy-nolog.yaml is a bootstrap from before the access_log cluster, for run.sh's skew check.
+    - ./generated/${ENVOY_CONFIG:-envoy.yaml}:/etc/envoy/envoy.yaml:ro
     - ../../deploy/envoy/run-envoy.sh:/etc/envoy/run-envoy.sh:ro
     # orig_dst_tls trusts /etc/ssl/certs/ca-certificates.crt: here, the mock's CA only.
     - upstream-certs:/etc/ssl/certs:ro

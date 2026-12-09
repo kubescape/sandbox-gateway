@@ -36,6 +36,9 @@ type world struct {
 	ctrlUp    bool
 	certs     ca.State
 	now       time.Time
+	failures  []v1alpha1.GatewayFailure
+	dropped   int64
+	reads     int
 }
 
 func newWorld() *world {
@@ -72,6 +75,10 @@ func writer(wd *world, objs ...runtime.Object) (*Writer, *fake.FakeDynamicClient
 			Names:          func() ads.Counts { return wd.counts },
 			NodeController: func() bool { return wd.ctrlUp },
 			Certs:          func() ca.State { return wd.certs },
+			Failures: func() ([]v1alpha1.GatewayFailure, int64) {
+				wd.reads++
+				return wd.failures, wd.dropped
+			},
 		},
 	}, client
 }
@@ -135,7 +142,7 @@ func TestCreatesTheObjectOwnedByTheNodeAndWritesEveryField(t *testing.T) {
 	}
 	// False and zero are facts about the node: they are written, not left out.
 	status, _, _ := unstructured.NestedMap(obj.Object, "status")
-	for _, key := range []string{"envoy", "processor", "nodeController", "overloaded", "names", "mintRateLimited", "refusedOverCap", "degradedDecisions", "observedAt"} {
+	for _, key := range []string{"envoy", "processor", "nodeController", "overloaded", "names", "mintRateLimited", "refusedOverCap", "degradedDecisions", "observedAt", "failuresDropped"} {
 		if _, ok := status[key]; !ok {
 			t.Errorf("status.%s is missing", key)
 		}
@@ -383,5 +390,70 @@ func TestProbeProcessor(t *testing.T) {
 	status = http.StatusOK
 	if p := probe(context.Background()); !p.Up || p.Evaluator != "available" || p.DegradedDecisions != 5 || !p.Overloaded || p.Bodies != "per-route" {
 		t.Fatalf("probe = %+v", p)
+	}
+}
+
+func failure(host string, n int64, at time.Time) v1alpha1.GatewayFailure {
+	return v1alpha1.GatewayFailure{Namespace: "it", Pod: "it-pod", Host: host, Kind: v1alpha1.GatewayFailureHandshake, Count: n,
+		FirstSeen: metav1.NewTime(at), LastSeen: metav1.NewTime(at)}
+}
+
+// Failure counts change with traffic, so they are read, and so written, at most once a FailuresEvery.
+func TestFailuresAreWrittenAtMostOnceAnInterval(t *testing.T) {
+	wd := newWorld()
+	w, client := writer(wd, node("node-a"))
+	w.FailuresEvery = time.Minute
+	wd.failures, wd.dropped = []v1alpha1.GatewayFailure{failure("a.example.com", 1, wd.now)}, 2
+	tick := func() bool {
+		t.Helper()
+		wrote, err := w.Tick(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wrote
+	}
+	if !tick() {
+		t.Fatal("the first tick writes")
+	}
+	if _, st := read(t, client); len(st.Failures) != 1 || st.Failures[0].Host != "a.example.com" || st.FailuresDropped != 2 {
+		t.Fatalf("failures = %+v, dropped %d", st.Failures, st.FailuresDropped)
+	}
+	// Every 5s for a minute the count grows: no write before the interval, the heartbeat aside.
+	writes := 0
+	for i := 1; i < 12; i++ {
+		wd.now = wd.now.Add(5 * time.Second)
+		wd.failures = []v1alpha1.GatewayFailure{failure("a.example.com", int64(1+i), wd.now)}
+		if tick() {
+			writes++
+		}
+	}
+	if _, st := read(t, client); st.Failures[0].Count != 1 || writes != 1 || wd.reads != 1 {
+		t.Fatalf("within the interval: count %d written, %d writes, %d reads", st.Failures[0].Count, writes, wd.reads)
+	}
+	wd.now = wd.now.Add(5 * time.Second)
+	if !tick() {
+		t.Fatal("after the interval the new counts are written")
+	}
+	if _, st := read(t, client); st.Failures[0].Count != 12 || wd.reads != 2 {
+		t.Fatalf("after the interval: %+v, %d reads", st.Failures, wd.reads)
+	}
+}
+
+// The debug page builds with the report as it is now; the written status keeps the interval.
+func TestBuildShowsTheCurrentFailures(t *testing.T) {
+	wd := newWorld()
+	w, client := writer(wd, node("node-a"))
+	wd.failures = []v1alpha1.GatewayFailure{failure("a.example.com", 1, wd.now)}
+	if _, err := w.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wd.failures = []v1alpha1.GatewayFailure{failure("a.example.com", 7, wd.now)}
+	if st := w.Build(context.Background()); len(st.Failures) != 1 || st.Failures[0].Count != 7 {
+		t.Fatalf("built %+v", st.Failures)
+	}
+	wd.now = wd.now.Add(10 * time.Second)
+	_, _ = w.Tick(context.Background())
+	if _, st := read(t, client); st.Failures[0].Count != 1 {
+		t.Fatalf("written %+v within the interval", st.Failures)
 	}
 }

@@ -226,3 +226,30 @@ func TestABusyNameSurvivesIdleAfterAndAnIdleOneIsReleased(t *testing.T) {
 		t.Fatalf("after an hour: names %v, want only the busy one", names)
 	}
 }
+
+// A connection entry carries its original destination and protocol; a request entry its response details.
+func TestTheFieldsTheFailureReportsReadAreParsed(t *testing.T) {
+	s := New(func(string) {}, 0)
+	var mu sync.Mutex
+	var entries []Entry
+	s.OnEntry = func(e Entry) { mu.Lock(); entries = append(entries, e); mu.Unlock() }
+	go s.Run(t.Context())
+	c := serve(t, s)
+	conn := tlsCommon("redis.example.com")
+	conn.DownstreamLocalAddress = addr("::ffff:172.30.0.30", 443)
+	req := tlsCommon("mtls.example.com")
+	send(t, c, &accesslogv3.StreamAccessLogsMessage{
+		Identifier: &accesslogv3.StreamAccessLogsMessage_Identifier{LogName: "egress_conn"},
+		LogEntries: &accesslogv3.StreamAccessLogsMessage_HttpLogs{HttpLogs: &accesslogv3.StreamAccessLogsMessage_HTTPAccessLogEntries{LogEntry: []*datav3.HTTPAccessLogEntry{
+			{CommonProperties: conn, ProtocolVersion: datav3.HTTPAccessLogEntry_HTTP11},
+			{CommonProperties: req, Response: &datav3.HTTPResponseProperties{ResponseCodeDetails: "upstream_reset_before_response_started{remote_connection_failure|TLS_error:...}"}},
+		}}},
+	})
+	waitFor(t, "2 entries", func() bool { mu.Lock(); defer mu.Unlock(); return len(entries) == 2 })
+	if e := entries[0]; e.Destination != netip.MustParseAddrPort("172.30.0.30:443") || e.Protocol != datav3.HTTPAccessLogEntry_HTTP11 {
+		t.Errorf("connection entry = %+v", e)
+	}
+	if e := entries[1]; e.Destination.IsValid() || e.Protocol != datav3.HTTPAccessLogEntry_PROTOCOL_UNSPECIFIED || e.Details == "" {
+		t.Errorf("request entry = %+v", e)
+	}
+}

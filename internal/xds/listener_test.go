@@ -597,9 +597,20 @@ func TestTheRedirectListenerLogsToTheAccessLogService(t *testing.T) {
 		}
 		t.Errorf("%s: no %T access log", where, cfg)
 	}
-	// No listener TCP log yet: Envoy never drops TCP entries, so an old bootstrap without the cluster would grow memory.
-	if len(l.GetAccessLog()) != 0 {
-		t.Errorf("the listener has access logs %v", l.GetAccessLog())
+	// The listener's log is HTTP-typed: Envoy never drops TCP entries, so an old bootstrap without the cluster would grow memory.
+	if len(l.GetAccessLog()) != 1 {
+		t.Fatalf("the listener has access logs %v, want one", l.GetAccessLog())
+	}
+	if l.GetAccessLog()[0].GetTypedConfig().MessageIs(&grpcaccesslogv3.TcpGrpcAccessLogConfig{}) {
+		t.Error("the listener logs TCP entries, which Envoy never drops")
+	}
+	grpcLog("listener", l.GetAccessLog(), &grpcaccesslogv3.HttpGrpcAccessLogConfig{}, ConnLog)
+	var conn grpcaccesslogv3.HttpGrpcAccessLogConfig
+	if err := l.GetAccessLog()[0].GetTypedConfig().UnmarshalTo(&conn); err != nil {
+		t.Fatal(err)
+	}
+	if got := conn.GetCommonConfig().GetBufferSizeBytes().GetValue(); got != ConnLogBufferBytes || got == 0 {
+		t.Errorf("listener log buffer %d bytes, want %d", got, ConnLogBufferBytes)
 	}
 	n := 0
 	for _, fc := range l.GetFilterChains() {

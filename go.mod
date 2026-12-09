@@ -12,7 +12,7 @@ require (
 	github.com/cilium/ebpf v0.22.0
 	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2
 	github.com/envoyproxy/go-control-plane/envoy v1.40.0
-	github.com/kubescape/storage v0.0.426-0.20261209062811-24ec9c0af3f9
+	github.com/kubescape/storage v0.0.426-0.20261209100048-84d51e0eca98
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/openai/openai-go/v3 v3.108.0
 	go.opentelemetry.io/proto/otlp v1.11.1

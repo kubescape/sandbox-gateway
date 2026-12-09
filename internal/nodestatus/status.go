@@ -108,6 +108,8 @@ type Sources struct {
 	Names func() ads.Counts
 	// Certs is the authority's state: the intermediate and the leaves held.
 	Certs func() ca.State
+	// Failures returns the failure reports and the count they leave out. Nil reports none.
+	Failures func() ([]v1alpha1.GatewayFailure, int64)
 }
 
 // Writer keeps the object current. Set every exported field before Run.
@@ -122,7 +124,9 @@ type Writer struct {
 	// MinGap is the shortest time between writes, however fast the state
 	// changes. Default 5s.
 	MinGap time.Duration
-	Now    func() time.Time
+	// FailuresEvery is how often the failure reports are read: they change with traffic, so they are written at most this often. Default 60s.
+	FailuresEvery time.Duration
+	Now           func() time.Time
 
 	buildMu  sync.Mutex // one Build at a time
 	mu       sync.Mutex
@@ -132,10 +136,23 @@ type Writer struct {
 	closes   int64 // Envoy's shed-request count at the last read
 	read     bool  // closes has been read once
 	shedAt   time.Time
+	// The failure reports as last read, and when.
+	failures   []v1alpha1.GatewayFailure
+	dropped    int64
+	failuresAt time.Time
 }
 
-// Build reads every source and returns the status as of now.
+// Build reads every source and returns the status as of now, with the failure report as it is now, not as last written.
 func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
+	st := w.build(ctx)
+	if w.Sources.Failures != nil {
+		st.Failures, st.FailuresDropped = w.Sources.Failures()
+	}
+	return st
+}
+
+// build is Build with the failure report as last read, which Tick writes at most once a FailuresEvery.
+func (w *Writer) build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 	// Run and the debug server both build; reads in order keep the shed count's baseline right.
 	w.buildMu.Lock()
 	defer w.buildMu.Unlock()
@@ -176,8 +193,35 @@ func (w *Writer) Build(ctx context.Context) v1alpha1.GatewayNodeStatus {
 		until := metav1.NewTime(certs.ValidUntil.UTC())
 		st.DecryptValidUntil = &until
 	}
+	w.mu.Lock()
+	st.Failures, st.FailuresDropped = w.failures, w.dropped
+	w.mu.Unlock()
 	return st
 }
+
+// readFailures reads the failure reports when FailuresEvery has passed since the last read.
+func (w *Writer) readFailures(now time.Time) {
+	if w.Sources.Failures == nil {
+		return
+	}
+	every := w.FailuresEvery
+	if every <= 0 {
+		every = DefaultFailuresEvery
+	}
+	w.mu.Lock()
+	due := w.failuresAt.IsZero() || now.Sub(w.failuresAt) >= every
+	w.mu.Unlock()
+	if !due {
+		return
+	}
+	f, dropped := w.Sources.Failures()
+	w.mu.Lock()
+	w.failures, w.dropped, w.failuresAt = f, dropped, now
+	w.mu.Unlock()
+}
+
+// DefaultFailuresEvery is how often the failure reports are read by default.
+const DefaultFailuresEvery = time.Minute
 
 // envoyOverloaded is true while an action that sheds is active, or for
 // OverloadedFor after Envoy's shed-request count rose. The first read only
@@ -235,7 +279,8 @@ func (w *Writer) Tick(ctx context.Context) (wrote bool, err error) {
 	if gap <= 0 {
 		gap = 5 * time.Second
 	}
-	st := w.Build(ctx)
+	w.readFailures(w.now())
+	st := w.build(ctx)
 	now := w.now()
 	w.mu.Lock()
 	last, lastAt := w.last, w.lastAt

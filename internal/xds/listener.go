@@ -26,11 +26,14 @@ import (
 
 	xdscorev3 "github.com/cncf/xds/go/xds/core/v3"
 	matcherv3 "github.com/cncf/xds/go/xds/type/matcher/v3"
+	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	grpcaccesslogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	setfilterstatecommonv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/set_filter_state/v3"
 	setfilterstatev3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/set_filter_state/v3"
 	networkinputsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/matching/common_inputs/network/v3"
+	tracingv3 "github.com/envoyproxy/go-control-plane/envoy/type/tracing/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -43,7 +46,6 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/nosni"
 
 	// The chain templates name these extensions by type URL.
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
 	dynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/dynamic_modules/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
@@ -334,6 +336,10 @@ func (c Config) Egress(sources []Source, noSNI []netip.AddrPort) (*listenerv3.Li
 	if err != nil {
 		return nil, err
 	}
+	connLog, err := c.connLog()
+	if err != nil {
+		return nil, err
+	}
 	return &listenerv3.Listener{
 		Name:    EgressListener,
 		Address: c.bindAddress(c.Port),
@@ -346,7 +352,33 @@ func (c Config) Egress(sources []Source, noSNI []netip.AddrPort) (*listenerv3.Li
 		ContinueOnListenerFiltersTimeout: true,
 		FilterChains:                     chains,
 		FilterChainMatcher:               m,
+		// One entry per connection when it closes, failed handshakes included: the failure reports.
+		AccessLog: []*accesslogv3.AccessLog{connLog},
 	}, nil
+}
+
+// ConnLog is the log name of the redirect listener's per-connection access log.
+const ConnLog = "egress_conn"
+
+// ConnLogBufferBytes is how much of the per-connection log one Envoy worker holds while the node controller cannot take it.
+const ConnLogBufferBytes = 16 << 10
+
+// connLog is HTTP-typed on purpose: Envoy drops an HTTP entry past the buffer when it cannot send, but keeps every TCP entry.
+func (c Config) connLog() (*accesslogv3.AccessLog, error) {
+	cfg, err := anypb.New(&grpcaccesslogv3.HttpGrpcAccessLogConfig{CommonConfig: &grpcaccesslogv3.CommonGrpcAccessLogConfig{
+		LogName:             ConnLog,
+		TransportApiVersion: corev3.ApiVersion_V3,
+		GrpcService: &corev3.GrpcService{TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{
+			EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{ClusterName: c.AccessLogCluster},
+		}},
+		BufferSizeBytes:     wrapperspb.UInt32(ConnLogBufferBytes),
+		BufferFlushInterval: durationpb.New(time.Second),
+		CustomTags:          []*tracingv3.CustomTag{{Tag: accesslog.ChainTag, Type: &tracingv3.CustomTag_Value{Value: "%FILTER_CHAIN_NAME%"}}},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	return &accesslogv3.AccessLog{Name: "envoy.access_loggers.http_grpc", ConfigType: &accesslogv3.AccessLog_TypedConfig{TypedConfig: cfg}}, nil
 }
 
 // Stand-ins for a no-SNI chain's names in its rendered template; neither can occur in a real name.

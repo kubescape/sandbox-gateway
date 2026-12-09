@@ -7,7 +7,7 @@ scope: repo
 
 # Node controller
 
-The node controller is the gateway's control process on one node. It serves Envoy its listeners, the routes of its two HTTP chains and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the listeners and routes are built by `internal/xds`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`; the access log service is `internal/accesslog`; the chains for ClientHellos with no SNI are `internal/nosni`.
+The node controller is the gateway's control process on one node. It serves Envoy its listeners, the routes of its two HTTP chains and, on demand, a leaf certificate for the SNI of every TLS connection, over one delta ADS stream. It holds the node's intermediate CA, downloads the capture config for the processor and writes the node's status. The program is `cmd/node-controller`; the ADS server and the minter are `internal/ads`; the reconcile loop is `internal/controller`; the listeners and routes are built by `internal/xds`; the client of the operator's intermediate signing endpoint is `internal/intermediate`; the capture config download is `internal/captureconfig`; the access log service is `internal/accesslog`; the failure reports are `internal/failures`; the chains for ClientHellos with no SNI are `internal/nosni`.
 
 The plan the node controller was built from is `docs/superpowers/plans/2026-11-24-node-controller.md`.
 
@@ -19,7 +19,7 @@ Envoy's bootstrap (`deploy/envoy/envoy.yaml`) holds the clusters, the ADS config
 |---|---|---|---|
 | `/run/kubescape-sandbox/xds.sock` | node controller (gRPC) | Envoy | delta ADS: listeners, routes and leaf certificates on one stream |
 | `/run/kubescape-sandbox/gateway.sock` | node controller (HTTP) | Envoy | `GET /healthz/certs` for the health listener |
-| `/run/kubescape-sandbox/access-log.sock` | node controller (gRPC) | Envoy | the access log service: the HTTP chains' logs |
+| `/run/kubescape-sandbox/access-log.sock` | node controller (gRPC) | Envoy | the access log service: the HTTP chains' and the redirect listener's logs |
 | `/run/kubescape-sandbox/processor-health.sock` | processor (HTTP) | Envoy | `GET /healthz/processor` for the health listener |
 | `/run/kubescape-sandbox/extproc.sock` | processor | Envoy | `ext_proc` |
 | `/run/sandbox-gateway/envoy-admin.sock` | Envoy | node controller | server info and overload gauges for the node status |
@@ -79,17 +79,39 @@ The listener never parses PROXY protocol: the pod writes the first bytes of the 
 
 ### The access log
 
-Envoy sends the access log of both HTTP chains' connection manager (`http_grpc`, log name `egress_http`) to the node controller over its gRPC access log service (`access_log` cluster, `-access-log-listen`). A request is logged when it ends, and every minute while it streams (`access_log_options.access_log_flush_interval`, `-access-log-flush-interval`, at least 1ms: Envoy refuses less, so the node controller refuses it at start).
+Envoy sends two access logs to the node controller: both HTTP chains' connection manager's (`http_grpc`, log name `egress_http`), one entry per request, and the redirect listener's (`http_grpc`, log name `egress_conn`), one entry per connection when it closes, failed handshakes included. Both go over its gRPC access log service (`access_log` cluster, `-access-log-listen`). A request is logged when it ends, and every minute while it streams (`access_log_options.access_log_flush_interval`, `-access-log-flush-interval`, at least 1ms: Envoy refuses less, so the node controller refuses it at start).
 
-Each entry carries the source, the requested server name (`tls_properties.tls_sni_hostname`, which Envoy fills from the requested server name), the filter chain (custom tag `chain`, `%FILTER_CHAIN_NAME%`), the upstream TLS failure reason, the bytes received and the response flags. `internal/accesslog` reads them into an `Entry`. When the SNI-less path adds its synthetic `*.nosni.invalid` names, they will arrive the same way and be touched like any other name.
+Each entry carries the source, the original destination (the downstream local address), the requested server name (`tls_properties.tls_sni_hostname`, which Envoy fills from the requested server name), the filter chain (custom tag `chain`, `%FILTER_CHAIN_NAME%`), the downstream and upstream TLS failure reasons, the bytes received, the response flags, the response code details and the HTTP version. `internal/accesslog` reads them into an `Entry`. The SNI-less path's synthetic `*.nosni.invalid` names arrive the same way and are touched like any other name.
 
-The listener itself logs nothing yet. A listener-level `tcp_grpc` log would also see failed handshakes and their downstream failure reason, which the failure reports need. But Envoy has no drop path for TCP entries: with a bootstrap that lacks the `access_log` cluster (an older chart), Envoy still accepts the listener and its buffer of TCP entries grows with every closed connection. It comes back with the failure reports, together with a guard against that skew. The receiver already reads TCP entries.
+The listener's log is `http_grpc`, not `tcp_grpc`, on purpose. In 1.40.2 (`access_loggers/common/grpc_access_logger.h`) an HTTP entry goes through `canLogMore()`: once the buffer holds `buffer_size_bytes` and a flush cannot send, the entry is dropped and counted in `access_logs.grpc_access_log.logs_dropped`. A TCP entry skips that check, and a failed flush keeps the buffer, so with the node controller down or restarting, or a bootstrap without the `access_log` cluster (an older chart; Envoy does not refuse the listener for it), TCP entries would grow Envoy's memory with every closed connection. The listener's logger sets `buffer_size_bytes` to 16 KiB and `buffer_flush_interval` to 1s, so each Envoy worker holds at most about 16 KiB of it while the node controller cannot take it. Past that, a stream above its write buffer's high watermark also drops entries. A listener entry has no request: the HTTP-specific fields stay empty, and the HTTP version is the connection's, which the connection manager sets only once decrypted bytes reach it.
 
-Today the node controller uses one field: every entry with a server name calls `Minter.Touch`, so a name in use is not released as idle (see "Minting"). Touch matches any spelling: the module lowercases the requested server name, while Envoy asks for the leaf as the client sent it. `Server.OnEntry` is where per-pod failure reports will read the other fields.
+Every entry with a server name, a connection's included, calls `Minter.Touch`, so a name in use is not released as idle (see "Minting"). Touch matches any spelling: the module lowercases the requested server name, while Envoy asks for the leaf as the client sent it. `Server.OnEntry` passes every entry to the failure reports (see "Failure reports").
 
-Envoy must never wait on the node controller: a gRPC access log stream that stops reading backs up in Envoy. So the receiver only parses and queues. One worker drains a queue of 4096 entries and touches each name once per batch it drains, so a busy name costs one minter lock per batch, not per request; an entry that finds the queue full is dropped and counted. A message over 1 MiB ends its stream; Envoy opens a new one on its next flush (it flushes at 16 KiB or every second). The counters are on the debug server's `/stats` under `access_log`: `streams` (open now), `messages`, `entries`, `touched`, `dropped`, `queued`.
+Envoy must never wait on the node controller: a gRPC access log stream that stops reading backs up in Envoy. So the receiver only parses and queues. One worker drains a queue of 4096 entries and touches each name once per batch it drains, so a busy name costs one minter lock per batch, not per request; an entry that finds the queue full is dropped and counted. A message over 1 MiB ends its stream; Envoy opens a new one on its next flush (it flushes at 16 KiB or every second). At most 1024 streams are open at once (Envoy opens one per worker and logger). The counters are on the debug server's `/stats` under `access_log`: `streams` (open now), `messages`, `entries`, `touched`, `dropped`, `queued`.
 
 Why the periodic flush: a connection manager logs a request only when it ends, so without it a stream open for longer than the idle time would never touch its name. `access_log_flush_interval` is the connection manager's (a listener log has no periodic option), checked against the 1.40.2 source (`conn_manager_impl.cc` logs `DownstreamPeriodic` on a timer while the request is incomplete). The stdout log filters out `DownstreamPeriodic`, so it stays one line per request. `flush_access_log_on_new_request` is not set: a request's end entry already touches, and the start entry would double the traffic. A connection held open with no request in flight logs nothing until it closes; its name can be released meanwhile, which only costs a fresh mint on the next handshake (open connections keep their TLS context). The node controller warns at start when `-access-log-flush-interval` is not under half of `-idle-after`.
+
+### Failure reports
+
+`internal/failures` counts the failures it sees in the access log per pod, host and kind. The pod is the entry's source address, matched against the pods of the last synced node view (the controller hands each snapshot over); a failure from no known pod is dropped and counted. The host is the server name in lowercase, so every spelling is one key, as for the minter; or the original destination (`ip:port`) when there is none, on a no-SNI chain, or when the name is over 253 characters.
+
+| Kind | Entry | |
+|---|---|---|
+| `refused_name` | `egress_conn` on the SNI chain (`tls`) whose server name the minter refuses: never mintable (`ads.Mintable`), or outside the intermediate's name constraints (`Authority.Signable`) | checked first, through the `failures.Refusals` interface. A made-up no-SNI name a client sends itself on the SNI chain is refused; on a no-SNI chain the name is the gateway's own and is not checked |
+| `handshake_failed` | `egress_conn` on a TLS chain with a downstream TLS failure reason and no HTTP version | a client that does not trust the gateway's CA sends an alert, such as `TLSV1_ALERT_UNKNOWN_CA` (over TLS 1.3 an OpenSSL client sends it in the clear, and Envoy reports a bad record MAC instead) |
+| `not_http_over_tls` | `egress_conn` on a TLS chain with the downstream protocol error flag | Redis, Kafka or Mongo over TLS: the connection manager's codec failed on the decrypted bytes |
+| `closed_without_request` | `egress_conn` on a TLS chain with no failure and no HTTP version | the handshake ended and nothing came after it, as a client that checks a pin after the handshake does. Counted only once it repeats for that pod and host |
+| `upstream_tls_failed` | `egress_http` (not a periodic entry) whose upstream failure reason or response details carry `TLS_error` | an upstream that wants a client certificate; a plain connect failure carries no `TLS_error` and is not counted |
+
+A TLS chain is `tls` or a no-SNI chain. Each connection counts once: a codec error is counted from the listener's entry, not the connection manager's.
+
+Why `handshake_failed` needs no HTTP version: Envoy copies the transport socket's failure reason into every connection's close (`ConnectionImpl::closeSocket`), and the TLS socket records one for a reset or broken pipe after the handshake too. A connection that served requests and ended with a client reset (an SDK cancelling a stream) carries `Connection reset by peer` as its reason; it spoke HTTP, so it is no handshake failure, and it does not overwrite the last handshake reason.
+
+A first `closed_without_request` waits in a set of its own (at most 256, oldest out first, forgotten after the TTL) and takes no slot until the same pod and host close again, then it is kept with count 2 and its first close as `firstSeen`. So idle pre-connects never push a real failure out of the report.
+
+Bounds: at most 16 (pod, host, kind) pairs per pod (`-failures-per-pod`) and 64 per node, the status list's bound. A new pair past a cap evicts the weakest one, the lowest count and then the oldest, among that pod's pairs or the node's; its count goes to the dropped counter. A pair not seen for an hour (`-failure-ttl`) is forgotten; one seen again after that starts over at 1 with a new `firstSeen`; and the pairs of a pod that left the node go at the next snapshot. So a flood of unique failures churns only single-count pairs, and memory stays flat whatever the traffic. The debug server's `/stats` shows the counters under `failures` (`failures`, `unattributed`, `evicted`, `expired`, `gone`, `dropped`, `kept`, `waiting`, `lastHandshakeFailure`) and the report under `failure_report`.
+
+The node status writer reads the report at most once a minute (`-failure-report-interval`) into `failures` and `failuresDropped`, so a busy node does not turn every 5 s write into a new status. The debug page's `status` shows the report as it is now, like `failure_report`, also with `-view-file`.
 
 ### The original destination
 
@@ -314,6 +336,7 @@ What the chart needs for the download:
 | `refusedOverCap` | new names refused over the cap since start |
 | `degradedDecisions` | the processor's count; while the processor is down, the last one it reported |
 | `decryptValidUntil` | the node controller's own certificate state (`Authority.State`), not Envoy's stats; absent with no intermediate |
+| `failures`, `failuresDropped` | the failure reports (see "Failure reports"): pairs of pod, host and kind with a count, `firstSeen` and `lastSeen`, the highest counts first; read at most every `-failure-report-interval` |
 
 The object is written when it changes and at least every 30 seconds, never more often than every 5.
 
@@ -336,6 +359,9 @@ With `-view-file` there is no API server and no status object is written. The de
 | `-idle-after` | 20m | idle release; negative never releases |
 | `-access-log-listen` | `unix:///run/kubescape-sandbox/access-log.sock` | the access log service |
 | `-access-log-flush-interval` | 1m | how often a long HTTP stream is logged before it ends; at least 1ms, and keep it under half of `-idle-after` |
+| `-failure-report-interval` | 1m | how often the failure reports are written to the node status |
+| `-failures-per-pod` | 16 | most (host, kind) pairs kept per pod; the node keeps at most 64 |
+| `-failure-ttl` | 1h | forget a pair not seen for this long |
 | `-leaf-ttl`, `-renew-every` | 1h, 1m | leaves |
 | `-issuer-url` | | base URL of the operator's signing endpoint (https); see "The intermediate from the operator" |
 | `-issuer-token` | `/var/run/secrets/sandbox-gateway/token` | projected token, audience `sandbox-gateway.kubescape.io` |
@@ -485,9 +511,27 @@ A pod is in enforce mode (`Pod.Enforce`) when any policy object that applies to 
 | Touch | HTTP and TCP entries over two messages (the second with no identifier): each server name is touched, a `.invalid` one included, an entry with none is not, and source, chain, failure reasons, bytes and flags are read |
 | Bounds | with no worker and a queue of 3, 100 entries: the stream is answered at once (Recv never waits), 97 are dropped and counted, and the 3 queued are touched once the worker runs |
 | Message bound | a message over 1 MiB fails its stream; the next stream works |
+| Failure fields | a connection entry's original destination (unmapped) and HTTP version, and a request entry's response details, are read |
 | Busy vs idle | a real `ads.Minter`: one entry a minute for an hour keeps a name past the 20-minute idle time, and the name next to it with none is released |
 
-`internal/xds` checks that both connection managers log to `access_log` as `egress_http` with the chain tag and the configured flush interval, that stdout excludes periodic entries, that neither listener has a listener-level log (negative control: the listener `tcp_grpc` log put back fails it), and that a flush interval under 1ms is refused while 1ms renders as 1ms (negative control: without the check, 1ns and 999µs are accepted).
+`internal/failures` feeds the aggregator access log entries. Each test was run once with the code it checks broken, and failed:
+
+| Rule | Check |
+|---|---|
+| Buckets | a pinned client's `unknown_ca`, Redis over TLS, an mTLS upstream (as a failure reason and as a reset's details after a TLS 1.3 handshake), a handshake closed with nothing sent, a refused name, and a no-SNI chain (the destination is the host) each land in their kind. Negative controls next to each: a handshake with a request, a protocol error on the plain chain, a plain connect failure, a periodic entry, a close on an L4 chain, and a look-alike name count nothing or a plain `handshake_failed` |
+| Repeats | one close with nothing sent is not shown, nor one per other host or pod; the second for the same pod and host shows count 2 |
+| Reset after requests | an HTTP/1.1 connection closing with `Connection reset by peer` counts nothing, and the last handshake reason stays `UNKNOWN_CA` (broken: counted as `handshake_failed`) |
+| Singles take no slot | with 4 slots per pod, 40 single closes leave a `handshake_failed` pair in the report with nothing evicted and 8 waiting at the waiting cap; the newest repeats and shows, the oldest was pushed out and starts over (broken: singles stored as pairs, or no waiting cap) |
+| Pods that left | after a snapshot without it-pod, its pairs and waiting closes go and other-pod's stays (broken: no prune) |
+| Case, TTL, chains | `API.Example.com` and `api.example.com` are one key and meet the repeat together (broken: no lowercase); a pair seen after its TTL starts over at 1 (broken: the stale count goes on); refusals apply on the SNI chain only, where a client's made-up no-SNI name is `refused_name` (broken: checked on no-SNI chains) |
+| Pods | a failure from no known pod is dropped and counted; a pod's IPv6 address is that pod |
+| Caps | past the per-pod cap the pod's oldest single goes, past the node's cap the node's; the busy pair stays; evicted counts are dropped and counted (broken: no cap, or evicting the strongest) |
+| Flood | 100,000 unique failures plus a busy pair: at most 16 pairs kept, the busy one first, the heap within 1 MiB from 10,000 to 100,000 |
+| TTL, bounds | a pair not seen for an hour is forgotten; the report holds at most 64, and no host over 253 characters |
+
+`internal/nodestatus` checks that `Build` (the debug page) shows the current report while the written status keeps the last read (broken: `Build` shows the cached one), and that the failure counts, read every 5 s for a minute, are written once in that minute (the heartbeat) with the first read's counts, and the new counts once the interval passed (broken: reading every tick writes 11 times). `internal/controller` checks that the failure reports get each synced snapshot's pods and none from a half view.
+
+`internal/xds` checks that both connection managers log to `access_log` as `egress_http` with the chain tag and the configured flush interval, that stdout excludes periodic entries, that the redirect listener logs to `access_log` as `egress_conn` with the chain tag and a 16 KiB buffer, and never as `tcp_grpc` (negative control: a `tcp_grpc` listener log fails it), that the health listener logs nothing, and that a flush interval under 1ms is refused while 1ms renders as 1ms (negative control: without the check, 1ns and 999µs are accepted).
 
 `internal/intermediate` runs the client against an `httptest` issuer that signs the way the operator does and serves TLS from a root-signed leaf. Each security check has a negative control: the test case that must fail when that check is removed was run with the check removed, and failed.
 
@@ -578,6 +622,11 @@ A pod is in enforce mode (`Pod.Enforce`) when any policy object that applies to 
 | First match in Envoy | `hostPrefix: api.` full before `host: api.anthropic.com` headers: Envoy streams `api.anthropic.com` (the negative control above) |
 | A 253-character rule host | Envoy accepts the routes (no route NACK) |
 | The access log | after the first TLS call the node controller's `access_log` counters show touched entries and none dropped |
+| Failure reports | with the debug page's report: curl trusting only its own bundle (a pinned client) twice over TLS 1.3 gives `handshake_failed` 2 for it-pod and the host (OpenSSL sends that alert in the clear, so Envoy's reason is a bad record MAC), and a third time over TLS 1.2 gives 3 with `TLSV1_ALERT_UNKNOWN_CA` as the last reason, while curl trusting the gateway's CA counts nothing; Redis bytes over TLS get 400 and `not_http_over_tls`, while HTTP on the same chain counts nothing; a stream reset by the client mid-response (tlsclient `--reset`, SO_LINGER 0) counts nothing and leaves `UNKNOWN_CA` the last reason; a handshake closed with nothing sent shows only the second time, as `closed_without_request` 2, and both closes touched their name; a `.invalid` name (sent in mixed case) is `refused_name` under its lowercase name, while a look-alike and an in-cluster name the stand-in intermediate's constraints allow both work and count nothing |
+| Failure flood | 10,000 handshakes for unique `.invalid` names: at most 64 pairs kept and 16 for the pod, the rest evicted and dropped, the node controller's heap within 32 MiB, and the pinned client's count-3 pair kept |
+| Log with the node controller down | 3,000 failed handshakes on a cached name with the node controller stopped: Envoy hands each flush to a stream that fails to connect and is dropped (`cluster.access_log.upstream_rq_pending_failure_eject` rises), and `server.memory_allocated` stays within 8 MiB (measured: +0); once it is back, the next failure is reported |
+| Log with an old bootstrap | Envoy restarted on the bootstrap without the `access_log` cluster: after a warm-up round of 1,000 failed handshakes, 3,000 more raise `access_logs.grpc_access_log.logs_dropped` by at least 2,900 and move `server.memory_allocated` by under 1 MiB. Negative control, with the listener's log made `tcp_grpc`: nothing is dropped and Envoy's memory grows about 6 MB per 3,000 connections, round after round (12.1, 18.1, 24.2, 30.2 MB); with `http_grpc` it stayed at 11.17 MB over 9,000 entries |
+| mTLS upstream | with `-tls-cluster orig_dst_tls`, nosni-pod-a's request to the mock's `:8443`, which wants a client certificate, gets 503 and `upstream_tls_failed`; it-pod's to `:443` gets the mock's 404 and counts nothing |
 | A busy name is kept | with `-idle-after 5s` and sweeps every second: a name whose one connection streams for 10 s stays cached throughout, while a name with one handshake is released. Negative control: with `-access-log-flush-interval 1h` the same stream's name is released mid-stream |
 | No SNI, first and later connections | the first ClientHello with no SNI to the mock's TLS address waits for one callout and gets a ServerHello; 20 more get one with no callout (the callout counter does not move). The run prints both times |
 | No SNI, the leaf | curl to `https://172.30.0.30/` through the gateway verifies the leaf's IP SAN against the gateway root; the request goes through `nosni-ip-172-30-0-30-p443` to the original destination over TLS, and the record says `no_sni` |
