@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -34,6 +35,9 @@ type Sender func(ctx context.Context, req *collogs.ExportLogsServiceRequest) err
 
 // sendTimeout bounds one upload.
 const sendTimeout = 5 * time.Second
+
+// maxRecordsPerRequest keeps each request well under a gRPC collector's 4 MiB limit.
+const maxRecordsPerRequest = 1000
 
 // Exporter batches records and sends them.
 type Exporter struct {
@@ -80,6 +84,7 @@ func httpSender(endpoint string) Sender {
 		if err != nil {
 			return err
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode/100 != 2 {
 			return fmt.Errorf("otlp: status %d", resp.StatusCode)
@@ -112,21 +117,27 @@ func (e *Exporter) Flush() error {
 	if len(batch) == 0 {
 		return nil
 	}
-	req := &collogs.ExportLogsServiceRequest{ResourceLogs: []*logsv1.ResourceLogs{{
-		Resource:  &resv1.Resource{Attributes: e.resource},
-		ScopeLogs: []*logsv1.ScopeLogs{{Scope: &commonv1.InstrumentationScope{Name: record.Family}, LogRecords: batch}},
-	}}}
-	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-	err := e.send(ctx, req)
-	cancel()
+	var err error
+	sent := 0
+	for len(batch) > 0 && err == nil {
+		n := min(len(batch), maxRecordsPerRequest)
+		req := &collogs.ExportLogsServiceRequest{ResourceLogs: []*logsv1.ResourceLogs{{
+			Resource:  &resv1.Resource{Attributes: e.resource},
+			ScopeLogs: []*logsv1.ScopeLogs{{Scope: &commonv1.InstrumentationScope{Name: record.Family}, LogRecords: batch[:n]}},
+		}}}
+		ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
+		err = e.send(ctx, req)
+		cancel()
+		if err == nil {
+			sent += n
+			batch = batch[n:]
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err != nil {
-		e.Failed += len(batch)
-		return err
-	}
-	e.Sent += len(batch)
-	return nil
+	e.Sent += sent
+	e.Failed += len(batch) // what is left after a failed send
+	return err
 }
 
 // Run flushes every interval until stop is closed.
@@ -136,7 +147,9 @@ func (e *Exporter) Run(interval time.Duration, stop <-chan struct{}, onErr func(
 	for {
 		select {
 		case <-stop:
-			_ = e.Flush()
+			if err := e.Flush(); err != nil && onErr != nil {
+				onErr(err)
+			}
 			return
 		case <-t.C:
 			if err := e.Flush(); err != nil && onErr != nil {

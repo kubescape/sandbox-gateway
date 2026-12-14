@@ -87,3 +87,37 @@ func TestHTTPSenderReportsAStatus(t *testing.T) {
 		t.Fatalf("error %v, failed %d", err, e.Failed)
 	}
 }
+
+// A large batch is split so no request passes a gRPC collector's size limit.
+func TestFlushSplitsALargeBatch(t *testing.T) {
+	var sizes []int
+	e := NewWithSender(func(_ context.Context, req *collogs.ExportLogsServiceRequest) error {
+		sizes = append(sizes, len(req.GetResourceLogs()[0].GetScopeLogs()[0].GetLogRecords()))
+		return nil
+	}, "node-a", "acct-1")
+	for range maxRecordsPerRequest + 1 {
+		e.Add(time.Now(), map[string]any{"verdict": "allow"})
+	}
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(sizes) != 2 || sizes[0] != maxRecordsPerRequest || sizes[1] != 1 || e.Sent != maxRecordsPerRequest+1 {
+		t.Fatalf("requests %v, sent %d", sizes, e.Sent)
+	}
+}
+
+// Run sends the last batch when stopped.
+func TestRunFlushesOnStop(t *testing.T) {
+	got := make(chan int, 1)
+	e := NewWithSender(func(_ context.Context, req *collogs.ExportLogsServiceRequest) error {
+		got <- len(req.GetResourceLogs()[0].GetScopeLogs()[0].GetLogRecords())
+		return nil
+	}, "node-a", "acct-1")
+	e.Add(time.Now(), map[string]any{"verdict": "allow"})
+	stop := make(chan struct{})
+	close(stop)
+	e.Run(time.Hour, stop, nil)
+	if n := <-got; n != 1 {
+		t.Fatalf("records %d", n)
+	}
+}

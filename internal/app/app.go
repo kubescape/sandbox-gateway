@@ -137,9 +137,13 @@ func Run(ctx context.Context, c Config) error {
 		log.Info("otlp export enabled", "endpoint", c.OTLPEndpoint)
 	}
 	if otlp != nil {
-		stop := make(chan struct{})
-		defer close(stop)
-		go otlp.Run(time.Second, stop, func(err error) { log.Warn("otlp export", "error", err) })
+		stop, done := make(chan struct{}), make(chan struct{})
+		// Return only after the last batch is sent, so a build can close its sender after Run.
+		defer func() { close(stop); <-done }()
+		go func() {
+			otlp.Run(time.Second, stop, func(err error) { log.Warn("otlp export", "error", err) })
+			close(done)
+		}()
 	}
 	if c.StaleAfter <= 0 {
 		c.StaleAfter = extproc.DefaultStaleAfter
