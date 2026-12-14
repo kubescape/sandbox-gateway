@@ -6,11 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	collogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/kubescape/sandbox-gateway/internal/record"
 )
 
 // The backend's ingester keys records on the "account" resource attribute
@@ -119,5 +122,95 @@ func TestRunFlushesOnStop(t *testing.T) {
 	e.Run(time.Hour, stop, nil)
 	if n := <-got; n != 1 {
 		t.Fatalf("records %d", n)
+	}
+}
+
+// sizeLimitedSender rejects requests over maxRequestBytes, like a gRPC collector,
+// and keeps the "verdict" of every record it accepts.
+func sizeLimitedSender(sizes *[]int, verdicts *[]string) Sender {
+	return func(_ context.Context, req *collogs.ExportLogsServiceRequest) error {
+		n := proto.Size(req)
+		*sizes = append(*sizes, n)
+		if n > maxRequestBytes {
+			return errors.New("request too large")
+		}
+		for _, r := range req.GetResourceLogs()[0].GetScopeLogs()[0].GetLogRecords() {
+			for _, a := range r.GetAttributes() {
+				if a.GetKey() == "verdict" {
+					*verdicts = append(*verdicts, a.GetValue().GetStringValue())
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func longPathAttrs(pathLen int, verdict string) map[string]any {
+	return record.Record{Verdict: verdict, Gateway: map[string]any{"path": "/" + strings.Repeat("a", pathLen-1)}}.Attrs()
+}
+
+// 1000 records with 4 KiB paths encode to more than 4 MiB, so Flush splits by
+// size: every request fits, and the short record after them still arrives.
+func TestFlushSplitsByEncodedSize(t *testing.T) {
+	var sizes []int
+	var verdicts []string
+	e := NewWithSender(sizeLimitedSender(&sizes, &verdicts), "node-a", "acct-1")
+	for range maxRecordsPerRequest {
+		e.Add(time.Now(), longPathAttrs(4096, "allow"))
+	}
+	e.Add(time.Now(), map[string]any{"verdict": "last"})
+	if err := e.Flush(); err != nil {
+		t.Fatalf("flush: %v (request sizes %v)", err, sizes)
+	}
+	for _, n := range sizes {
+		if n > maxRequestBytes {
+			t.Fatalf("request of %d bytes, over %d (sizes %v)", n, maxRequestBytes, sizes)
+		}
+	}
+	if len(sizes) < 2 || e.Sent != maxRecordsPerRequest+1 || e.Failed != 0 || verdicts[len(verdicts)-1] != "last" {
+		t.Fatalf("requests %v, sent %d, failed %d", sizes, e.Sent, e.Failed)
+	}
+}
+
+// A record too large for any request is dropped and counted alone; the
+// records around it still ship.
+func TestFlushDropsAnOversizedRecordAlone(t *testing.T) {
+	var sizes []int
+	var verdicts []string
+	e := NewWithSender(sizeLimitedSender(&sizes, &verdicts), "node-a", "acct-1")
+	e.Add(time.Now(), map[string]any{"verdict": "first"})
+	e.Add(time.Now(), longPathAttrs(maxRequestBytes+1, "huge"))
+	e.Add(time.Now(), map[string]any{"verdict": "last"})
+	if err := e.Flush(); err == nil {
+		t.Fatal("dropping a record must be reported")
+	}
+	for _, n := range sizes {
+		if n > maxRequestBytes {
+			t.Fatalf("oversized record was sent: %d bytes", n)
+		}
+	}
+	if e.Sent != 2 || e.Failed != 1 || strings.Join(verdicts, ",") != "first,last" {
+		t.Fatalf("sent %d, failed %d, verdicts %v", e.Sent, e.Failed, verdicts)
+	}
+}
+
+// A failed request counts only its own records; later requests are still tried.
+func TestFlushCountsOnlyTheFailedRequest(t *testing.T) {
+	calls := 0
+	e := NewWithSender(func(_ context.Context, req *collogs.ExportLogsServiceRequest) error {
+		calls++
+		if calls == 1 {
+			return errors.New("refused")
+		}
+		return nil
+	}, "node-a", "acct-1")
+	for range maxRecordsPerRequest + 1 {
+		e.Add(time.Now(), map[string]any{"verdict": "allow"})
+	}
+	if err := e.Flush(); err == nil {
+		t.Fatal("want the failed request's error")
+	}
+	if calls != 2 || e.Failed != maxRecordsPerRequest || e.Sent != 1 {
+		t.Fatalf("calls %d, failed %d, sent %d", calls, e.Failed, e.Sent)
 	}
 }
