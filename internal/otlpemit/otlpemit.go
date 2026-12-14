@@ -1,6 +1,7 @@
 // Package otlpemit is stage 4 (gap 6): transaction records leave the node as
 // OTLP log records, the transport the sandbox pipeline already ingests.
-// Records are batched and POSTed as protobuf to <endpoint>/v1/logs.
+// Records are batched and POSTed as protobuf to <endpoint>/v1/logs, or handed
+// to a build's own Sender.
 //
 // Event family: R-L7-GW (new; the backend would need to accept it). Identity
 // attributes reuse the sandbox event schema's keys where the gateway has them;
@@ -10,6 +11,7 @@ package otlpemit
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"sync"
@@ -27,11 +29,16 @@ import (
 // EventFamily is the event name and family of gateway records.
 const EventFamily = "R-L7-GW"
 
+// Sender uploads one OTLP logs request.
+type Sender func(ctx context.Context, req *collogs.ExportLogsServiceRequest) error
+
+// sendTimeout bounds one upload.
+const sendTimeout = 5 * time.Second
+
 // Exporter batches records and sends them.
 type Exporter struct {
-	endpoint string
+	send     Sender
 	resource []*commonv1.KeyValue
-	client   *http.Client
 	mu       sync.Mutex
 	batch    []*logsv1.LogRecord
 	Sent     int
@@ -42,13 +49,42 @@ type Exporter struct {
 // accountID is the tenant, sent as the "account" resource attribute, which
 // the backend's ingester keys records on (SUB-9954).
 func New(endpoint, nodeName, accountID string) *Exporter {
+	return NewWithSender(httpSender(endpoint), nodeName, accountID)
+}
+
+// NewWithSender returns an exporter that uploads through send.
+func NewWithSender(send Sender, nodeName, accountID string) *Exporter {
 	return &Exporter{
-		endpoint: endpoint,
-		client:   &http.Client{Timeout: 5 * time.Second},
+		send: send,
 		resource: []*commonv1.KeyValue{
 			kv("service.name", "sandbox-egress-gateway"), kv("schema_version", "0.1"),
 			kv("k8s.node.name", nodeName), kv("account", accountID),
 		},
+	}
+}
+
+// httpSender POSTs each request as protobuf to <endpoint>/v1/logs.
+func httpSender(endpoint string) Sender {
+	client := &http.Client{}
+	return func(ctx context.Context, req *collogs.ExportLogsServiceRequest) error {
+		b, err := proto.Marshal(req)
+		if err != nil {
+			return err
+		}
+		hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/v1/logs", bytes.NewReader(b))
+		if err != nil {
+			return err
+		}
+		hreq.Header.Set("Content-Type", "application/x-protobuf")
+		resp, err := client.Do(hreq)
+		if err != nil {
+			return err
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode/100 != 2 {
+			return fmt.Errorf("otlp: status %d", resp.StatusCode)
+		}
+		return nil
 	}
 }
 
@@ -80,17 +116,9 @@ func (e *Exporter) Flush() error {
 		Resource:  &resv1.Resource{Attributes: e.resource},
 		ScopeLogs: []*logsv1.ScopeLogs{{Scope: &commonv1.InstrumentationScope{Name: record.Family}, LogRecords: batch}},
 	}}}
-	b, err := proto.Marshal(req)
-	if err != nil {
-		return err
-	}
-	resp, err := e.client.Post(e.endpoint+"/v1/logs", "application/x-protobuf", bytes.NewReader(b))
-	if err == nil {
-		resp.Body.Close()
-		if resp.StatusCode/100 != 2 {
-			err = fmt.Errorf("otlp: status %d", resp.StatusCode)
-		}
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
+	err := e.send(ctx, req)
+	cancel()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err != nil {

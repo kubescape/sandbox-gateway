@@ -31,6 +31,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/pkg/evaluator"
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
 	"github.com/kubescape/sandbox-gateway/pkg/providers"
+	collogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
@@ -44,6 +45,9 @@ type Options struct {
 	Exporter capture.Exporter
 	// Mask builds the credential-header masking for a capture config; nil keeps the default.
 	Mask func(capture.Config) capture.MaskFunc
+	// Records, when set, uploads the R-L7-GW transaction records in place of
+	// -otlp-endpoint's OTLP/HTTP, so a build can use its own transport and auth.
+	Records func(ctx context.Context, req *collogs.ExportLogsServiceRequest) error
 }
 
 // Main is Run with the provider registry in pkg/providers.
@@ -92,6 +96,7 @@ func Run(o Options) {
 		}
 	}
 	cfg.Exporter = o.Exporter
+	cfg.RecordSender = o.Records
 	if cfg.Exporter == nil {
 		cfg.Exporter = capture.Log{Logger: log}
 	}

@@ -67,6 +67,8 @@ type Config struct {
 	CaptureWatch *captureconfig.Watcher
 	RecordsFile  string // also append records here as JSON lines
 	OTLPEndpoint string
+	// RecordSender, when set, uploads the OTLP records instead of OTLPEndpoint.
+	RecordSender otlpemit.Sender
 	DebugAddr    string
 	Log          *slog.Logger
 }
@@ -123,12 +125,21 @@ func Run(ctx context.Context, c Config) error {
 		out = json.NewEncoder(f)
 	}
 	var otlp *otlpemit.Exporter
-	if c.OTLPEndpoint != "" {
+	switch {
+	case c.RecordSender != nil:
+		otlp = otlpemit.NewWithSender(c.RecordSender, os.Getenv("NODE_NAME"), os.Getenv("ACCOUNT_ID"))
+		if c.OTLPEndpoint != "" {
+			log.Warn("-otlp-endpoint ignored: this build uploads the records itself", "endpoint", c.OTLPEndpoint)
+		}
+		log.Info("otlp export enabled through the build's sender")
+	case c.OTLPEndpoint != "":
 		otlp = otlpemit.New(c.OTLPEndpoint, os.Getenv("NODE_NAME"), os.Getenv("ACCOUNT_ID"))
+		log.Info("otlp export enabled", "endpoint", c.OTLPEndpoint)
+	}
+	if otlp != nil {
 		stop := make(chan struct{})
 		defer close(stop)
 		go otlp.Run(time.Second, stop, func(err error) { log.Warn("otlp export", "error", err) })
-		log.Info("otlp export enabled", "endpoint", c.OTLPEndpoint)
 	}
 	if c.StaleAfter <= 0 {
 		c.StaleAfter = extproc.DefaultStaleAfter

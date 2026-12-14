@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -15,8 +16,10 @@ import (
 	"time"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	collogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -346,5 +349,56 @@ func TestRunRefusesABudgetOverTheMessageTimeout(t *testing.T) {
 	// Negative control: the default budget fits.
 	if b := extproc.HeaderAnswerBudget(0); b > extproc.MessageTimeout {
 		t.Fatalf("the default budget %v is over %v", b, extproc.MessageTimeout)
+	}
+}
+
+// A build's RecordSender gets the R-L7-GW records in place of -otlp-endpoint;
+// without one the endpoint gets them (the control).
+func TestRecordSenderReplacesTheEndpoint(t *testing.T) {
+	for _, withSender := range []bool{true, false} {
+		t.Run(map[bool]string{true: "sender", false: "endpoint"}[withSender], func(t *testing.T) {
+			posted := make(chan *collogs.ExportLogsServiceRequest, 8)
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				req := &collogs.ExportLogsServiceRequest{}
+				_ = proto.Unmarshal(b, req)
+				posted <- req
+			}))
+			t.Cleanup(srv.Close)
+			sent := make(chan *collogs.ExportLogsServiceRequest, 8)
+			p := &fakePolicies{}
+			p.synced.Store(true)
+			sock, hs := runWithHealth(t, p, emptyTable{}, func(c *Config) {
+				c.OTLPEndpoint = srv.URL
+				if withSender {
+					c.RecordSender = func(_ context.Context, req *collogs.ExportLogsServiceRequest) error {
+						sent <- req
+						return nil
+					}
+				}
+			})
+			healthGet(t, hs) // up
+			if _, err := sendHeaders(openStream(t, sock)); err != nil {
+				t.Fatal(err)
+			}
+			want, other := sent, posted
+			if !withSender {
+				want, other = posted, sent
+			}
+			select {
+			case req := <-want:
+				rec := req.GetResourceLogs()[0].GetScopeLogs()[0].GetLogRecords()[0]
+				if rec.GetEventName() != "R-L7-GW" {
+					t.Fatalf("event name %q", rec.GetEventName())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no record exported")
+			}
+			select {
+			case <-other:
+				t.Fatal("the record also went the other way")
+			case <-time.After(1500 * time.Millisecond):
+			}
+		})
 	}
 }

@@ -1,6 +1,8 @@
 package otlpemit
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,5 +43,47 @@ func TestExportCarriesTenantAndFamily(t *testing.T) {
 	sl := rl.GetScopeLogs()[0]
 	if sl.GetScope().GetName() != EventFamily || sl.GetLogRecords()[0].GetEventName() != EventFamily {
 		t.Fatalf("scope %q, event %q", sl.GetScope().GetName(), sl.GetLogRecords()[0].GetEventName())
+	}
+}
+
+// A build's sender gets the batch, and a failed send counts the records as failed.
+func TestSenderGetsTheBatch(t *testing.T) {
+	var got *collogs.ExportLogsServiceRequest
+	fail := false
+	e := NewWithSender(func(ctx context.Context, req *collogs.ExportLogsServiceRequest) error {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("send without a deadline")
+		}
+		got = req
+		if fail {
+			return errors.New("refused")
+		}
+		return nil
+	}, "node-a", "acct-1")
+	e.Add(time.Now(), map[string]any{"verdict": "allow"})
+	e.Add(time.Now(), map[string]any{"verdict": "deny"})
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(got.GetResourceLogs()[0].GetScopeLogs()[0].GetLogRecords()); n != 2 || e.Sent != 2 {
+		t.Fatalf("records %d, sent %d", n, e.Sent)
+	}
+	fail = true
+	e.Add(time.Now(), map[string]any{"verdict": "allow"})
+	if err := e.Flush(); err == nil || e.Failed != 1 {
+		t.Fatalf("error %v, failed %d", err, e.Failed)
+	}
+}
+
+// The HTTP sender reports a non-2xx answer.
+func TestHTTPSenderReportsAStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	e := New(srv.URL, "node-a", "acct-1")
+	e.Add(time.Now(), map[string]any{"verdict": "allow"})
+	if err := e.Flush(); err == nil || e.Failed != 1 {
+		t.Fatalf("error %v, failed %d", err, e.Failed)
 	}
 }

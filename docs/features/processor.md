@@ -313,6 +313,8 @@ An MCP transaction also has `gateway.mcp_server` (the host), `gateway.mcp_method
 
 Each export carries three resource attributes: `service.name` (`sandbox-egress-gateway`), `k8s.node.name` (from `NODE_NAME`) and `account`, the tenant, from `ACCOUNT_ID`. The backend's ingester keys records on `account` (SUB-9954).
 
+The records are batched once a second. By default they are POSTed as OTLP/HTTP protobuf to `-otlp-endpoint`, with no authentication. A build that sets `processor.Options.Records` uploads them through that function instead, with its own transport and credentials, and `-otlp-endpoint` is then ignored with a warning. The ARMO build sends them over OTLP/gRPC with the node-agent's account and access key.
+
 ## Flags
 
 | Flag | Default | |
@@ -326,7 +328,7 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 | `-max-pod-requests`, `-max-node-requests` | `64`, `1024` | inference requests in flight per pod and on the node; past either, new ones are shed; `0` is no limit |
 | `-stale-after` | `5m` | how long a workload's policy may go without a source before its decisions are degraded |
 | `-health-socket` | `unix:///run/kubescape-sandbox/processor-health.sock` | where `GET /healthz/processor` is served |
-| `-otlp-endpoint`, `-records` | empty | where records go besides the log |
+| `-otlp-endpoint`, `-records` | empty | where records go besides the log; a build's `Options.Records` replaces `-otlp-endpoint` |
 | `-debug-addr` | `127.0.0.1:9102` | debug server, no authentication |
 | `-capture-config` | empty | JSON capture config to record by, reloaded when it changes; empty records nothing |
 | `-capture-config-check` | `5s` | how often `-capture-config` is checked for a change |
