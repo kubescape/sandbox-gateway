@@ -567,3 +567,97 @@ func TestTheNamedHostSwitchReachesTheHostCheck(t *testing.T) {
 		t.Fatal("named Hosts allowed by default")
 	}
 }
+
+// An SNI that matches Host does not tie the connection to a private or
+// in-cluster destination: the name must resolve there, as on the plain chain.
+func TestTLSToAPrivateDestinationNeedsTheSNIToResolveThere(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{
+		"api.anthropic.com":                       addrs("160.79.104.10"),
+		"mock-a.l7test.svc.cluster.local":         addrs("172.20.40.1"),
+		"bedrock-runtime.us-east-1.amazonaws.com": addrs("10.21.5.6"), // PrivateLink with private DNS
+		"172-20-0-1.sslip.io":                     addrs("172.20.0.1"),
+	}}
+	c := newHostCache(dns.resolve, nil)
+	for _, tc := range []struct {
+		name, sni, dst string
+		want           bool
+	}{
+		{"approved name to the kube API ClusterIP", "api.anthropic.com", "172.20.0.1:443", true},
+		{"approved name to the kubelet", "api.anthropic.com", "10.21.0.22:10250", true},
+		{"approved name to a mapped private address", "api.anthropic.com", "[::ffff:10.21.0.22]:10250", true},
+		{"approved name to a ULA", "api.anthropic.com", "[fd00::1]:443", true},
+		{"approved name to the shared address space", "api.anthropic.com", "100.64.0.1:443", true},
+		{"single label to a service", "kubernetes", "172.20.0.1:443", true},
+		{"service name to its ClusterIP", "mock-a.l7test.svc.cluster.local", "172.20.40.1:443", false},
+		{"service name to another ClusterIP", "mock-a.l7test.svc.cluster.local", "172.20.40.2:443", true},
+		{"PrivateLink name to its endpoint", "bedrock-runtime.us-east-1.amazonaws.com", "10.21.5.6:443", false},
+		{"name that resolves to the private destination", "172-20-0-1.sslip.io", "172.20.0.1:443", false},
+		{"IP SNI equal to the private destination", "10.21.0.22", "10.21.0.22:10250", false},
+		{"IP SNI not the private destination", "10.21.0.23", "10.21.0.22:10250", true},
+		{"approved name to a public address", "api.anthropic.com", "104.20.23.154:443", false},
+	} {
+		if got := c.hostUnverified(context.Background(), tc.sni, tc.sni, tc.dst); got != tc.want {
+			t.Errorf("%s: unverified = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The enforce outcome of the dev finding: an approved name dialled to the kube
+// API or the kubelet falls to the default, before any upstream connection.
+func TestEnforceOnTLSWithAnApprovedNameToAnInClusterAddress(t *testing.T) {
+	var h v1alpha1.HTTPSection
+	if err := yaml.UnmarshalStrict([]byte(`
+default: {llm: deny, mcp: deny, other: deny}
+rules:
+  - name: r/allow-names
+    target: {host: [api.example.com]}
+    action: allow
+`), &h); err != nil {
+		t.Fatal(err)
+	}
+	s := plugin.PolicySection{Ref: plugin.PolicyRef{UID: "uid-sni", Generation: 1}, Mode: "enforce", HTTP: h}
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"api.example.com": addrs("203.0.113.5")}}
+	c := newHostCache(dns.resolve, nil)
+	e := evaluator.New(oneProvider{})
+	for _, tc := range []struct{ dst, action, rule string }{
+		{"203.0.113.5:443", "allow", "r/allow-names"},
+		{"172.20.0.1:443", "deny", "default/other"},
+		{"10.21.0.22:10250", "deny", "default/other"},
+	} {
+		unverified := c.hostUnverified(context.Background(), "api.example.com", "api.example.com", tc.dst)
+		v := e.Evaluate(context.Background(), plugin.Request{Host: "api.example.com", Method: "GET", Path: "/version",
+			Sections: []plugin.PolicySection{s}, HostUnverified: unverified})
+		if v.Action != tc.action || v.Rule != tc.rule || v.Mode != "enforce" {
+			t.Errorf("%s: got %s/%s/%s, want %s/%s", tc.dst, v.Action, v.Rule, v.Mode, tc.action, tc.rule)
+		}
+	}
+}
+
+// The processor reads the destination of an SNI connection from Envoy's attributes.
+func TestAnSNIConnectionToTheKubeAPIIsRecordedUnverified(t *testing.T) {
+	dns := &fakeDNS{answers: map[string][]netip.Addr{"api.example.com": addrs("203.0.113.5")}}
+	f := allowAll()
+	_, h := start(t, Config{Evaluator: f, Resolve: dns.resolve})
+	send := func(dst string) {
+		t.Helper()
+		st := h.stream(t)
+		must(t, st.Send(&extprocv3.ProcessingRequest{
+			Attributes: tlsAttrs(testSource, dst, "api.example.com"),
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: hdrs(":method", "POST", ":path", "/v1/messages", ":authority", "api.example.com")}}}))
+		if r := recv(t, st); r.GetImmediateResponse() == nil {
+			sendBody(t, st, reqBody, true)
+			recv(t, st)
+		}
+		must(t, st.CloseSend())
+	}
+	send("172.20.0.1:443")
+	if rec := h.waitRecords(t, 1)[0]; !rec.HostUnverified || !f.lastRequest().HostUnverified {
+		t.Fatalf("record %v, evaluator %v", rec.HostUnverified, f.lastRequest().HostUnverified)
+	}
+	// Negative control: the same SNI to a public address.
+	send("198.51.100.1:443")
+	if rec := h.waitRecords(t, 2)[1]; rec.HostUnverified || f.lastRequest().HostUnverified {
+		t.Fatalf("public destination: record %v, evaluator %v", rec.HostUnverified, f.lastRequest().HostUnverified)
+	}
+}
