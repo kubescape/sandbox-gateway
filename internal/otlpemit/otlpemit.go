@@ -75,6 +75,14 @@ func NewWithSender(send Sender, nodeName, accountID string) *Exporter {
 	}
 }
 
+// WithCluster adds the k8s.cluster.name resource attribute; an empty name adds nothing. Call it before the first Add.
+func (e *Exporter) WithCluster(name string) *Exporter {
+	if name != "" {
+		e.resource = append(e.resource, kv("k8s.cluster.name", name))
+	}
+	return e
+}
+
 // httpSender POSTs each request as protobuf to <endpoint>/v1/logs.
 func httpSender(endpoint string) Sender {
 	client := &http.Client{}

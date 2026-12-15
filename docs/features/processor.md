@@ -311,7 +311,7 @@ Everything else the processor measured goes under `gateway.`: the transaction id
 
 An MCP transaction also has `gateway.mcp_server` (the host), `gateway.mcp_method` and `gateway.mcp_tool` (comma-separated for a batch), `gateway.mcp_protocol_version`, `gateway.mcp_batch`, `gateway.mcp_truncated`, `gateway.mcp_unreadable` (the methods were not known, so only a deny could match), and, for an event-stream response, `gateway.mcp_response_messages` and `gateway.mcp_server_requests`: the methods of the requests the server sent back, such as `sampling/createMessage`, up to 16. The JSON log line has the same under `mcp`.
 
-Each export carries three resource attributes: `service.name` (`sandbox-egress-gateway`), `k8s.node.name` (from `NODE_NAME`) and `account`, the tenant, from `ACCOUNT_ID`. The backend's ingester keys records on `account` (SUB-9954).
+Each export carries the resource attributes `service.name` (`sandbox-egress-gateway`), `k8s.node.name` (from `NODE_NAME`), `account`, the tenant, from `ACCOUNT_ID`, and `k8s.cluster.name` from `CLUSTER_NAME` (left out when it is unset). The backend's ingester keys records on `account` (SUB-9954).
 
 The records are batched once a second. By default they are POSTed as OTLP/HTTP protobuf to `-otlp-endpoint`, with no authentication. A build that sets `processor.Options.Records` uploads them through that function instead, with its own transport and credentials, and `-otlp-endpoint` is then ignored with a warning. The ARMO build sends them over OTLP/gRPC with the node-agent's account and access key.
 

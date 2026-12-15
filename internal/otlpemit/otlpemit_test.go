@@ -30,7 +30,7 @@ func TestExportCarriesTenantAndFamily(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	e := New(srv.URL, "node-a", "acct-1")
+	e := New(srv.URL, "node-a", "acct-1").WithCluster("cluster-1")
 	e.Add(time.Now(), map[string]any{"verdict": "allow"})
 	if err := e.Flush(); err != nil {
 		t.Fatal(err)
@@ -40,7 +40,8 @@ func TestExportCarriesTenantAndFamily(t *testing.T) {
 	for _, kv := range rl.GetResource().GetAttributes() {
 		res[kv.GetKey()] = kv.GetValue().GetStringValue()
 	}
-	if res["account"] != "acct-1" || res["k8s.node.name"] != "node-a" || res["service.name"] != "sandbox-egress-gateway" {
+	if res["account"] != "acct-1" || res["k8s.node.name"] != "node-a" || res["service.name"] != "sandbox-egress-gateway" ||
+		res["k8s.cluster.name"] != "cluster-1" {
 		t.Fatalf("resource attributes: %v", res)
 	}
 	sl := rl.GetScopeLogs()[0]
@@ -259,5 +260,13 @@ func TestFlushContinuesAfterFastFailure(t *testing.T) {
 	}
 	if calls != 2 || e.Sent != 1 || e.Failed != maxRecordsPerRequest {
 		t.Fatalf("calls=%d sent=%d failed=%d, want 2, 1, %d", calls, e.Sent, e.Failed, maxRecordsPerRequest)
+	}
+}
+
+func TestNoClusterNoAttribute(t *testing.T) {
+	for _, kv := range New("http://unused", "node-a", "acct-1").WithCluster("").resource {
+		if kv.GetKey() == "k8s.cluster.name" {
+			t.Fatal("an empty cluster name was sent")
+		}
 	}
 }

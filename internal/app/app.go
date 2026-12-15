@@ -127,13 +127,13 @@ func Run(ctx context.Context, c Config) error {
 	var otlp *otlpemit.Exporter
 	switch {
 	case c.RecordSender != nil:
-		otlp = otlpemit.NewWithSender(c.RecordSender, os.Getenv("NODE_NAME"), os.Getenv("ACCOUNT_ID"))
+		otlp = otlpemit.NewWithSender(c.RecordSender, os.Getenv("NODE_NAME"), os.Getenv("ACCOUNT_ID")).WithCluster(os.Getenv("CLUSTER_NAME"))
 		if c.OTLPEndpoint != "" {
 			log.Warn("-otlp-endpoint ignored: this build uploads the records itself", "endpoint", c.OTLPEndpoint)
 		}
 		log.Info("otlp export enabled through the build's sender")
 	case c.OTLPEndpoint != "":
-		otlp = otlpemit.New(c.OTLPEndpoint, os.Getenv("NODE_NAME"), os.Getenv("ACCOUNT_ID"))
+		otlp = otlpemit.New(c.OTLPEndpoint, os.Getenv("NODE_NAME"), os.Getenv("ACCOUNT_ID")).WithCluster(os.Getenv("CLUSTER_NAME"))
 		log.Info("otlp export enabled", "endpoint", c.OTLPEndpoint)
 	}
 	if otlp != nil {
