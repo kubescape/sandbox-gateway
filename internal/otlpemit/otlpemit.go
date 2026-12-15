@@ -36,8 +36,8 @@ const EventFamily = "R-L7-GW"
 // Sender uploads one OTLP logs request.
 type Sender func(ctx context.Context, req *collogs.ExportLogsServiceRequest) error
 
-// sendTimeout bounds one upload.
-const sendTimeout = 5 * time.Second
+// flushTimeout bounds one whole flush, however many requests it takes.
+const flushTimeout = 5 * time.Second
 
 // maxRecordsPerRequest caps the records in one request.
 const maxRecordsPerRequest = 1000
@@ -48,6 +48,7 @@ const maxRequestBytes = 4 << 20
 // Exporter batches records and sends them.
 type Exporter struct {
 	send     Sender
+	timeout  time.Duration
 	resource []*commonv1.KeyValue
 	mu       sync.Mutex
 	batch    []*logsv1.LogRecord
@@ -65,7 +66,8 @@ func New(endpoint, nodeName, accountID string) *Exporter {
 // NewWithSender returns an exporter that uploads through send.
 func NewWithSender(send Sender, nodeName, accountID string) *Exporter {
 	return &Exporter{
-		send: send,
+		send:    send,
+		timeout: flushTimeout,
 		resource: []*commonv1.KeyValue{
 			kv("service.name", "sandbox-egress-gateway"), kv("schema_version", "0.1"),
 			kv("k8s.node.name", nodeName), kv("account", accountID),
@@ -115,7 +117,8 @@ func (e *Exporter) Add(at time.Time, attrs map[string]any) {
 }
 
 // Flush sends what is queued, in requests under the count and size limits.
-// A failed request or an oversized record counts only its own records failed.
+// A failed request or an oversized record counts only its own records failed;
+// records not sent before the flush deadline count failed.
 func (e *Exporter) Flush() error {
 	e.mu.Lock()
 	batch := e.batch
@@ -129,9 +132,15 @@ func (e *Exporter) Flush() error {
 	budget := maxRequestBytes - proto.Size(e.request(nil)) - 2*binary.MaxVarintLen32
 	var errs []error
 	sent, failed := 0, 0
+	ctx, cancel := context.WithTimeout(context.Background(), e.timeout)
+	defer cancel()
+	expired := 0
 	send := func(recs []*logsv1.LogRecord) {
-		ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-		defer cancel()
+		if ctx.Err() != nil {
+			expired += len(recs)
+			failed += len(recs)
+			return
+		}
 		if err := e.send(ctx, e.request(recs)); err != nil {
 			errs = append(errs, err)
 			failed += len(recs)
@@ -158,6 +167,9 @@ func (e *Exporter) Flush() error {
 	}
 	if len(chunk) > 0 {
 		send(chunk)
+	}
+	if expired > 0 {
+		errs = append(errs, fmt.Errorf("otlp: flush deadline passed, %d records not sent", expired))
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()

@@ -315,7 +315,7 @@ Each export carries three resource attributes: `service.name` (`sandbox-egress-g
 
 The records are batched once a second. By default they are POSTed as OTLP/HTTP protobuf to `-otlp-endpoint`, with no authentication. A build that sets `processor.Options.Records` uploads them through that function instead, with its own transport and credentials, and `-otlp-endpoint` is then ignored with a warning. The ARMO build sends them over OTLP/gRPC with the node-agent's account and access key.
 
-A flush is split into requests of at most 1,000 records and 4 MiB encoded (a gRPC collector's default limit), so long `gateway.path` values cannot push a request over it. A record too large for any request is dropped and counted failed on its own. A request that fails counts only its own records failed; the requests after it are still sent.
+A flush is split into requests of at most 1,000 records and 4 MiB encoded (a gRPC collector's default limit), so long `gateway.path` values cannot push a request over it. A record too large for any request is dropped and counted failed on its own. A request that fails counts only its own records failed; the requests after it are still sent. One five-second deadline covers the whole flush, so a hanging collector costs one timeout however many requests are queued, and the records not sent by then count failed.
 
 ## Flags
 

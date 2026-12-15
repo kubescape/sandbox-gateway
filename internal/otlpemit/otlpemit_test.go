@@ -214,3 +214,50 @@ func TestFlushCountsOnlyTheFailedRequest(t *testing.T) {
 		t.Fatalf("calls %d, failed %d, sent %d", calls, e.Failed, e.Sent)
 	}
 }
+
+// One deadline bounds the whole flush: a sender that hangs until canceled
+// costs one timeout, and the records it never got to count failed.
+func TestFlushHasOneDeadline(t *testing.T) {
+	calls := 0
+	e := NewWithSender(func(ctx context.Context, _ *collogs.ExportLogsServiceRequest) error {
+		calls++
+		<-ctx.Done()
+		return ctx.Err()
+	}, "node-a", "acct-1")
+	e.timeout = 200 * time.Millisecond
+	for range 2*maxRecordsPerRequest + 1 {
+		e.Add(time.Now(), map[string]any{"gateway.path": "/v1"})
+	}
+	start := time.Now()
+	err := e.Flush()
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("flush took %v, want about one 200ms deadline", took)
+	}
+	if err == nil || calls != 1 {
+		t.Fatalf("err=%v calls=%d, want an error and one attempted request", err, calls)
+	}
+	if e.Failed != 2*maxRecordsPerRequest+1 || e.Sent != 0 {
+		t.Fatalf("sent=%d failed=%d, want 0 and %d", e.Sent, e.Failed, 2*maxRecordsPerRequest+1)
+	}
+}
+
+// A fast failure does not stop the flush: later requests are still sent.
+func TestFlushContinuesAfterFastFailure(t *testing.T) {
+	calls := 0
+	e := NewWithSender(func(context.Context, *collogs.ExportLogsServiceRequest) error {
+		calls++
+		if calls == 1 {
+			return errors.New("refused")
+		}
+		return nil
+	}, "node-a", "acct-1")
+	for range maxRecordsPerRequest + 1 {
+		e.Add(time.Now(), map[string]any{"gateway.path": "/v1"})
+	}
+	if err := e.Flush(); err == nil {
+		t.Fatal("want the first request's error")
+	}
+	if calls != 2 || e.Sent != 1 || e.Failed != maxRecordsPerRequest {
+		t.Fatalf("calls=%d sent=%d failed=%d, want 2, 1, %d", calls, e.Sent, e.Failed, maxRecordsPerRequest)
+	}
+}
