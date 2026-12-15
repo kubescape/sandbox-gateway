@@ -160,12 +160,24 @@ func TestTheNetnsClustersConnectFromThePodsNamespace(t *testing.T) {
 		}
 		// Otherwise the same as the node's cluster: same TLS, same upstream check.
 		same := proto.Clone(c).(*clusterv3.Cluster)
-		same.Name, same.UpstreamBindConfig, same.ConnectionPoolPerDownstreamConnection, same.UpstreamConnectionOptions = node, nil, false, nil
+		same.Name, same.UpstreamBindConfig, same.ConnectionPoolPerDownstreamConnection = node, nil, false
 		if !proto.Equal(same, bootstrapCluster(t, b, node)) {
 			t.Errorf("%s differs from %s in more than the namespace settings", netns, node)
 		}
 		if bootstrapCluster(t, b, node).GetUpstreamBindConfig() != nil {
 			t.Errorf("%s must stay as it was", node)
+		}
+	}
+}
+
+// An AWS NAT gateway forgets a connection idle for 350 s and resets the next packet; a pooled
+// upstream connection reused after that fails the request with 503 UC.
+func TestTheUpstreamClustersKeepIdleConnectionsAlive(t *testing.T) {
+	b := loadBootstrap(t)
+	for _, name := range []string{OrigDstCluster, OrigDstTLSCluster, OrigDstNetnsCluster, OrigDstTLSNetnsCluster} {
+		ka := bootstrapCluster(t, b, name).GetUpstreamConnectionOptions().GetTcpKeepalive()
+		if ka.GetKeepaliveTime().GetValue() != 10 || ka.GetKeepaliveInterval().GetValue() != 5 || ka.GetKeepaliveProbes().GetValue() != 2 {
+			t.Errorf("%s: tcp_keepalive = %v", name, ka)
 		}
 	}
 }
