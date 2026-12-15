@@ -28,14 +28,14 @@ A request is refused with a 403 from the processor, before anything reaches the 
 |---|---|
 | `no_source_address` | Envoy sent no usable `source.address` |
 | `no_connection_entry` | the connection is not in `conns` |
-| `not_bound` | the cgroup has no `bindings` entry, or node-agent answers that it is not bound |
+| `not_bound` | the cgroup has no `bindings` entry |
 | `binding_mismatch` | the binding id in the `conns` entry differs from the one in the cgroup's `bindings` entry, so the connection was made under another binding |
 | `connection_table_error` | reading a map failed |
 | `no_connection_table` | the processor has no tables (a build or wiring error) |
 
 A PROXY protocol identity that arrives in the `kubescape.sandbox.attribution` metadata is never used. The record notes it as `ppv2_ignored`.
 
-When node-agent's socket does not answer, the last answer for that cgroup is served from a cache, and the record carries `lookup_failing_since`. With no cached answer the record carries `lookup_error` and only the kernel half of the identity. Neither case is refused.
+When node-agent's socket does not answer, the last answer for that cgroup is served from a cache, and the record carries `lookup_failing_since`. With no cached answer the record carries `lookup_error` and only the kernel half of the identity. Neither case is refused. Nor is a cgroup node-agent answers is not bound while its `bindings` entry is there (node-agent restarting, or an unbind under way): the kernel tables decide, so the record carries `lookup_error` (`not_bound: ...`) and the pod's posture decides, as with nothing cached: an `allow` pod passes, degraded, and a `deny` pod is blocked with `framework.no-cached-policy`.
 
 The lookup runs while the request headers wait, so it is kept short. One request per cgroup is in flight at a time; while it is, other requests for that cgroup get the cached answer at once. After a failed request the cgroup is not asked about again for one second, counted from when the failure came back (a request can take up to the two-second client timeout to fail). A request the client abandoned does not count as a failure.
 

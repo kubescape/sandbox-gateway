@@ -138,11 +138,32 @@ func TestBindingMismatchRejected(t *testing.T) {
 	wantRejected(t, headersFrom(t, st, testSource), h, "binding_mismatch")
 }
 
-// Review focus: the connection is in the table but node-agent says the pod was
-// unbound in between.
-func TestUnboundCgroupRejected(t *testing.T) {
-	st, h := start(t, Config{Lookup: fixedLookup(lookup.Workload{}, time.Time{}, lookup.ErrNotBound)})
-	wantRejected(t, headersFrom(t, st, testSource), h, "not_bound")
+// node-agent answers not bound while the kernel tables still bind the cgroup
+// (node-agent just restarted): an allow pod's request passes, degraded.
+func TestLookupNotBoundAllowPodPasses(t *testing.T) {
+	f := enforceDeny()
+	_, h := start(t, Config{Evaluator: f, Conns: allowPodTable(), Policies: policies(section("uid-a", 4)),
+		Lookup: fixedLookup(lookup.Workload{}, time.Time{}, lookup.ErrNotBound)})
+	if _, blocked := oneRequest(t, h, "api.anthropic.com"); blocked {
+		t.Fatal("an allow pod was blocked because node-agent did not name its cgroup")
+	}
+	rec := h.waitRecords(t, 1)[0]
+	if rec.Ended == "rejected" || !rec.Degraded || rec.Identity == nil ||
+		rec.Identity.Posture != "allow" || !strings.HasPrefix(rec.Identity.LookupError, "not_bound") {
+		t.Fatalf("record: ended=%q degraded=%v identity=%+v", rec.Ended, rec.Degraded, rec.Identity)
+	}
+}
+
+// The same on a deny pod: blocked by its posture, not rejected as unattributed.
+func TestLookupNotBoundDenyPodBlockedByPosture(t *testing.T) {
+	_, h := start(t, Config{Evaluator: allowAll(), Policies: policies(section("uid-a", 4)),
+		Lookup: fixedLookup(lookup.Workload{}, time.Time{}, lookup.ErrNotBound)})
+	if body, blocked := oneRequest(t, h, "api.anthropic.com"); !blocked || body != frameworkBody {
+		t.Fatalf("blocked=%v body=%s", blocked, body)
+	}
+	if rec := h.waitRecords(t, 1)[0]; rec.Ended != "denied" || rec.Verdict.Rule != RuleNoCachedPolicy {
+		t.Fatalf("record: %+v", rec)
+	}
 }
 
 func TestIdentityFromTable(t *testing.T) {

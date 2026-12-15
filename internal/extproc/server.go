@@ -592,8 +592,8 @@ func (s *Server) identify(ctx context.Context, t *txn) (rejectReason string) {
 		w, failingSince, err := s.cfg.Lookup(ctx, conn.CgroupID)
 		switch {
 		case errors.Is(err, lookup.ErrNotBound):
-			s.cfg.Stale.Forget(conn.CgroupID) // the workload is gone
-			return "not_bound"
+			// The kernel tables bind it and they decide; node-agent lags them (it is starting, or unbinding).
+			id.LookupError = "not_bound: node-agent does not name the cgroup the kernel tables bind"
 		case err != nil:
 			id.LookupError = err.Error()
 		case w.BindingID != conn.BindingID:
