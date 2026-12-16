@@ -661,3 +661,19 @@ func TestAnSNIConnectionToTheKubeAPIIsRecordedUnverified(t *testing.T) {
 		t.Fatalf("public destination: record %v, evaluator %v", rec.HostUnverified, f.lastRequest().HostUnverified)
 	}
 }
+
+// A two-label name tries itself and then name.svc.<domain>; both share one
+// resolveTimeout, which is what HeaderAnswerBudget counts.
+func TestATwoTryNameSharesOneDeadline(t *testing.T) {
+	c := newHostCache(func(ctx context.Context, _ string) ([]netip.Addr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}, nil)
+	start := time.Now()
+	if !c.hostUnverified(context.Background(), "service.namespace", "service.namespace", "10.96.0.10:443") {
+		t.Fatal("a name that never resolves was verified")
+	}
+	if took := time.Since(start); took > resolveTimeout+500*time.Millisecond {
+		t.Fatalf("took %v, want at most one resolveTimeout (%v)", took, resolveTimeout)
+	}
+}

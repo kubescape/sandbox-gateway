@@ -163,6 +163,9 @@ func (c *hostCache) hostUnverified(ctx context.Context, authority, sni, destinat
 	if host == "" {
 		return true
 	}
+	// One deadline for every lookup below, so a two-try name stays within the header budget.
+	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
 	if !privateAddr(want) {
 		return !c.resolvesTo(ctx, host, want)
 	}
