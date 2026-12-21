@@ -1,0 +1,78 @@
+package main
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeAdmin serves Envoy's /ready and listener count on a unix socket.
+func fakeAdmin(t *testing.T, listeners string) *http.Client {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "admin.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("LIVE\n")) })
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("listener_manager.total_listeners_active: " + listeners + "\n"))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return &http.Client{Timeout: time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		}}}
+}
+
+func TestReadyWaitsForTheHandoff(t *testing.T) {
+	dir := t.TempDir()
+	active := filepath.Join(dir, "active-port")
+	ports := filepath.Join(dir, "ports.json")
+	if err := os.WriteFile(active, []byte("18443\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := color(ports, active, 18443, 18444, 18445, 18446)
+	if err != nil || p.Listener != 18445 || p.Health != 18446 {
+		t.Fatalf("color = %+v, %v", p, err)
+	}
+	hc := fakeAdmin(t, "2")
+	if err := ready(hc, 2, ports, active); err == nil || !strings.Contains(err.Error(), "waiting for the handoff") {
+		t.Fatalf("before the flip: %v", err)
+	}
+	if err := ready(hc, 2, "", active); err != nil {
+		t.Fatalf("no handoff check: %v", err)
+	}
+	if err := os.WriteFile(active, []byte("18445\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(hc, 2, ports, active); err != nil {
+		t.Fatalf("after the flip: %v", err)
+	}
+	if err := ready(fakeAdmin(t, "1"), 2, ports, active); err == nil {
+		t.Fatal("one listener: want not ready")
+	}
+}
+
+func TestColorWithoutHandoffPortsStaysOnA(t *testing.T) {
+	dir := t.TempDir()
+	active := filepath.Join(dir, "active-port")
+	if err := os.WriteFile(active, []byte("18443"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := color(filepath.Join(dir, "ports.json"), active, 18443, 18444, 0, 0)
+	if err != nil || p.Listener != 18443 {
+		t.Fatalf("color = %+v, %v", p, err)
+	}
+	if _, err := color(filepath.Join(dir, "x.json"), active, 18443, 18444, 18445, 0); err == nil {
+		t.Fatal("half a handoff pair: want an error")
+	}
+}

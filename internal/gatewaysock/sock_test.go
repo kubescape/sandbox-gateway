@@ -31,6 +31,11 @@ func TestCerts(t *testing.T) {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}
 	// No intermediate: still 200, and the body says the node cannot decrypt.
+	started := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
+	state = Certs{CanDecrypt: true, RootFingerprint: "ab12", StartedAt: &started}
+	if got, want := get(), `{"canDecrypt":true,"rootFingerprint":"ab12","startedAt":"2026-12-21T09:00:00Z"}`; got != want {
+		t.Fatalf("body = %s\nwant   %s", got, want)
+	}
 	state = Certs{}
 	if got, want := get(), `{"canDecrypt":false,"rootFingerprint":""}`; got != want {
 		t.Fatalf("body = %s\nwant   %s", got, want)

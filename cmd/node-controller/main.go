@@ -37,6 +37,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
 	"github.com/kubescape/sandbox-gateway/internal/failures"
 	"github.com/kubescape/sandbox-gateway/internal/gatewaysock"
+	"github.com/kubescape/sandbox-gateway/internal/handoff"
 	"github.com/kubescape/sandbox-gateway/internal/intermediate"
 	"github.com/kubescape/sandbox-gateway/internal/nodestatus"
 	"github.com/kubescape/sandbox-gateway/internal/nodeview"
@@ -64,6 +65,7 @@ func main() {
 	renew := flag.Duration("renew-every", time.Minute, "how often cached leaves are checked for renewal and idle names released")
 	port := flag.Uint("listener-port", 18443, "port of the redirect listener")
 	healthPort := flag.Uint("health-port", 18444, "port of the health listener node-agent probes")
+	portsFile := flag.String("ports-file", "", "the pod's blue/green color from drainctl color; overrides -listener-port and -health-port, and its start time is reported on /healthz/certs")
 	filterTimeout := flag.Duration("listener-filter-timeout", time.Second, "how long the redirect listener waits for a client's first bytes before it goes to the L4 chain")
 	tlsTimeout := flag.Duration("tls-connect-timeout", 5*time.Second, "bound on a downstream TLS handshake, the wait for its leaf included")
 	listenerFilter := flag.String("listener-filter", xds.ListenerFilterStock, "protocol detection on the redirect listener: stock (Envoy's tls_inspector and http_inspector, any Envoy image) or module (the gateway's sniff filter, and late_bytes on an L4 chain per mode; needs the gateway's Envoy image)")
@@ -101,6 +103,17 @@ func main() {
 	if *idleAfter > 0 && 2**accessLogFlush >= *idleAfter {
 		log.Warn("-access-log-flush-interval is not under half of -idle-after: a long stream's name can be released while it streams",
 			"access_log_flush_interval", *accessLogFlush, "idle_after", *idleAfter)
+	}
+	var startedAt *time.Time
+	if *portsFile != "" {
+		p, err := handoff.Load(*portsFile)
+		if err != nil {
+			fatal(log, "-ports-file", err)
+		}
+		*port, *healthPort = uint(p.Listener), uint(p.Health)
+		at := p.StartedAt.UTC()
+		startedAt = &at
+		log.Info("blue/green color", "listener_port", p.Listener, "health_port", p.Health, "started_at", at)
 	}
 	listeners := xds.Config{
 		Port: uint32(*port), HealthPort: uint32(*healthPort),
@@ -275,7 +288,7 @@ func main() {
 	// The certificate health path, reached through Envoy's health listener.
 	sock := &gatewaysock.Handler{Certs: func() gatewaysock.Certs {
 		state := authority.State()
-		c := gatewaysock.Certs{CanDecrypt: state.CanDecrypt, RootFingerprint: state.RootFingerprint}
+		c := gatewaysock.Certs{CanDecrypt: state.CanDecrypt, RootFingerprint: state.RootFingerprint, StartedAt: startedAt}
 		if !state.ValidUntil.IsZero() {
 			until := state.ValidUntil.UTC()
 			c.DecryptValidUntil = &until

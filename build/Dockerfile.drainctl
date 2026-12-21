@@ -9,7 +9,7 @@ ARG TARGETOS TARGETARCH
 RUN --mount=target=. \
     --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg \
-    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/drainctl -ldflags="-s -w" ./test/spike/rollout-drain/drainctl
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/drainctl -ldflags="-s -w" ./cmd/drainctl
 
 # static-debian13:nonroot, pinned by digest so a rebuild gets the same base.
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
