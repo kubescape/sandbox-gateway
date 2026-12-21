@@ -57,11 +57,12 @@
 # streams JSON POSTs. Needs jq.
 #
 # NETNS=1 runs the netns job instead: the node controller with -netns-upstream, and Envoy
-# (test/netns) as uid 101 with only CAP_SYS_ADMIN next to four pods' network namespaces. Two
-# pods at once, 200 connections each (100 over IPv6), on the L4, HTTP and TLS chains: the
-# destination sees each pod's own address, never the other's or the node's. A pod with no link,
-# and one whose link dangles, gets no upstream at all. The negative control: with envoy.string
-# and pools shared across connections, one pod's upstream connection serves the other; with
+# (test/netns) as uid 101 with no capability and the netns shim, next to four pods' network
+# namespaces and a stand-in connector. Two pods at once, 200 connections each (100 over IPv6), on
+# the L4, HTTP and TLS chains: the destination sees each pod's own address, never the other's or
+# the node's. A pod the connector has no connection for, and one whose link dangles, gets no
+# upstream at all. Negative controls: without the shim Envoy gets no upstream; with envoy.string
+# and pools shared across connections, one pod's upstream connection serves the other, and with
 # envoy.hashable_string it does not. Needs jq.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -257,19 +258,16 @@ if [ "${NETNS:-}" = 1 ]; then
 
   # runenvoy DOCKER-ARGS: run-envoy.sh as uid 101 with SANDBOX_GATEWAY_NETNS_UPSTREAM=true, Envoy only printing its version.
   runenvoy() {
-    docker run --rm --user 101:101 --cap-drop ALL "$@" -e SANDBOX_GATEWAY_NETNS_UPSTREAM=true -e ENVOY_MAX_HEAP_BYTES=100000000 \
-      -e ENVOY_BOOTSTRAP=/b/envoy.yaml -e ENVOY_RENDERED=/tmp/envoy.yaml -v "$PWD/../../deploy/envoy:/b:ro" \
+    docker run --rm --user 101:101 --cap-drop ALL --security-opt no-new-privileges "$@" -e SANDBOX_GATEWAY_NETNS_UPSTREAM=true \
+      -e ENVOY_MAX_HEAP_BYTES=100000000 -e ENVOY_BOOTSTRAP=/b/envoy.yaml -e ENVOY_RENDERED=/tmp/envoy.yaml -v "$PWD/../../deploy/envoy:/b:ro" \
       --entrypoint sh "sandbox-gateway/envoy:$IT_TAG" /b/run-envoy.sh --version
   }
-  echo "--- with SANDBOX_GATEWAY_NETNS_UPSTREAM=true, Envoy starts only where SYS_ADMIN can be raised"
-  runenvoy --cap-add SYS_ADMIN
-  for opts in "" "--cap-add SYS_ADMIN --security-opt no-new-privileges"; do
-    # shellcheck disable=SC2086 # opts is a list of options
-    if runenvoy $opts >generated/netns-nocap.txt 2>&1; then
-      fail "Envoy started without CAP_SYS_ADMIN (docker run $opts)"
-    fi
-    echo "refused with '$opts': $(grep -v '^$' generated/netns-nocap.txt | tail -1)"
-  done
+  echo "--- with SANDBOX_GATEWAY_NETNS_UPSTREAM=true, Envoy starts with no capability and no new privileges"
+  runenvoy
+  if runenvoy -e ENVOY_NETNS_SHIM=/nonexistent.so >generated/netns-noshim.txt 2>&1; then
+    fail "Envoy started without the shim"
+  fi
+  echo "refused without the shim: $(grep -v '^$' generated/netns-noshim.txt | tail -1)"
 
   "${COMPOSE[@]}" --profile netns up -d node-controller processor origdst envoy-netns
   for _ in $(seq 1 60); do
@@ -285,29 +283,15 @@ if [ "${NETNS:-}" = 1 ]; then
   done
   ns a -proto l4 -addr 10.99.1.1:18443 -want 10.99.1.2
 
-  echo "--- Envoy is uid 101 with CAP_SYS_ADMIN, ambient, and nothing else"
-  "${COMPOSE[@]}" exec -T envoy-netns grep -E '^(Name|Uid|CapPrm|CapEff|CapAmb):' /proc/1/status | tee generated/netns-envoy-status.txt
+  echo "--- Envoy is uid 101 with no capability at all, and runs the shim"
+  "${COMPOSE[@]}" exec -T envoy-netns grep -E '^(Name|Uid|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/1/status | tee generated/netns-envoy-status.txt
   grep -Eq '^Name:[[:space:]]+envoy$' generated/netns-envoy-status.txt
   grep -Eq '^Uid:[[:space:]]+101[[:space:]]' generated/netns-envoy-status.txt
-  grep -Eq '^CapEff:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
-  grep -Eq '^CapPrm:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
-  grep -Eq '^CapAmb:[[:space:]]+0000000000200000$' generated/netns-envoy-status.txt
-
-  # as101 CMD...: CMD as uid 101 with only CAP_SYS_ADMIN in its bounding set, as kubectl exec into the gateway's Envoy gets.
-  as101() { "${COMPOSE[@]}" exec -T envoy-netns setpriv --reuid=101 --regid=101 --clear-groups --inh-caps=-all --bounding-set=-all,+sys_admin -- "$@"; }
-  echo "--- the launcher runs only envoy: as uid 101, no other program gets CAP_SYS_ADMIN"
-  as101 envoy-netns-launch -- --version | tee generated/netns-launch-version.txt
-  grep -Eq 'envoy +version:' generated/netns-launch-version.txt || fail "the launcher did not start envoy"
-  for cmd in "envoy-netns-launch -- sh -c id" "envoy-netns-launch sh -c id" "envoy-netns-launch /bin/sh -c id" \
-    "envoy-netns-launch --inh-caps +sys_admin --ambient-caps +sys_admin -- sh -c id" \
-    "setpriv --inh-caps +sys_admin --ambient-caps +sys_admin -- sh -c id"; do
-    # shellcheck disable=SC2086 # cmd is a command line
-    if as101 $cmd >generated/netns-abuse.txt 2>&1 || grep -q 'uid=' generated/netns-abuse.txt; then
-      cat generated/netns-abuse.txt
-      fail "as uid 101, '$cmd' ran a program"
-    fi
-    echo "refused '$cmd': $(grep -v '^$' generated/netns-abuse.txt | tail -1)"
+  for c in CapEff CapPrm CapBnd CapAmb; do
+    grep -Eq "^$c:[[:space:]]+0000000000000000$" generated/netns-envoy-status.txt || fail "Envoy holds $c"
   done
+  grep -Eq '^NoNewPrivs:[[:space:]]+1$' generated/netns-envoy-status.txt
+  "${COMPOSE[@]}" exec -T envoy-netns grep -q libnetns_shim.so /proc/1/maps || fail "Envoy did not load the shim"
 
   echo "--- positive control: a connection from the node's namespace shows the node's address"
   "${COMPOSE[@]}" exec -T envoy-netns netnsecho client -proto l4 -addr 10.99.0.1:8443 -want 10.99.0.1
@@ -337,7 +321,7 @@ if [ "${NETNS:-}" = 1 ]; then
     both "$proto" 100 6
   done
 
-  echo "--- fail closed: no link (pod c) or a dangling one (pod d) gets no upstream"
+  echo "--- fail closed: no connection at the connector (pod c) or a dangling link (pod d) gets no upstream"
   for p in c:3 d:4; do
     for proto in l4 http tls; do
       host=10.99.0.1:8443
@@ -351,6 +335,9 @@ if [ "${NETNS:-}" = 1 ]; then
   jq -e '(keys - ["10.99.1.2", "10.99.2.2", "fd99:1::2", "fd99:2::2", "10.99.0.1"]) == [] and .["10.99.0.1"] == 1' generated/netns-stats.json >/dev/null \
     || fail "the destination saw an address that is not pod a's or b's"
 
+  echo "--- negative control: without the shim, Envoy alone gets no upstream"
+  "${COMPOSE[@]}" exec -T envoy-netns sh /etc/netns/control.sh envoy.hashable_string noshim | tee generated/netns-control-noshim.json
+  jq -es 'map(.ok) == [0, 0] and map(.seen | length) == [0, 0]' generated/netns-control-noshim.json >/dev/null || fail "Envoy reached the destination without the shim"
   echo "--- negative control: envoy.string with pools shared across connections gives one pod the other's connection"
   "${COMPOSE[@]}" exec -T envoy-netns sh /etc/netns/control.sh envoy.string | tee generated/netns-control-string.json
   jq -es 'map(.wrong) | add > 0' generated/netns-control-string.json >/dev/null || fail "envoy.string reused no connection across pods"
@@ -374,7 +361,7 @@ done
 "${COMPOSE[@]}" logs --no-color --no-log-prefix origdst | tail -3
 "${COMPOSE[@]}" logs --no-color origdst | grep -q 'attached: SO_ORIGINAL_DST'
 
-echo "--- Envoy runs with no capability, effective or ambient: the launcher is unused"
+echo "--- Envoy runs with no capability, effective or ambient"
 for _ in $(seq 1 30); do
   "${COMPOSE[@]}" exec -T envoy grep -E '^(Name|CapEff|CapAmb):' /proc/1/status > generated/envoy-status.txt 2>/dev/null \
     && grep -Eq '^Name:[[:space:]]+envoy$' generated/envoy-status.txt && break

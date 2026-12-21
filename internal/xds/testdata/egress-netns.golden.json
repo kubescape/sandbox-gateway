@@ -20,7 +20,7 @@
                 "factoryKey": "envoy.hashable_string",
                 "formatString": {
                   "textFormatSource": {
-                    "inlineString": "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                    "inlineString": "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS%"
                   }
                 },
                 "sharedWithUpstream": "ONCE"
@@ -216,7 +216,7 @@
                 "factoryKey": "envoy.hashable_string",
                 "formatString": {
                   "textFormatSource": {
-                    "inlineString": "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                    "inlineString": "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS%"
                   }
                 },
                 "sharedWithUpstream": "ONCE"
@@ -379,7 +379,7 @@
                 "factoryKey": "envoy.hashable_string",
                 "formatString": {
                   "textFormatSource": {
-                    "inlineString": "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                    "inlineString": "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS%"
                   }
                 },
                 "sharedWithUpstream": "ONCE"
@@ -450,7 +450,7 @@
                 "factoryKey": "envoy.hashable_string",
                 "formatString": {
                   "textFormatSource": {
-                    "inlineString": "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                    "inlineString": "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS%"
                   }
                 },
                 "sharedWithUpstream": "ONCE"

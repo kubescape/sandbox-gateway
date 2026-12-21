@@ -14,7 +14,7 @@ static_resources:
           on_new_connection:
           - object_key: envoy.network.upstream_bind_override.network_namespace
             factory_key: FACTORY
-            format_string: { text_format_source: { inline_string: "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" } }
+            format_string: { text_format_source: { inline_string: "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS%" } }
             shared_with_upstream: ONCE
       - name: envoy.filters.network.http_connection_manager
         typed_config:

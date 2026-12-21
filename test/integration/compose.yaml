@@ -193,7 +193,7 @@ services:
 
   # The netns job's Envoy (run.sh with NETNS=1): the same image plus iproute2 and netnsecho
   # (test/netns), built by run.sh. Privileged only to set up the pods' namespaces;
-  # test/netns/setup.sh then runs Envoy as uid 101 with only CAP_SYS_ADMIN.
+  # test/netns/setup.sh then runs Envoy as uid 101 with no capability and the netns shim.
   envoy-netns:
     image: sandbox-gateway/envoy-netns:${IT_TAG:-it}
     profiles: [netns]
@@ -206,7 +206,7 @@ services:
       admin-dir: { condition: service_completed_successfully }
       upstream-cert: { condition: service_completed_successfully }
     entrypoint: ["sh", "/etc/netns/setup.sh"]
-    # run-envoy.sh starts Envoy through envoy-netns-launch, with CAP_SYS_ADMIN ambient.
+    # run-envoy.sh loads the netns shim; the stand-in connector runs as root beside it.
     environment: { SANDBOX_GATEWAY_NETNS_UPSTREAM: "true" }
     command: ["--log-level", "info", "--component-log-level", "upstream:debug,connection:debug"]
     mem_limit: 1g

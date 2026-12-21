@@ -1,4 +1,5 @@
-# The integration stack's netns job: the gateway's Envoy image plus iproute2 and the netnsecho fixture.
+# The integration stack's netns job: the gateway's Envoy image plus iproute2, the netnsecho fixture
+# and the stand-in connector.
 # run.sh builds it after the stack's images, from them.
 ARG ENVOY_IMAGE
 ARG FIXTURES_IMAGE
@@ -10,4 +11,5 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends iproute2 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=fixtures /usr/bin/netnsecho /usr/bin/netnsecho
+COPY --from=fixtures /usr/bin/netnsconnector /usr/bin/netnsconnector
 COPY setup.sh control.sh control.yaml /etc/netns/

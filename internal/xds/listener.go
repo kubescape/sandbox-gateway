@@ -133,13 +133,13 @@ type Config struct {
 	ProcessorHealthCluster, NodeControllerCluster          string
 	// AccessLogCluster is the node controller's access log service.
 	AccessLogCluster string
-	// NetnsUpstream opens every upstream connection in the source pod's network namespace, found at NetnsLinkDir/<pod ip>.
+	// NetnsUpstream opens every upstream connection in the source pod's network namespace, through the netns shim.
 	NetnsUpstream bool
-	// NetnsLinkDir holds a link per pod address to its network namespace. Default DefaultNetnsLinkDir.
+	// NetnsLinkDir is the virtual directory the filter state names; the shim intercepts it. Default DefaultNetnsLinkDir.
 	NetnsLinkDir string
 }
 
-// DefaultNetnsLinkDir is where node-agent writes a link per pod address to the pod's network namespace.
+// DefaultNetnsLinkDir is the shim's default NETNS_SHIM_PREFIX.
 const DefaultNetnsLinkDir = "/run/kubescape-sandbox/netns"
 
 // The bootstrap's upstream clusters: the node's identity, and the source pod's network namespace.
@@ -426,14 +426,14 @@ func (c Config) sniffConfig() (*anypb.Any, error) {
 	return anypb.New(wrapperspb.String(string(js)))
 }
 
-// netnsFilter names the network namespace link of the connection's source address, for the upstream connection only.
+// netnsFilter names the connection's source address and port under the shim's prefix, for the upstream connection only.
 func (c Config) netnsFilter() (*listenerv3.Filter, error) {
 	a, err := anypb.New(&setfilterstatev3.Config{OnNewConnection: []*setfilterstatecommonv3.FilterStateValue{{
 		Key:        &setfilterstatecommonv3.FilterStateValue_ObjectKey{ObjectKey: netnsFilterStateKey},
 		FactoryKey: netnsFilterStateFactory,
 		Value: &setfilterstatecommonv3.FilterStateValue_FormatString{FormatString: &corev3.SubstitutionFormatString{
 			Format: &corev3.SubstitutionFormatString_TextFormatSource{TextFormatSource: &corev3.DataSource{
-				Specifier: &corev3.DataSource_InlineString{InlineString: c.NetnsLinkDir + "/%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"},
+				Specifier: &corev3.DataSource_InlineString{InlineString: c.NetnsLinkDir + "/%DOWNSTREAM_REMOTE_ADDRESS%"},
 			}},
 		}},
 		SharedWithUpstream: setfilterstatecommonv3.FilterStateValue_ONCE,
@@ -469,7 +469,7 @@ func (c Config) checkClusters() error {
 	}
 	// The link dir goes into a format string, and Envoy follows it as a path.
 	if d := c.NetnsLinkDir; !path.IsAbs(d) || path.Clean(d) != d || d == "/" || strings.ContainsAny(d, "%\x00") {
-		return fmt.Errorf("xds: netns link dir %q is not a clean absolute path without %%", d)
+		return fmt.Errorf("xds: netns link dir (the shim prefix) %q is not a clean absolute path without %%", d)
 	}
 	return nil
 }

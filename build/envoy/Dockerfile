@@ -22,34 +22,21 @@ RUN --mount=type=bind,source=modules,target=/work \
     && mkdir /out \
     && find /target/release -maxdepth 1 -name 'lib*.so' -exec cp {} /out/ \;
 
-# envoy-netns-launch: static, so it runs on Envoy's base whatever glibc it has.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-trixie AS launcher
-ARG TARGETOS TARGETARCH
-WORKDIR /work
-RUN --mount=type=bind,source=go.mod,target=go.mod \
-    --mount=type=bind,source=go.sum,target=go.sum \
-    --mount=type=bind,source=cmd/envoy-netns-launch,target=cmd/envoy-netns-launch \
-    --mount=type=cache,target=/root/.cache/go-build \
-    --mount=type=cache,target=/go/pkg \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/envoy-netns-launch ./cmd/envoy-netns-launch
+# The netns shim (LD_PRELOAD), against the same glibc.
+RUN --mount=type=bind,source=build/envoy/netns-shim,target=/shim \
+    mkdir /shim-out \
+    && gcc -shared -fPIC -O2 -Wall -Wextra -Werror -o /shim-out/libnetns_shim.so /shim/netns_shim.c -ldl -lpthread
 
 FROM envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
 
 ENV ENVOY_DYNAMIC_MODULES_SEARCH_PATH=/usr/local/lib/envoy/modules
 COPY --from=builder /out/ /usr/local/lib/envoy/modules/
+COPY --from=builder /shim-out/libnetns_shim.so /usr/local/lib/sandbox-gateway/libnetns_shim.so
 
-# envoy-netns-launch holds CAP_SYS_ADMIN permitted only (no effective bit, so it execs in any
-# container). With SANDBOX_GATEWAY_NETNS_UPSTREAM=true, run-envoy.sh's last step has it raise
-# SYS_ADMIN to ambient and exec /usr/local/bin/envoy, the only program it runs, for upstream
-# connections in a pod's network namespace (-netns-upstream) as a non-root user. envoy must
-# exist and have no file capabilities.
-RUN --mount=type=bind,from=launcher,source=/out/envoy-netns-launch,target=/tmp/envoy-netns-launch \
-    install -m 0755 /tmp/envoy-netns-launch /usr/local/bin/envoy-netns-launch \
+# Envoy runs with no capability; the netns shim gets its upstream sockets from node-agent's connector.
+RUN test -f /usr/local/bin/envoy && test ! -L /usr/local/bin/envoy \
     && apt-get update \
     && apt-get install -y --no-install-recommends libcap2-bin \
-    && setcap cap_sys_admin=p /usr/local/bin/envoy-netns-launch \
-    && getcap /usr/local/bin/envoy-netns-launch | grep -q 'cap_sys_admin=p$' \
-    && test -f /usr/local/bin/envoy && test ! -L /usr/local/bin/envoy \
     && envoycaps="$(getcap /usr/local/bin/envoy 2>&1)" && test -z "$envoycaps" \
     && apt-get purge -y libcap2-bin \
     && apt-get autoremove -y \

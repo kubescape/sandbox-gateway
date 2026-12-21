@@ -103,7 +103,7 @@ func TestEveryChainOpensItsUpstreamInThePodsNamespace(t *testing.T) {
 				Key:        &setfilterstatecommonv3.FilterStateValue_ObjectKey{ObjectKey: "envoy.network.upstream_bind_override.network_namespace"},
 				FactoryKey: "envoy.hashable_string",
 				Value: &setfilterstatecommonv3.FilterStateValue_FormatString{FormatString: mustFormat(
-					"/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%")},
+					"/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS%")},
 				SharedWithUpstream: setfilterstatecommonv3.FilterStateValue_ONCE,
 			}}}
 			if !proto.Equal(cfg, want) {
