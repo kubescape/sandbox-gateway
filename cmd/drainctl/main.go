@@ -36,7 +36,7 @@ func main() {
 	to := fs.String("to", "/sandbox-gateway-bin/drainctl", "install: destination")
 	listeners := fs.Int("listeners", 2, "ready: active listeners required")
 	ports := fs.String("ports", "", "color: where the pod's color is written; ready: the pod's color (empty: no handoff check)")
-	active := fs.String("active", "/run/kubescape-sandbox/active-port", "color, ready: node-agent's file with the listener port it redirects to")
+	active := fs.String("active", "/run/kubescape-sandbox-handoff/active-port", "color, ready: node-agent's file with the listener port it redirects to (a directory no gateway pod keeps sockets in)")
 	listenerPort := fs.Uint("listener-port", 18443, "color: listener port of color A; ready without -ports: this pod's listener port")
 	healthPort := fs.Uint("health-port", 18444, "color: health port of color A")
 	handoffPort := fs.Uint("handoff-port", 18445, "color: listener port of color B (with -handoff-health-port 0 too: always A)")
