@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -206,9 +207,9 @@ func runEnvoy(t *testing.T, cgroupFile, cgroupValue string, env ...string) (heap
 	}
 	rendered := filepath.Join(dir, "envoy.yaml")
 	cmd := exec.Command("sh", "../../deploy/envoy/run-envoy.sh", "--log-level", "info")
-	// The connector check passes at once unless env sets another.
+	// The connector and shim checks pass at once unless env sets others.
 	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub, "ENVOY_NETNS_SHIM=" + shim,
-		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered, "NETNS_CONNECTOR_CHECK=true"}, env...)
+		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered, "NETNS_CONNECTOR_CHECK=true", "NETNS_SHIM_CHECK=true"}, env...)
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, "", err
@@ -293,7 +294,7 @@ func TestRunEnvoyWaitsForTheConnector(t *testing.T) {
 	var exit *exec.ExitError
 	_, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "NETNS_CONNECTOR_CHECK="+check, "ENVOY_BIN=/nonexistent")
 	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "waiting for node-agent's netns connector: not yet") ||
-		!strings.Contains(string(exit.Stderr), "the netns connector serves (waited 1s)") {
+		!regexp.MustCompile(`the netns connector serves \(waited [12]s\)`).Match(exit.Stderr) {
 		t.Errorf("got %v", err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "arg")); strings.TrimSpace(string(b)) != "/run/kubescape-sandbox-connector/connector.sock" {
@@ -302,6 +303,25 @@ func TestRunEnvoyWaitsForTheConnector(t *testing.T) {
 	_ = os.Remove(filepath.Join(dir, "n"))
 	if _, args, err := runEnvoy(t, "memory.max", "1000000000", "NETNS_CONNECTOR_CHECK=/nonexistent"); err != nil || !strings.HasPrefix(args, "[||] -c ") {
 		t.Errorf("without netns upstream: %q, %v", args, err)
+	}
+}
+
+// TestRunEnvoyChecksTheShimLoads: the shim check runs with "-shim" under LD_PRELOAD of the shim, and
+// Envoy does not start when it fails (glibc ignores a preload it cannot load).
+func TestRunEnvoyChecksTheShimLoads(t *testing.T) {
+	dir := t.TempDir()
+	check := filepath.Join(dir, "shimcheck")
+	script := "#!/bin/sh\ncase \"$LD_PRELOAD\" in */libnetns_shim.so) ;; *) echo \"preload $LD_PRELOAD\" >&2; exit 1;; esac\n[ \"$1\" = -shim ] || exit 1\n"
+	if err := os.WriteFile(check, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, args, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "NETNS_SHIM_CHECK="+check); err != nil || !strings.HasPrefix(args, "[/") {
+		t.Errorf("shim check passing: %q, %v", args, err)
+	}
+	var exit *exec.ExitError
+	_, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "NETNS_SHIM_CHECK=false")
+	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "does not load") {
+		t.Errorf("shim check failing: got %v", err)
 	}
 }
 

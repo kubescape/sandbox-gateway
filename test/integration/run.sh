@@ -270,6 +270,12 @@ if [ "${NETNS:-}" = 1 ]; then
     fail "Envoy started without the shim"
   fi
   echo "refused without the shim: $(grep -v '^$' generated/netns-noshim.txt | tail -1)"
+  # A file that is there but does not load: glibc would ignore the preload and Envoy run without the shim.
+  if runenvoy -e ENVOY_NETNS_SHIM=/etc/os-release >generated/netns-badshim.txt 2>&1; then
+    fail "Envoy started with a shim that does not load"
+  fi
+  grep -q 'does not load' generated/netns-badshim.txt || fail "no shim load error: $(cat generated/netns-badshim.txt)"
+  echo "refused with a shim that does not load: $(grep -v '^$' generated/netns-badshim.txt | tail -1)"
   echo "--- with no connector serving, Envoy does not start: run-envoy.sh waits for it"
   status=0
   runenvoy -e NETNS_CONNECTOR_CHECK=netns-connector-check >generated/netns-noconnector.txt 2>&1 || status=$?

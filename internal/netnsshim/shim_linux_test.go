@@ -256,7 +256,7 @@ func TestConnectorCheck(t *testing.T) {
 		t.Skip("no C compiler")
 	}
 	check := filepath.Join(t.TempDir(), "netns-connector-check")
-	if out, err := exec.Command(cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", check, "../../build/envoy/netns-shim/netns_check.c").CombinedOutput(); err != nil {
+	if out, err := exec.Command(cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", check, "../../build/envoy/netns-shim/netns_check.c", "-ldl").CombinedOutput(); err != nil {
 		t.Fatalf("cc: %v\n%s", err, out)
 	}
 	// answer serves one reply to every request and records the requests.
@@ -309,4 +309,89 @@ func TestConnectorCheck(t *testing.T) {
 			t.Errorf("passed with no connector: %s", out)
 		}
 	})
+	// -shim: run-envoy.sh's proof that the preload works (glibc ignores one it cannot load).
+	shim, _ := build(t)
+	empty := filepath.Join(t.TempDir(), "empty.so")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, preload string
+		ok            bool
+	}{
+		{"the shim preloaded", shim, true},
+		{"an empty file preloaded", empty, false},
+		{"nothing preloaded", "", false},
+	} {
+		t.Run("-shim, "+tc.name, func(t *testing.T) {
+			cmd := exec.Command(check, "-shim")
+			cmd.Env = []string{"LD_PRELOAD=" + tc.preload}
+			if out, err := cmd.CombinedOutput(); (err == nil) != tc.ok {
+				t.Errorf("exit error %v, want ok=%v: %s", err, tc.ok, out)
+			}
+		})
+	}
+}
+
+// TestShimOpen: open and open64 pass a mode only when the flags carry one (O_CREAT, O_TMPFILE).
+func TestShimOpen(t *testing.T) {
+	shim, _ := build(t)
+	prog := filepath.Join(t.TempDir(), "open")
+	if out, err := exec.Command("cc", "-O2", "-Wall", "-o", prog, "testdata/open.c").CombinedOutput(); err != nil {
+		t.Fatalf("cc: %v\n%s", err, out)
+	}
+	// O_TMPFILE needs a file system that has it: tmpfs does, overlayfs on older kernels does not.
+	tmpfs, err := os.MkdirTemp("/dev/shm", "shimopen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpfs) })
+	cmd := exec.Command(prog, t.TempDir(), tmpfs)
+	cmd.Env = []string{"LD_PRELOAD=" + shim, "NETNS_SHIM_PREFIX=/run/virtual/netns", "NETNS_SHIM_CONNECTOR=/nonexistent.sock"}
+	out, err := cmd.CombinedOutput()
+	if got, want := strings.TrimSpace(string(out)), "create=640 create64=604 tmpfile=600 read=1 read64=1"; err != nil || got != want {
+		t.Errorf("got %q (%v), want %q", got, err, want)
+	}
+}
+
+// TestShimRace: threads hand off sockets while others connect plain ones, under ThreadSanitizer.
+func TestShimRace(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("no C compiler")
+		}
+		t.Skip("no C compiler")
+	}
+	prog := filepath.Join(t.TempDir(), "race")
+	if out, err := exec.Command(cc, "-fsanitize=thread", "-g", "-O1", "-o", prog, "testdata/race.c", "-ldl", "-lpthread").CombinedOutput(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("cc -fsanitize=thread: %v\n%s", err, out)
+		}
+		t.Skipf("no ThreadSanitizer: %s", out)
+	}
+	dst4 := echo(t, "tcp4", "127.0.0.1:0")
+	c := newConnector(t, dst4, "")
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-c.requests:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	// ThreadSanitizer cannot map its shadow memory under high-entropy ASLR: run it with randomization off.
+	args := []string{prog, "10.0.0.2:4001", dst4, "8", "200"}
+	if setarch, err := exec.LookPath("setarch"); err == nil {
+		args = append([]string{setarch, "--addr-no-randomize"}, args...)
+	}
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Env = []string{"NETNS_SHIM_PREFIX=/run/virtual/netns", "NETNS_SHIM_CONNECTOR=" + c.path, "TSAN_OPTIONS=halt_on_error=1 exitcode=66"}
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Errorf("race: %v\n%s", err, out)
+	}
 }

@@ -4,8 +4,14 @@
 // netns-connector-check [socket]: exits 0 when node-agent's connector answers "check" with "ok",
 // that is, it would serve this process (its guard is attached and pinned). Otherwise prints the
 // reason and exits 1. run-envoy.sh runs it before Envoy starts in netns upstream mode.
+//
+// netns-connector-check -shim: exits 0 only when the netns shim is loaded into this process, so
+// run-envoy.sh can tell that LD_PRELOAD of the shim works (glibc ignores a preload it cannot load).
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -21,6 +27,13 @@ int main(int argc, char **argv)
 	size_t n = 0;
 	int fd;
 
+	if (argc > 1 && strcmp(argv[1], "-shim") == 0) {
+		if (dlsym(RTLD_DEFAULT, "netns_shim_loaded"))
+			return 0;
+		fprintf(stderr, "netns-connector-check: the netns shim is not loaded (LD_PRELOAD=%s)\n",
+			getenv("LD_PRELOAD") ? getenv("LD_PRELOAD") : "");
+		return 1;
+	}
 	if (strlen(path) >= sizeof(sa.sun_path)) {
 		fprintf(stderr, "netns-connector-check: socket path too long\n");
 		return 1;

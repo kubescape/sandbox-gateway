@@ -58,6 +58,7 @@ static struct entry {
 	uint64_t cookie;
 	struct dst dst;
 } table[TABLE_SIZE];
+// table_len is written under table_mu, atomically, so table_get may read it without the lock.
 static int table_len, table_next;
 static pthread_mutex_t table_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -111,7 +112,7 @@ static void table_put(int fd, const struct dst *d)
 		;
 	if (i == table_len) {
 		if (table_len < TABLE_SIZE)
-			table_len++;
+			__atomic_store_n(&table_len, table_len + 1, __ATOMIC_RELAXED);
 		else
 			i = table_next++ % TABLE_SIZE; // full of entries never connected: drop the oldest
 	}
@@ -136,8 +137,10 @@ static int table_get(int fd, struct dst *out, int take)
 		found = c != 0 && table[i].cookie == c;
 		if (found && out)
 			*out = table[i].dst;
-		if (!found || take)
-			table[i] = table[--table_len];
+		if (!found || take) {
+			table[i] = table[table_len - 1];
+			__atomic_store_n(&table_len, table_len - 1, __ATOMIC_RELAXED);
+		}
 		break;
 	}
 	pthread_mutex_unlock(&table_mu);
@@ -308,11 +311,19 @@ static int intercept_open(const char *path)
 	return real_open("/dev/null", O_RDONLY | O_CLOEXEC);
 }
 
+// has_mode: only these flags pass a mode argument.
+static int has_mode(int flags)
+{
+	return (flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE;
+}
+
 int open(const char *path, int flags, ...)
 {
 	int fd = intercept_open(path);
 	if (fd >= 0)
 		return fd;
+	if (!has_mode(flags))
+		return real_open(path, flags);
 	va_list ap;
 	va_start(ap, flags);
 	mode_t mode = va_arg(ap, mode_t);
@@ -325,11 +336,19 @@ int open64(const char *path, int flags, ...)
 	int fd = intercept_open(path);
 	if (fd >= 0)
 		return fd;
+	if (!has_mode(flags))
+		return real_open64(path, flags);
 	va_list ap;
 	va_start(ap, flags);
 	mode_t mode = va_arg(ap, mode_t);
 	va_end(ap);
 	return real_open64(path, flags, mode);
+}
+
+// netns_shim_loaded lets netns-connector-check -shim tell that this shim is preloaded.
+int netns_shim_loaded(void)
+{
+	return 1;
 }
 
 // setns asks the connector on entering: Envoy turns a failed setns into a failed connection,
