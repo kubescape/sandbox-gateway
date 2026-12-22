@@ -105,7 +105,8 @@ func main() {
 			"access_log_flush_interval", *accessLogFlush, "idle_after", *idleAfter)
 	}
 	var startedAt *time.Time
-	var podUID string
+	// The shared-port pod has no ports file: node-agent still needs its UID to move the redirect back to it.
+	podUID := os.Getenv("POD_UID")
 	if *portsFile != "" {
 		p, err := handoff.Load(*portsFile)
 		if err != nil {
@@ -113,7 +114,10 @@ func main() {
 		}
 		*port, *healthPort = uint(p.Listener), uint(p.Health)
 		at := p.StartedAt.UTC()
-		startedAt, podUID = &at, p.PodUID
+		startedAt = &at
+		if p.PodUID != "" {
+			podUID = p.PodUID
+		}
 		log.Info("blue/green color", "listener_port", p.Listener, "health_port", p.Health, "started_at", at)
 	}
 	listeners := xds.Config{

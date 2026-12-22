@@ -99,3 +99,40 @@ func TestReadyShared(t *testing.T) {
 		t.Fatalf("redirect back on 18443: %v", err)
 	}
 }
+
+// A pod that took the handoff pair beside a serving pod is not ready while node-agent's active port is missing: the
+// redirect may still be on the other pod. 18443, then missing, then 18445.
+func TestReadyPending(t *testing.T) {
+	dir := t.TempDir()
+	active, ports := filepath.Join(dir, "active-port"), filepath.Join(dir, "ports.json")
+	if err := os.WriteFile(active, []byte("18443\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := color(ports, active, 18443, 18444, 18445, 18446, "pod-2"); err != nil || p.Listener != 18445 {
+		t.Fatalf("color = %+v, %v", p, err)
+	}
+	hc := fakeAdmin(t, "2")
+	if err := ready(hc, 2, ports, active, 18443); err == nil {
+		t.Fatal("ready while node-agent redirects to 18443")
+	}
+	if err := os.Remove(active); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(hc, 2, ports, active, 18443); err == nil || !strings.Contains(err.Error(), "waiting for node-agent's active port") {
+		t.Fatalf("ready with the active port missing: %v", err)
+	}
+	if err := os.WriteFile(active, []byte("18445\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(hc, 2, ports, active, 18443); err != nil {
+		t.Fatalf("after the move: %v", err)
+	}
+	// First install: no active file when the pod took its pair, so a missing file is ready.
+	first := filepath.Join(dir, "first.json")
+	if _, err := color(first, filepath.Join(dir, "none"), 18443, 18444, 18445, 18446, "pod-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(hc, 2, first, filepath.Join(dir, "none"), 18443); err != nil {
+		t.Fatalf("first install: %v", err)
+	}
+}

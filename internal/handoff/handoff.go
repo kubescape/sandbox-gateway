@@ -37,6 +37,9 @@ type Ports struct {
 	StartedAt time.Time `json:"startedAt"`
 	// PodUID lets node-agent check that this pod's outbound limit is attached before it moves the redirect here.
 	PodUID string `json:"podUID,omitempty"`
+	// ActiveAtClaim is the port node-agent redirected to when the pod took its pair (0: no active file). A pod that
+	// took the other pair waits for node-agent's port; a missing file is not readiness for it.
+	ActiveAtClaim uint16 `json:"activeAtClaim,omitempty"`
 }
 
 // ReadActive returns the listener port node-agent redirects to. ok is false
@@ -82,6 +85,9 @@ func Claim(out, activeFile string, a, b Pair, podUID string, now time.Time) (Por
 		return Ports{}, err
 	}
 	p := Ports{Pair: Choose(active, ok, a, b), StartedAt: now.UTC(), PodUID: podUID}
+	if ok && p.Listener != active {
+		p.ActiveAtClaim = active
+	}
 	body, err := json.Marshal(p)
 	if err != nil {
 		return Ports{}, err
@@ -120,12 +126,17 @@ func Load(path string) (Ports, error) {
 	return p, nil
 }
 
-// Serving reports whether node-agent redirects to this pod's listener; with no
-// active file there is nothing to hand off from, so the pod serves.
+// Serving reports whether node-agent redirects to this pod's listener. With no
+// active file there is nothing to hand off from, so the pod serves, unless it
+// took its pair beside a pod node-agent redirected to (ActiveAtClaim): then the
+// file is gone only for a moment, and the pod waits for it.
 func Serving(p Ports, activeFile string) (bool, string, error) {
 	active, ok, err := ReadActive(activeFile)
 	if err != nil {
 		return false, "", err
+	}
+	if !ok && p.ActiveAtClaim != 0 {
+		return false, fmt.Sprintf("waiting for node-agent's active port: this pod took port %d beside %d", p.Listener, p.ActiveAtClaim), nil
 	}
 	if !ok || active == p.Listener {
 		return true, "", nil
