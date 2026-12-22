@@ -230,6 +230,10 @@ func (r request) matchHeaders(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
 // instance (or comma-separated element) to match, ignoring case; an allow every
 // instance, in exact case.
 func (r request) matchHeader(h v1alpha1.HTTPHeaderTarget, deny bool) bool {
+	// A host entry reads the authority, so an unverified one satisfies a deny only, as the host predicate does.
+	if r.hostUnverified && !deny && strings.EqualFold(h.Name, "host") {
+		return false
+	}
 	values := r.headerValues(h.Name)
 	if h.Name == "" || len(values) == 0 {
 		return false

@@ -128,8 +128,8 @@ A target's predicates are ANDed and the entries of each list ORed. A target with
 | `mcp.server` | the host of an MCP request, matched as `host` is |
 | `mcp.method` | the JSON-RPC methods of an MCP request's calls, exact and case-sensitive. A request with no body runs no method: an allow or an exception skips the part, a deny does not match |
 | `method` | the request method. A deny also matches it in another case (`post`); an allow or an exception needs the exact case |
-| `path` | the path (see below). A trailing `/*` is one or more segments below the prefix, not the prefix itself; any other `*` stays within its segment |
-| `headers` | any listed header: `name` in any case, and a value matching one of its `value` patterns (`*` matches any run, so `["*"]` is presence). `host` reads the request's authority. A deny matches when any instance of the header, or any comma-separated element of one, matches, ignoring case; an allow or an exception only when every instance matches in exact case |
+| `path` | the path (see below). A trailing `/*` is one or more segments below the prefix, not the prefix itself, as `*.example.com` is not `example.com`: a deny meant to cover `/admin` too lists both, `["/admin", "/admin/*"]`. Any other `*` stays within its segment |
+| `headers` | any listed header: `name` in any case, and a value matching one of its `value` patterns (`*` matches any run, so `["*"]` is presence). `host` reads the request's authority and, like the `host` predicate, satisfies only a deny when the host is unverified. A deny matches when any instance of the header, or any comma-separated element of one, matches, ignoring case; an allow or an exception only when every instance matches in exact case |
 
 MCP and model traffic never match each other's rules: `llm` parts and `destClass: modelProvider` do not match an MCP request, and `mcp` parts and `destClass: mcp` match nothing else. The processor decides the class (see "MCP requests"), so an MCP header on a model call does not take it out of the model rules.
 
