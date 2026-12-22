@@ -45,19 +45,19 @@ func TestReadyWaitsForTheHandoff(t *testing.T) {
 		t.Fatalf("color = %+v, %v", p, err)
 	}
 	hc := fakeAdmin(t, "2")
-	if err := ready(hc, 2, ports, active); err == nil || !strings.Contains(err.Error(), "waiting for the handoff") {
+	if err := ready(hc, 2, ports, active, 18443); err == nil || !strings.Contains(err.Error(), "waiting for the handoff") {
 		t.Fatalf("before the flip: %v", err)
 	}
-	if err := ready(hc, 2, "", active); err != nil {
+	if err := ready(hc, 2, "", active, 18443); err != nil {
 		t.Fatalf("no handoff check: %v", err)
 	}
 	if err := os.WriteFile(active, []byte("18445\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ready(hc, 2, ports, active); err != nil {
+	if err := ready(hc, 2, ports, active, 18443); err != nil {
 		t.Fatalf("after the flip: %v", err)
 	}
-	if err := ready(fakeAdmin(t, "1"), 2, ports, active); err == nil {
+	if err := ready(fakeAdmin(t, "1"), 2, ports, active, 18443); err == nil {
 		t.Fatal("one listener: want not ready")
 	}
 }
@@ -74,5 +74,28 @@ func TestColorWithoutHandoffPortsStaysOnA(t *testing.T) {
 	}
 	if _, err := color(filepath.Join(dir, "x.json"), active, 18443, 18444, 18445, 0, ""); err == nil {
 		t.Fatal("half a handoff pair: want an error")
+	}
+}
+
+// A shared-port pod (no ports file) is not ready while node-agent still redirects to the other pair: a handoff being
+// turned off keeps the old pod serving until the redirect is back on this pod's port.
+func TestReadyShared(t *testing.T) {
+	dir := t.TempDir()
+	active := filepath.Join(dir, "active-port")
+	hc := fakeAdmin(t, "2")
+	if err := ready(hc, 2, "", active, 18443); err != nil {
+		t.Fatalf("no active file: %v", err)
+	}
+	if err := os.WriteFile(active, []byte("18445\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(hc, 2, "", active, 18443); err == nil || !strings.Contains(err.Error(), "waiting for the handoff") {
+		t.Fatalf("redirect still on 18445: %v", err)
+	}
+	if err := os.WriteFile(active, []byte("18443\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(hc, 2, "", active, 18443); err != nil {
+		t.Fatalf("redirect back on 18443: %v", err)
 	}
 }

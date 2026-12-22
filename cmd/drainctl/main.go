@@ -3,8 +3,9 @@
 //
 //	drainctl install -to /sandbox-gateway-bin/drainctl  copy this binary into a shared volume
 //	drainctl color -ports ports.json [port flags]        take the color node-agent does not redirect to (once per pod)
-//	drainctl ready [-ports ports.json]                   exit 0 when this pod's Envoy is LIVE with its listeners bound
-//	                                                     and node-agent redirects to this pod's listener
+//	drainctl ready [-ports ports.json | -listener-port N] exit 0 when this pod's Envoy is LIVE with its listeners bound
+//	                                                     and node-agent redirects to this pod's listener (no
+//	                                                     active file: it does)
 //	drainctl drain -wait 30s                             stop accepting, drain the open connections, hold for -wait
 package main
 
@@ -36,7 +37,7 @@ func main() {
 	listeners := fs.Int("listeners", 2, "ready: active listeners required")
 	ports := fs.String("ports", "", "color: where the pod's color is written; ready: the pod's color (empty: no handoff check)")
 	active := fs.String("active", "/run/kubescape-sandbox/active-port", "color, ready: node-agent's file with the listener port it redirects to")
-	listenerPort := fs.Uint("listener-port", 18443, "color: listener port of color A")
+	listenerPort := fs.Uint("listener-port", 18443, "color: listener port of color A; ready without -ports: this pod's listener port")
 	healthPort := fs.Uint("health-port", 18444, "color: health port of color A")
 	handoffPort := fs.Uint("handoff-port", 18445, "color: listener port of color B (with -handoff-health-port 0 too: always A)")
 	handoffHealthPort := fs.Uint("handoff-health-port", 18446, "color: health port of color B")
@@ -62,7 +63,7 @@ func main() {
 		}
 		log.Printf("listener port %d, health port %d, started %s", p.Listener, p.Health, p.StartedAt.Format(time.RFC3339Nano))
 	case "ready":
-		if err := ready(hc, *listeners, *ports, *active); err != nil {
+		if err := ready(hc, *listeners, *ports, *active, *listenerPort); err != nil {
 			fmt.Println(err)
 			os.Exit(1)
 		}
@@ -129,7 +130,7 @@ func call(hc *http.Client, method, path string) (string, error) {
 
 // ready reads this pod's own Envoy (a probe of the node port could be answered by the other generation), then
 // whether node-agent has moved its redirect here.
-func ready(hc *http.Client, want int, portsFile, activeFile string) error {
+func ready(hc *http.Client, want int, portsFile, activeFile string, listenerPort uint) error {
 	if _, err := call(hc, http.MethodGet, "/ready"); err != nil {
 		return err
 	}
@@ -140,11 +141,15 @@ func ready(hc *http.Client, want int, portsFile, activeFile string) error {
 	if err := listenersActive(stats, want); err != nil {
 		return err
 	}
+	var p handoff.Ports
 	if portsFile == "" {
-		return nil
-	}
-	p, err := handoff.Load(portsFile)
-	if err != nil {
+		// The shared-port pod: not ready while node-agent still redirects to the other pair (a handoff being turned
+		// off), so the pod it replaces keeps serving until the redirect is back on this port.
+		if listenerPort == 0 || listenerPort > 65535 {
+			return fmt.Errorf("listener port %d: out of range", listenerPort)
+		}
+		p.Listener = uint16(listenerPort)
+	} else if p, err = handoff.Load(portsFile); err != nil {
 		return err
 	}
 	ok, why, err := handoff.Serving(p, activeFile)
