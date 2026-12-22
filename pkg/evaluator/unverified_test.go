@@ -68,3 +68,39 @@ func TestAnUnverifiedProviderHostGetsNoLLMAllowAndTheStricterDefault(t *testing.
 	check(t, evaluateHost(t, "api.anthropic.com", false, lenient), want{action: "allow", mode: "enforce", rule: "default/llm"})
 	check(t, evaluateHost(t, "api.anthropic.com", true, lenient), want{action: "deny", mode: "enforce", rule: "default/other"})
 }
+
+// A headers entry on host reads the authority: unverified, it satisfies a deny and no allow or exception.
+func TestAnUnverifiedHostHeaderSatisfiesNoAllowOrException(t *testing.T) {
+	s := section(t, "uid-hh", "enforce", `
+default: {llm: allow, mcp: deny, other: deny}
+rules:
+  - name: allow-by-host-header
+    target: {headers: [{name: Host, value: [allowed.example.com]}]}
+    action: allow
+  - name: deny-by-host-header
+    target: {headers: [{name: host, value: [denied.example.com]}]}
+    action: deny
+  - name: deny-except-host-header
+    target: {host: ["*.corp.example"]}
+    action: deny
+    except:
+      - target: {headers: [{name: host, value: [ok.corp.example]}]}
+`)
+	for _, c := range []struct {
+		host       string
+		unverified bool
+		want       string
+	}{
+		{"allowed.example.com", false, "allow-by-host-header"},
+		{"allowed.example.com", true, "default/other"},
+		{"denied.example.com", false, "deny-by-host-header"},
+		{"denied.example.com", true, "deny-by-host-header"},
+		{"ok.corp.example", false, "default/other"},
+		{"ok.corp.example", true, "deny-except-host-header"},
+	} {
+		v := evaluateHost(t, c.host, c.unverified, s)
+		if v.Rule != c.want {
+			t.Errorf("%s unverified=%v: rule %q, want %q", c.host, c.unverified, v.Rule, c.want)
+		}
+	}
+}
