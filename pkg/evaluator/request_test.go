@@ -122,7 +122,7 @@ func TestHeaders(t *testing.T) {
 default: {llm: allow, mcp: allow, other: allow}
 rules:
   - name: no-admin-token
-    target: {headers: [{name: X-Admin-Token}]}
+    target: {headers: [{name: X-Admin-Token, value: ["*"]}]}
     action: deny
   - name: no-yaml
     target: {path: ["/upload"], headers: [{name: content-type, value: ["application/yaml*"]}]}
