@@ -40,7 +40,7 @@ func TestReadyWaitsForTheHandoff(t *testing.T) {
 	if err := os.WriteFile(active, []byte("18443\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p, err := color(ports, active, 18443, 18444, 18445, 18446)
+	p, err := color(ports, active, 18443, 18444, 18445, 18446, "pod-1")
 	if err != nil || p.Listener != 18445 || p.Health != 18446 {
 		t.Fatalf("color = %+v, %v", p, err)
 	}
@@ -68,11 +68,11 @@ func TestColorWithoutHandoffPortsStaysOnA(t *testing.T) {
 	if err := os.WriteFile(active, []byte("18443"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p, err := color(filepath.Join(dir, "ports.json"), active, 18443, 18444, 0, 0)
+	p, err := color(filepath.Join(dir, "ports.json"), active, 18443, 18444, 0, 0, "")
 	if err != nil || p.Listener != 18443 {
 		t.Fatalf("color = %+v, %v", p, err)
 	}
-	if _, err := color(filepath.Join(dir, "x.json"), active, 18443, 18444, 18445, 0); err == nil {
+	if _, err := color(filepath.Join(dir, "x.json"), active, 18443, 18444, 18445, 0, ""); err == nil {
 		t.Fatal("half a handoff pair: want an error")
 	}
 }

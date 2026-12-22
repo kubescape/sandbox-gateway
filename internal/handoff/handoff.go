@@ -35,6 +35,8 @@ func (p Pair) Valid() bool { return p.Listener != 0 && p.Health != 0 && p.Listen
 type Ports struct {
 	Pair
 	StartedAt time.Time `json:"startedAt"`
+	// PodUID lets node-agent check that this pod's outbound limit is attached before it moves the redirect here.
+	PodUID string `json:"podUID,omitempty"`
 }
 
 // ReadActive returns the listener port node-agent redirects to. ok is false
@@ -66,7 +68,7 @@ func Choose(active uint16, haveActive bool, a, b Pair) Pair {
 
 // Claim writes the pod's color to out, once: a file already there (a container
 // restart, not a new pod) is kept and returned.
-func Claim(out, activeFile string, a, b Pair, now time.Time) (Ports, error) {
+func Claim(out, activeFile string, a, b Pair, podUID string, now time.Time) (Ports, error) {
 	if p, err := Load(out); err == nil {
 		return p, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -79,7 +81,7 @@ func Claim(out, activeFile string, a, b Pair, now time.Time) (Ports, error) {
 	if err != nil {
 		return Ports{}, err
 	}
-	p := Ports{Pair: Choose(active, ok, a, b), StartedAt: now.UTC()}
+	p := Ports{Pair: Choose(active, ok, a, b), StartedAt: now.UTC(), PodUID: podUID}
 	body, err := json.Marshal(p)
 	if err != nil {
 		return Ports{}, err

@@ -105,6 +105,7 @@ func main() {
 			"access_log_flush_interval", *accessLogFlush, "idle_after", *idleAfter)
 	}
 	var startedAt *time.Time
+	var podUID string
 	if *portsFile != "" {
 		p, err := handoff.Load(*portsFile)
 		if err != nil {
@@ -112,7 +113,7 @@ func main() {
 		}
 		*port, *healthPort = uint(p.Listener), uint(p.Health)
 		at := p.StartedAt.UTC()
-		startedAt = &at
+		startedAt, podUID = &at, p.PodUID
 		log.Info("blue/green color", "listener_port", p.Listener, "health_port", p.Health, "started_at", at)
 	}
 	listeners := xds.Config{
@@ -288,7 +289,7 @@ func main() {
 	// The certificate health path, reached through Envoy's health listener.
 	sock := &gatewaysock.Handler{Certs: func() gatewaysock.Certs {
 		state := authority.State()
-		c := gatewaysock.Certs{CanDecrypt: state.CanDecrypt, RootFingerprint: state.RootFingerprint, StartedAt: startedAt}
+		c := gatewaysock.Certs{CanDecrypt: state.CanDecrypt, RootFingerprint: state.RootFingerprint, StartedAt: startedAt, PodUID: podUID}
 		if !state.ValidUntil.IsZero() {
 			until := state.ValidUntil.UTC()
 			c.DecryptValidUntil = &until

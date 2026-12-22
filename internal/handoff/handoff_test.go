@@ -51,13 +51,13 @@ func TestClaimTakesTheOtherColorOnce(t *testing.T) {
 	active := writeActive(t, dir, "18443\n")
 	out := filepath.Join(dir, "ports.json")
 	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	p, err := Claim(out, active, colorA, colorB, t0)
-	if err != nil || p.Pair != colorB || !p.StartedAt.Equal(t0) {
+	p, err := Claim(out, active, colorA, colorB, "pod-1", t0)
+	if err != nil || p.Pair != colorB || !p.StartedAt.Equal(t0) || p.PodUID != "pod-1" {
 		t.Fatalf("claim = %+v, %v", p, err)
 	}
 	// A container restart after node-agent moved to B keeps the pod's color.
 	writeActive(t, dir, "18445")
-	again, err := Claim(out, active, colorA, colorB, t0.Add(time.Hour))
+	again, err := Claim(out, active, colorA, colorB, "pod-1", t0.Add(time.Hour))
 	if err != nil || again != p {
 		t.Fatalf("second claim = %+v, %v; want %+v", again, err, p)
 	}
@@ -69,7 +69,7 @@ func TestClaimTakesTheOtherColorOnce(t *testing.T) {
 func TestClaimRefusesOverlappingPorts(t *testing.T) {
 	dir := t.TempDir()
 	for _, b := range []Pair{{Listener: 18443, Health: 18446}, {Listener: 18445, Health: 18444}, {Listener: 18445, Health: 0}} {
-		if _, err := Claim(filepath.Join(dir, "p.json"), filepath.Join(dir, "none"), colorA, b, time.Now()); err == nil {
+		if _, err := Claim(filepath.Join(dir, "p.json"), filepath.Join(dir, "none"), colorA, b, "", time.Now()); err == nil {
 			t.Fatalf("%v: want an error", b)
 		}
 	}

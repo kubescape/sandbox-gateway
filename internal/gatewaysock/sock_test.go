@@ -32,8 +32,8 @@ func TestCerts(t *testing.T) {
 	}
 	// No intermediate: still 200, and the body says the node cannot decrypt.
 	started := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
-	state = Certs{CanDecrypt: true, RootFingerprint: "ab12", StartedAt: &started}
-	if got, want := get(), `{"canDecrypt":true,"rootFingerprint":"ab12","startedAt":"2026-12-21T09:00:00Z"}`; got != want {
+	state = Certs{CanDecrypt: true, RootFingerprint: "ab12", StartedAt: &started, PodUID: "pod-1"}
+	if got, want := get(), `{"canDecrypt":true,"rootFingerprint":"ab12","startedAt":"2026-12-21T09:00:00Z","podUID":"pod-1"}`; got != want {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}
 	state = Certs{}

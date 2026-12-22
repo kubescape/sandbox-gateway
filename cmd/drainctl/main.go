@@ -40,6 +40,7 @@ func main() {
 	healthPort := fs.Uint("health-port", 18444, "color: health port of color A")
 	handoffPort := fs.Uint("handoff-port", 18445, "color: listener port of color B (with -handoff-health-port 0 too: always A)")
 	handoffHealthPort := fs.Uint("handoff-health-port", 18446, "color: health port of color B")
+	podUID := fs.String("pod-uid", os.Getenv("POD_UID"), "color: this pod's UID, reported to node-agent (default $POD_UID)")
 	wait := fs.Duration("wait", 30*time.Second, "drain: how long to hold before Envoy gets SIGTERM")
 	graceful := fs.Bool("graceful", false, "drain: keep accepting during the drain period (?graceful) instead of stopping the listeners now")
 	logFile := fs.String("log", "", "drain: append timestamped events here (JSON lines)")
@@ -55,7 +56,7 @@ func main() {
 			log.Fatal(err)
 		}
 	case "color":
-		p, err := color(*ports, *active, *listenerPort, *healthPort, *handoffPort, *handoffHealthPort)
+		p, err := color(*ports, *active, *listenerPort, *healthPort, *handoffPort, *handoffHealthPort, *podUID)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -72,7 +73,7 @@ func main() {
 	}
 }
 
-func color(out, active string, listener, health, handoffListener, handoffHealth uint) (handoff.Ports, error) {
+func color(out, active string, listener, health, handoffListener, handoffHealth uint, podUID string) (handoff.Ports, error) {
 	if out == "" {
 		return handoff.Ports{}, fmt.Errorf("color: -ports is required")
 	}
@@ -86,7 +87,7 @@ func color(out, active string, listener, health, handoffListener, handoffHealth 
 			return handoff.Ports{}, err
 		}
 	}
-	return handoff.Claim(out, active, a, b, time.Now())
+	return handoff.Claim(out, active, a, b, podUID, time.Now())
 }
 
 func pair(listener, health uint) (handoff.Pair, error) {
