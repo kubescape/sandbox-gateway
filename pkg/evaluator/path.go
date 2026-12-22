@@ -12,7 +12,7 @@ import (
 //	/api/*       one or more segments below /api (not /api itself)
 //	/v1/*/chat   '*' anywhere else matches within one segment
 //
-// A pattern is canonicalized like a request path.
+// A pattern is decoded and canonicalized like a request path; one that cannot be decoded matches nothing.
 
 // readPath returns the readings of a request's :path a server may act on, or
 // nil when it cannot be read. The query is dropped, the path is decoded once
@@ -150,10 +150,15 @@ func matchPath(pattern, path string, fold bool) bool {
 	if !strings.HasPrefix(pattern, "/") {
 		return false
 	}
+	// The pattern is read as a request path is: decoded once, an encoded slash kept literal.
+	decoded, ok := decodePath(pattern, false, false)
+	if !ok {
+		return false
+	}
+	pattern = canonicalPath(decoded, true)
 	if fold {
 		pattern, path = strings.ToLower(pattern), strings.ToLower(path)
 	}
-	pattern = canonicalPath(pattern, true)
 	prefix, multi := strings.CutSuffix(pattern, "/*")
 	if !multi {
 		prefix = pattern

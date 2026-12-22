@@ -34,9 +34,9 @@ type request struct {
 	method    string
 	paths     []string // readings of the path; nil when unreadable
 	headers   http.Header
-	endpoint Endpoint
-	provider bool // the host is a model provider endpoint and the request is not MCP
-	hasModel bool
+	endpoint  Endpoint
+	provider  bool // the host is a model provider endpoint and the request is not MCP
+	hasModel  bool
 	// unknownModel: the request carries a model that could not be read.
 	unknownModel bool
 	models       []string // the spellings a model entry may match

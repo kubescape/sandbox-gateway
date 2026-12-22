@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/kubescape/sandbox-gateway/pkg/plugin"
@@ -228,5 +229,38 @@ func TestMatchPath(t *testing.T) {
 		if got := matchPath(c.pattern, c.path, c.fold); got != c.want {
 			t.Errorf("matchPath(%q, %q, %v) = %v, want %v", c.pattern, c.path, c.fold, got, c.want)
 		}
+	}
+}
+
+// A pattern is decoded as the request path is, so an encoded pattern matches the same URL through readPath. A deny
+// needs any reading to match, an allow every reading.
+func TestEncodedPathPattern(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		pattern, raw       string
+		wantAny, wantEvery bool
+	}{
+		{"/monthly%20report", "/monthly%20report", true, true},
+		{"/monthly%20report", "/monthly report", true, true},
+		{"/monthly report", "/monthly%20report", true, true},
+		{"/Monthly%20Report", "/monthly%20report", false, false},
+		{"/%7Euser/*", "/~user/x", true, true},
+		// An encoded slash is kept literal in a pattern; the request also reads as a separator, so only a deny matches.
+		{"/a%2Fb", "/a%2fb", true, false},
+		{"/a%2fb", "/a%2Fb", true, false},
+		{"/a%2Fb", "/a/b", false, false},
+		{"/bad%zz", "/bad%zz", false, false}, // a pattern that cannot be decoded matches nothing
+	} {
+		readings := readPath(c.raw)
+		match := func(p string) bool { return matchPath(c.pattern, p, false) }
+		gotAny := slices.ContainsFunc(readings, match)
+		gotEvery := len(readings) > 0 && !slices.ContainsFunc(readings, func(p string) bool { return !match(p) })
+		if gotAny != c.wantAny || gotEvery != c.wantEvery {
+			t.Errorf("pattern %q, path %q (readings %q): any %v every %v, want %v %v", c.pattern, c.raw, readings, gotAny, gotEvery, c.wantAny, c.wantEvery)
+		}
+	}
+	// A deny folds case after decoding, so the literal %2F reading still matches in another case.
+	if !matchPath("/A%2fB", "/a%2Fb", true) {
+		t.Error("a deny pattern with an encoded slash in another case did not match")
 	}
 }
