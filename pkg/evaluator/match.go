@@ -29,10 +29,11 @@ const (
 
 // request is what the rules look at, derived once per request.
 type request struct {
-	host     string
-	method   string
-	path     string
-	headers  http.Header
+	host      string
+	authority string // the Host as sent
+	method    string
+	paths     []string // readings of the path; nil when unreadable
+	headers   http.Header
 	endpoint Endpoint
 	provider bool // the host is a model provider endpoint and the request is not MCP
 	hasModel bool
@@ -46,9 +47,10 @@ type request struct {
 }
 
 func (e *Evaluator) newRequest(host, method, path string, headers http.Header, model string, hasModel bool) request {
+	authority := host
 	host = normalizeHost(host)
 	ep, ok := e.registry.Endpoint(host)
-	r := request{host: host, method: method, path: path, headers: headers, endpoint: ep, provider: ok, hasModel: hasModel}
+	r := request{host: host, authority: authority, method: method, paths: readPath(path), headers: headers, endpoint: ep, provider: ok, hasModel: hasModel}
 	raw := strings.ToLower(strings.TrimSpace(model))
 	switch {
 	case hasModel && raw == "":
@@ -76,7 +78,7 @@ func (r request) trafficClasses() []string {
 
 // matches reports whether every predicate of t holds. A target with no
 // predicate this gateway knows matches nothing, so it never widens a rule.
-// An unknown model, account or MCP method satisfies a deny's target and nothing else.
+// An unknown model, account, MCP method or path satisfies a deny's target and nothing else.
 func (r request) matches(t *v1alpha1.HTTPTarget, deny bool) bool {
 	if t == nil {
 		return false
@@ -93,7 +95,9 @@ func (r request) matches(t *v1alpha1.HTTPTarget, deny bool) bool {
 	for _, p := range []func(*v1alpha1.HTTPTarget) (applies, ok bool){
 		fromHost(r.matchDestClass), fromHost(r.matchHost), fromHost(matchLLM),
 		fromHost(r.matchMCPServer), func(t *v1alpha1.HTTPTarget) (bool, bool) { return r.matchMCPMethod(t, deny) },
-		// path and header predicates go here.
+		func(t *v1alpha1.HTTPTarget) (bool, bool) { return r.matchMethod(t, deny) },
+		func(t *v1alpha1.HTTPTarget) (bool, bool) { return r.matchPath(t, deny) },
+		func(t *v1alpha1.HTTPTarget) (bool, bool) { return r.matchHeaders(t, deny) },
 	} {
 		applies, ok := p(t)
 		if applies && !ok {
@@ -187,6 +191,95 @@ func (r request) matchMCPMethod(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) 
 		}
 	}
 	return true, listed && (deny || !unlisted)
+}
+
+// matchMethod: a deny also matches a method that differs only in case.
+func (r request) matchMethod(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
+	if len(t.Method) == 0 {
+		return false, false
+	}
+	return true, r.method != "" && slices.ContainsFunc(t.Method, func(m string) bool {
+		return m == r.method || deny && strings.EqualFold(m, r.method)
+	})
+}
+
+// matchPath: a deny needs any reading of the path to match, ignoring case; an
+// allow every reading, in exact case. An unreadable path satisfies a deny only.
+func (r request) matchPath(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
+	if len(t.Path) == 0 {
+		return false, false
+	}
+	if r.paths == nil {
+		return true, deny
+	}
+	listed := func(p string) bool {
+		return slices.ContainsFunc(t.Path, func(pattern string) bool { return matchPath(pattern, p, deny) })
+	}
+	return true, anyOrAll(r.paths, listed, deny)
+}
+
+// matchHeaders matches when any header entry does.
+func (r request) matchHeaders(t *v1alpha1.HTTPTarget, deny bool) (bool, bool) {
+	if len(t.Headers) == 0 {
+		return false, false
+	}
+	return true, slices.ContainsFunc(t.Headers, func(h v1alpha1.HTTPHeaderTarget) bool { return r.matchHeader(h, deny) })
+}
+
+// matchHeader: with no value the header must be present. A deny needs any
+// instance (or comma-separated element) to match, ignoring case; an allow every
+// instance, in exact case.
+func (r request) matchHeader(h v1alpha1.HTTPHeaderTarget, deny bool) bool {
+	values := r.headerValues(h.Name)
+	if h.Name == "" || len(values) == 0 {
+		return false
+	}
+	if len(h.Value) == 0 {
+		return true
+	}
+	if deny {
+		for _, v := range values {
+			if strings.Contains(v, ",") {
+				for e := range strings.SplitSeq(v, ",") {
+					values = append(values, strings.TrimSpace(e))
+				}
+			}
+		}
+	}
+	listed := func(v string) bool {
+		return slices.ContainsFunc(h.Value, func(p string) bool {
+			if deny {
+				p, v = strings.ToLower(p), strings.ToLower(v)
+			}
+			return globLabel(p, v)
+		})
+	}
+	return anyOrAll(values, listed, deny)
+}
+
+// headerValues are every value of the named header; host is the request's authority.
+func (r request) headerValues(name string) []string {
+	if strings.EqualFold(name, "host") {
+		if r.authority == "" {
+			return nil
+		}
+		return []string{r.authority}
+	}
+	var out []string
+	for k, vs := range r.headers {
+		if strings.EqualFold(k, name) {
+			out = append(out, vs...)
+		}
+	}
+	return out
+}
+
+// anyOrAll: a deny needs any element to match, an allow every one.
+func anyOrAll(list []string, f func(string) bool, deny bool) bool {
+	if deny {
+		return slices.ContainsFunc(list, f)
+	}
+	return !slices.ContainsFunc(list, func(s string) bool { return !f(s) })
 }
 
 func (r request) matchModel(pattern string) bool {
