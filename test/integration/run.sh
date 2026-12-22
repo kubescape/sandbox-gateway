@@ -58,10 +58,11 @@
 #
 # NETNS=1 runs the netns job instead: the node controller with -netns-upstream, and Envoy
 # (test/netns) as uid 101 with no capability and the netns shim, next to four pods' network
-# namespaces and a stand-in connector. Two pods at once, 200 connections each (100 over IPv6), on
+# namespaces and a stand-in connector that comes up after Envoy's start (run-envoy.sh waits for it,
+# and refuses to start Envoy while none serves). Two pods at once, 200 connections each (100 over IPv6), on
 # the L4, HTTP and TLS chains: the destination sees each pod's own address, never the other's or
 # the node's. A pod the connector has no connection for, and one whose link dangles, gets no
-# upstream at all. Negative controls: without the shim Envoy gets no upstream; with envoy.string
+# upstream at all, and while the connector restarts new connections fail and then recover. Negative controls: without the shim Envoy gets no upstream; with envoy.string
 # and pools shared across connections, one pod's upstream connection serves the other, and with
 # envoy.hashable_string it does not. Needs jq.
 set -euo pipefail
@@ -257,10 +258,11 @@ if [ "${NETNS:-}" = 1 ]; then
     --build-arg "FIXTURES_IMAGE=sandbox-gateway/test-fixtures:$IT_TAG" ../netns >/dev/null
 
   # runenvoy DOCKER-ARGS: run-envoy.sh as uid 101 with SANDBOX_GATEWAY_NETNS_UPSTREAM=true, Envoy only printing its version.
+  # A connector check that always passes, unless the caller sets its own.
   runenvoy() {
-    docker run --rm --user 101:101 --cap-drop ALL --security-opt no-new-privileges "$@" -e SANDBOX_GATEWAY_NETNS_UPSTREAM=true \
+    docker run --rm --user 101:101 --cap-drop ALL --security-opt no-new-privileges -e NETNS_CONNECTOR_CHECK=true "$@" -e SANDBOX_GATEWAY_NETNS_UPSTREAM=true \
       -e ENVOY_MAX_HEAP_BYTES=100000000 -e ENVOY_BOOTSTRAP=/b/envoy.yaml -e ENVOY_RENDERED=/tmp/envoy.yaml -v "$PWD/../../deploy/envoy:/b:ro" \
-      --entrypoint sh "sandbox-gateway/envoy:$IT_TAG" /b/run-envoy.sh --version
+      --entrypoint timeout "sandbox-gateway/envoy:$IT_TAG" 8 sh /b/run-envoy.sh --version
   }
   echo "--- with SANDBOX_GATEWAY_NETNS_UPSTREAM=true, Envoy starts with no capability and no new privileges"
   runenvoy
@@ -268,6 +270,13 @@ if [ "${NETNS:-}" = 1 ]; then
     fail "Envoy started without the shim"
   fi
   echo "refused without the shim: $(grep -v '^$' generated/netns-noshim.txt | tail -1)"
+  echo "--- with no connector serving, Envoy does not start: run-envoy.sh waits for it"
+  status=0
+  runenvoy -e NETNS_CONNECTOR_CHECK=netns-connector-check >generated/netns-noconnector.txt 2>&1 || status=$?
+  cat generated/netns-noconnector.txt
+  [ "$status" = 124 ] || fail "run-envoy.sh did not wait for the connector (exit $status)"
+  grep -q "waiting for node-agent's netns connector" generated/netns-noconnector.txt || fail "no wait logged"
+  ! grep -qi 'envoy.*version' generated/netns-noconnector.txt || fail "Envoy started with no connector"
 
   "${COMPOSE[@]}" --profile netns up -d node-controller processor origdst envoy-netns
   for _ in $(seq 1 60); do
@@ -282,6 +291,9 @@ if [ "${NETNS:-}" = 1 ]; then
     sleep 1
   done
   ns a -proto l4 -addr 10.99.1.1:18443 -want 10.99.1.2
+  echo "--- Envoy started only once the connector served (it came up 5 s after)"
+  "${COMPOSE[@]}" logs --no-color envoy-netns | grep -E "run-envoy: (waiting for node-agent's netns connector|the netns connector serves)" | tee generated/netns-wait.txt
+  grep -q "waiting for node-agent's netns connector" generated/netns-wait.txt || fail "Envoy did not wait for the connector"
 
   echo "--- Envoy is uid 101 with no capability at all, and runs the shim"
   "${COMPOSE[@]}" exec -T envoy-netns grep -E '^(Name|Uid|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/1/status | tee generated/netns-envoy-status.txt
@@ -329,6 +341,17 @@ if [ "${NETNS:-}" = 1 ]; then
       ns "${p%:*}" -proto "$proto" -addr "10.99.${p#*:}.1:18443" -host "$host" -sni mock-internal -n 20 -c 5 -expect fail
     done
   done
+
+  echo "--- the connector restarts (node-agent's pod replaced): new connections fail closed meanwhile, then recover"
+  "${COMPOSE[@]}" exec -T envoy-netns sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = netnsconnector ] && kill "${p#/proc/}"; done; true'
+  sleep 1
+  ns a -proto l4 -addr 10.99.1.1:18443 -n 10 -c 5 -expect fail
+  "${COMPOSE[@]}" exec -T -d envoy-netns sh -c 'exec netnsconnector -conns /etc/netns/conns -links /run/kubescape-sandbox/netns >>/tmp/connector.log 2>&1'
+  for _ in $(seq 1 30); do
+    ns a -proto l4 -addr 10.99.1.1:18443 -want 10.99.1.2 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  ns a -proto l4 -addr 10.99.1.1:18443 -n 20 -c 5 -want 10.99.1.2
 
   echo "--- the destination saw only pods a and b, and the node once (the positive control)"
   "${COMPOSE[@]}" exec -T envoy-netns netnsecho stats -addr 10.99.0.1:8443 | tee generated/netns-stats.json

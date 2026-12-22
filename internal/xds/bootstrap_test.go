@@ -206,8 +206,9 @@ func runEnvoy(t *testing.T, cgroupFile, cgroupValue string, env ...string) (heap
 	}
 	rendered := filepath.Join(dir, "envoy.yaml")
 	cmd := exec.Command("sh", "../../deploy/envoy/run-envoy.sh", "--log-level", "info")
+	// The connector check passes at once unless env sets another.
 	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "CGROUP_DIR=" + cg, "ENVOY_BIN=" + stub, "ENVOY_NETNS_SHIM=" + shim,
-		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered}, env...)
+		"ENVOY_BOOTSTRAP=../../deploy/envoy/envoy.yaml", "ENVOY_RENDERED=" + rendered, "NETNS_CONNECTOR_CHECK=true"}, env...)
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, "", err
@@ -275,6 +276,32 @@ func TestRunEnvoyLoadsTheShimOnlyForNetns(t *testing.T) {
 	_, _, err = runEnvoy(t, "memory.max", "max", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true")
 	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "no container memory limit") {
 		t.Errorf("no limit with netns upstream: got %v", err)
+	}
+}
+
+// TestRunEnvoyWaitsForTheConnector: with netns upstream, Envoy starts only once the connector check
+// passes, asked about the connector's socket; without netns upstream nothing is checked.
+func TestRunEnvoyWaitsForTheConnector(t *testing.T) {
+	dir := t.TempDir()
+	check := filepath.Join(dir, "check")
+	// Fails on the first call, passes on the second; records its argument.
+	script := "#!/bin/sh\nn=$(cat " + dir + "/n 2>/dev/null || echo 0)\nn=$((n + 1))\necho $n >" + dir + "/n\necho \"$1\" >" + dir + "/arg\n" +
+		"[ $n -ge 2 ] || { echo not yet >&2; exit 1; }\n"
+	if err := os.WriteFile(check, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var exit *exec.ExitError
+	_, _, err := runEnvoy(t, "memory.max", "1000000000", "SANDBOX_GATEWAY_NETNS_UPSTREAM=true", "NETNS_CONNECTOR_CHECK="+check, "ENVOY_BIN=/nonexistent")
+	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "waiting for node-agent's netns connector: not yet") ||
+		!strings.Contains(string(exit.Stderr), "the netns connector serves (waited 1s)") {
+		t.Errorf("got %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "arg")); strings.TrimSpace(string(b)) != "/run/kubescape-sandbox-connector/connector.sock" {
+		t.Errorf("checked %q", b)
+	}
+	_ = os.Remove(filepath.Join(dir, "n"))
+	if _, args, err := runEnvoy(t, "memory.max", "1000000000", "NETNS_CONNECTOR_CHECK=/nonexistent"); err != nil || !strings.HasPrefix(args, "[||] -c ") {
+		t.Errorf("without netns upstream: %q, %v", args, err)
 	}
 }
 

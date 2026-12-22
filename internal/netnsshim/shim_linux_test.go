@@ -245,3 +245,68 @@ func TestShim(t *testing.T) {
 		}
 	})
 }
+
+// TestConnectorCheck: netns-connector-check (run-envoy.sh waits on it) passes only on an "ok" answer.
+func TestConnectorCheck(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("no C compiler")
+		}
+		t.Skip("no C compiler")
+	}
+	check := filepath.Join(t.TempDir(), "netns-connector-check")
+	if out, err := exec.Command(cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", check, "../../build/envoy/netns-shim/netns_check.c").CombinedOutput(); err != nil {
+		t.Fatalf("cc: %v\n%s", err, out)
+	}
+	// answer serves one reply to every request and records the requests.
+	answer := func(reply string) (string, chan string) {
+		path := filepath.Join(t.TempDir(), "connector.sock")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		requests := make(chan string, 4)
+		go func() {
+			for {
+				c, err := ln.AcceptUnix()
+				if err != nil {
+					return
+				}
+				line, _ := bufio.NewReader(c).ReadString('\n')
+				requests <- line
+				if reply != "" {
+					_, _ = c.Write([]byte(reply))
+				}
+				_ = c.Close()
+			}
+		}()
+		return path, requests
+	}
+	for _, tc := range []struct {
+		name, reply string
+		ok          bool
+	}{
+		{"ok", "ok\n", true},
+		{"not guarded", "err 67\n", false},
+		{"a socket reply is not a check reply", "ok 10.0.0.1:80\n", false},
+		{"closed without an answer", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, requests := answer(tc.reply)
+			out, err := exec.Command(check, path).CombinedOutput()
+			if (err == nil) != tc.ok {
+				t.Errorf("exit error %v, want ok=%v: %s", err, tc.ok, out)
+			}
+			if got := <-requests; got != "check\n" {
+				t.Errorf("request %q", got)
+			}
+		})
+	}
+	t.Run("no connector", func(t *testing.T) {
+		if out, err := exec.Command(check, filepath.Join(t.TempDir(), "none.sock")).CombinedOutput(); err == nil {
+			t.Errorf("passed with no connector: %s", out)
+		}
+	})
+}

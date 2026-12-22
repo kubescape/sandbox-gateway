@@ -4,7 +4,7 @@
 // Each line of -conns is "<pod ip:port> <destination ip:port>"; port 0 matches any pod port.
 // A request "socket <pod ip:port>" for a listed connection gets a socket made in the namespace
 // <-links>/<pod ip>, already connecting to the destination, passed with SCM_RIGHTS; anything
-// else gets "err <errno>". Only peers with uid -peer-uid are served.
+// else gets "err <errno>". "check" gets "ok". Only peers with uid -peer-uid are served.
 package main
 
 import (
@@ -62,6 +62,10 @@ func serve(c *net.UnixConn, connsFile, links string, peerUID int) {
 	}
 	req := strings.TrimSuffix(line, "\n")
 	fd, dst, err := answer(c, req, connsFile, links, peerUID)
+	if err == nil && fd < 0 {
+		_, _ = fmt.Fprint(c, "ok\n")
+		return
+	}
 	if err != nil {
 		var en unix.Errno
 		if !errors.As(err, &en) {
@@ -85,6 +89,9 @@ func answer(c *net.UnixConn, req, connsFile, links string, peerUID int) (int, ne
 	_ = raw.Control(func(fd uintptr) { cred, err = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
 	if err != nil || int(cred.Uid) != peerUID {
 		return -1, netip.AddrPort{}, unix.EACCES
+	}
+	if req == "check" {
+		return -1, netip.AddrPort{}, nil
 	}
 	key, ok := strings.CutPrefix(req, "socket ")
 	src, err := netip.ParseAddrPort(key)

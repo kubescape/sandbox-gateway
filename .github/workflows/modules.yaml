@@ -114,12 +114,13 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: sandbox-gateway-envoy:ci
-      # The netns shim loads into Envoy, which still starts with no capability at all.
+      # The netns shim loads into Envoy, which still starts with no capability at all; the connector check runs (and fails with no connector).
       - name: Envoy starts and sees the module directory and the netns shim
         run: |
           docker run --rm --cap-drop ALL --security-opt no-new-privileges --entrypoint sh sandbox-gateway-envoy:ci -c \
             'envoy --version && test -d "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH" && ls -l "$ENVOY_DYNAMIC_MODULES_SEARCH_PATH" \
-            && LD_PRELOAD=/usr/local/lib/sandbox-gateway/libnetns_shim.so envoy --version'
+            && LD_PRELOAD=/usr/local/lib/sandbox-gateway/libnetns_shim.so envoy --version \
+            && test -x /usr/local/bin/netns-connector-check && ! netns-connector-check /nonexistent.sock'
       # Loads the module into a listener the way the node controller configures it, and checks
       # that the shipped module has no panic trigger.
       - name: Envoy loads the sniff and late_bytes filters

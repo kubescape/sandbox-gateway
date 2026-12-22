@@ -7,7 +7,7 @@
 # a and b have connections and a link per address, as node-agent writes them; c has a link but
 # no connection, and d a connection whose link points at a namespace that does not exist.
 # Then Envoy runs the way the gateway runs it: as uid 101, with no capability at all and no
-# new privileges, with the netns shim (run-envoy.sh loads it).
+# new privileges, with the netns shim (run-envoy.sh loads it once the connector serves).
 set -eu
 sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0
 ip link add srv0 type dummy
@@ -47,7 +47,8 @@ cat >/etc/netns/conns <<'END'
 END
 # The connector's directory is root's, so the gateway cannot replace the socket.
 mkdir -p -m 0755 /run/kubescape-sandbox-connector
-netnsconnector -conns /etc/netns/conns -links "$links" >/tmp/connector.log 2>&1 &
+# The connector comes up after Envoy's start, so run-envoy.sh has to wait for it.
+(sleep 5 && exec netnsconnector -conns /etc/netns/conns -links "$links" >>/tmp/connector.log 2>&1) &
 netnsecho serve -listen '10.99.0.1:8443,[fd99::1]:8443' -cert /etc/ssl/certs/tls.crt -key /etc/ssl/certs/tls.key &
 exec setpriv --reuid=101 --regid=101 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- \
   sh /etc/envoy/run-envoy.sh "$@"
