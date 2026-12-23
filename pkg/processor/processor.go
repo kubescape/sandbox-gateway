@@ -25,6 +25,7 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/app"
 	"github.com/kubescape/sandbox-gateway/internal/captureconfig"
 	"github.com/kubescape/sandbox-gateway/internal/conntable"
+	"github.com/kubescape/sandbox-gateway/internal/handoff"
 	"github.com/kubescape/sandbox-gateway/internal/lookup"
 	"github.com/kubescape/sandbox-gateway/internal/policysource"
 	"github.com/kubescape/sandbox-gateway/pkg/capture"
@@ -62,6 +63,8 @@ func Run(o Options) {
 	mapsDir := flag.String("maps-dir", conntable.DefaultDir, "directory where node-agent pins the conns and bindings maps")
 	lookupSocket := flag.String("lookup-socket", lookup.DefaultSocket, "node-agent's workload lookup socket")
 	lookupRefresh := flag.Duration("lookup-refresh", 5*time.Second, "ask node-agent again after a cached workload is this old")
+	listenerPort := flag.Uint("listener-port", 18443, "the redirect listener's port, part of the conns key; -ports-file overrides it")
+	portsFile := flag.String("ports-file", "", "the pod's blue/green color from drainctl color: its listener port, reread when it changes; empty uses -listener-port")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(log)
@@ -76,6 +79,17 @@ func Run(o Options) {
 		os.Exit(1)
 	}
 	cfg.Conns = conns
+	if *listenerPort == 0 || *listenerPort > 65535 {
+		log.Error("-listener-port is not a port", "port", *listenerPort)
+		os.Exit(1)
+	}
+	listener := handoff.NewListener(*portsFile, uint16(*listenerPort), log)
+	// A wrong listener would read another connection's entry: a ports file that is there must be readable.
+	if err := listener.Load(); err != nil {
+		log.Error("read the ports file", "error", err)
+		os.Exit(1)
+	}
+	cfg.Listener = listener.Port
 	cfg.Lookup = lookup.New(*lookupSocket, *lookupRefresh, time.Now).Workload
 	cfg.Evaluator = chooseEvaluator(plugin.Registered(), o.Registry)
 	// The rule evaluator reads only the bodies its rules show; a registered one may read any.
@@ -117,6 +131,7 @@ func Run(o Options) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	go listener.Run(ctx, 5*time.Second)
 	if err := app.Run(ctx, *cfg); err != nil {
 		log.Error("processor", "error", err)
 		os.Exit(1)
