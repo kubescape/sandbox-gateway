@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -122,54 +121,30 @@ func (c *Client) Listeners(ctx context.Context) (map[string]uint32, error) {
 	return out, nil
 }
 
-// ListenerWatch tells whether one listener is active on its port, from Envoy's admin interface every Interval.
-type ListenerWatch struct {
-	Admin    *Client
-	Name     string
-	Port     uint32
-	Interval time.Duration
-
-	mu      sync.Mutex
-	err     error
-	checked bool
+// ListenerCheck tells whether one listener is active on its port, asking Envoy's admin interface on every call: a
+// cached answer could come from an Envoy that has since restarted and no longer serves the listener.
+type ListenerCheck struct {
+	Admin   *Client
+	Name    string
+	Port    uint32
+	Timeout time.Duration // bound on one admin read; 0 is none
 }
 
-// Err is nil while the listener was active at the last check; before the first check it is not.
-func (w *ListenerWatch) Err() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.err == nil && !w.checked {
-		return fmt.Errorf("envoyadmin: listener %s not checked yet", w.Name)
+// Check reads the listeners once and returns nil when the listener is active on Port.
+func (c *ListenerCheck) Check(ctx context.Context) error {
+	if c.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.Timeout)
+		defer cancel()
 	}
-	return w.err
-}
-
-// Check reads the listeners once.
-func (w *ListenerWatch) Check(ctx context.Context) {
-	ls, err := w.Admin.Listeners(ctx)
-	switch port, ok := ls[w.Name]; {
+	ls, err := c.Admin.Listeners(ctx)
+	switch port, ok := ls[c.Name]; {
 	case err != nil:
-		err = fmt.Errorf("envoyadmin: listeners: %w", err)
+		return fmt.Errorf("envoyadmin: listeners: %w", err)
 	case !ok:
-		err = fmt.Errorf("envoyadmin: listener %s is not active (its bind may have failed)", w.Name)
-	case port != w.Port:
-		err = fmt.Errorf("envoyadmin: listener %s is on port %d, want %d", w.Name, port, w.Port)
+		return fmt.Errorf("envoyadmin: listener %s is not active (its bind may have failed)", c.Name)
+	case port != c.Port:
+		return fmt.Errorf("envoyadmin: listener %s is on port %d, want %d", c.Name, port, c.Port)
 	}
-	w.mu.Lock()
-	w.err, w.checked = err, true
-	w.mu.Unlock()
-}
-
-// Run checks at once, then every Interval until ctx ends.
-func (w *ListenerWatch) Run(ctx context.Context) {
-	t := time.NewTicker(w.Interval)
-	defer t.Stop()
-	for {
-		w.Check(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
+	return nil
 }

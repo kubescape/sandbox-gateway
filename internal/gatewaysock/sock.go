@@ -4,6 +4,7 @@
 package gatewaysock
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -33,8 +34,9 @@ type Handler struct {
 	// Certs returns the certificate state for GET /healthz/certs.
 	Certs func() Certs
 	// Ready, when set, must return nil for GET /healthz/certs to answer: this pod's redirect listener is active.
-	// Otherwise it answers 503, so node-agent never moves the redirect to a pod that cannot take it.
-	Ready func() error
+	// Otherwise it answers 503, so node-agent never moves the redirect to a pod that cannot take it. It runs on every
+	// request.
+	Ready func(context.Context) error
 	// NoSNIChains answers POST /v1/nosni-chains; nil leaves it unrouted.
 	NoSNIChains http.Handler
 }
@@ -52,9 +54,9 @@ func (h *Handler) Mux() *http.ServeMux {
 // certs answers 200 when the node controller is up and Ready passes: the body
 // says whether the node can decrypt. A node controller that is down, or a
 // redirect listener Envoy did not bind, is what a failed probe of this path means.
-func (h *Handler) certs(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) certs(w http.ResponseWriter, r *http.Request) {
 	if h.Ready != nil {
-		if err := h.Ready(); err != nil {
+		if err := h.Ready(r.Context()); err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}

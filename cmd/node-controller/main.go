@@ -199,9 +199,9 @@ func main() {
 
 	admin := envoyadmin.New(*adminSock)
 	// /healthz/certs answers only while Envoy has bound the redirect listener on this pod's port: Envoy accepts or
-	// rejects each listener on its own, so a health listener can serve while the redirect port is taken.
-	egress := &envoyadmin.ListenerWatch{Admin: admin, Name: xds.EgressListener, Port: uint32(*port), Interval: time.Second}
-	go egress.Run(ctx)
+	// rejects each listener on its own, so a health listener can serve while the redirect port is taken. Checked on
+	// every probe, within the health route's 300 ms timeout.
+	egress := &envoyadmin.ListenerCheck{Admin: admin, Name: xds.EgressListener, Port: uint32(*port), Timeout: 150 * time.Millisecond}
 	var chains *nosni.Chains // nil while no-SNI chains are off
 	minter := ads.NewMinter(authority, ads.MinterConfig{
 		Cap: *nameCap, Rate: *mintRate, Burst: *mintBurst, MaxDelay: *mintMaxDelay, IdleAfter: *idleAfter,
@@ -295,7 +295,7 @@ func main() {
 	}
 
 	// The certificate health path, reached through Envoy's health listener.
-	sock := &gatewaysock.Handler{Ready: egress.Err, Certs: func() gatewaysock.Certs {
+	sock := &gatewaysock.Handler{Ready: egress.Check, Certs: func() gatewaysock.Certs {
 		state := authority.State()
 		c := gatewaysock.Certs{CanDecrypt: state.CanDecrypt, RootFingerprint: state.RootFingerprint, StartedAt: startedAt, PodUID: podUID}
 		if !state.ValidUntil.IsZero() {
