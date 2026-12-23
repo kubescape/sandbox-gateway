@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -96,4 +97,79 @@ func (c *Client) ServerInfo(ctx context.Context) (Info, error) {
 		info.Version = parts[1]
 	}
 	return info, nil
+}
+
+// Listeners returns the active listeners by name with their port: /listeners lists only the listeners Envoy bound and
+// serves, so one whose bind failed (the port in use) is absent.
+func (c *Client) Listeners(ctx context.Context) (map[string]uint32, error) {
+	var doc struct {
+		Statuses []struct {
+			Name  string `json:"name"`
+			Local struct {
+				Socket struct {
+					Port uint32 `json:"port_value"`
+				} `json:"socket_address"`
+			} `json:"local_address"`
+		} `json:"listener_statuses"`
+	}
+	if err := c.get(ctx, "/listeners", url.Values{"format": {"json"}}, &doc); err != nil {
+		return nil, err
+	}
+	out := make(map[string]uint32, len(doc.Statuses))
+	for _, s := range doc.Statuses {
+		out[s.Name] = s.Local.Socket.Port
+	}
+	return out, nil
+}
+
+// ListenerWatch tells whether one listener is active on its port, from Envoy's admin interface every Interval.
+type ListenerWatch struct {
+	Admin    *Client
+	Name     string
+	Port     uint32
+	Interval time.Duration
+
+	mu      sync.Mutex
+	err     error
+	checked bool
+}
+
+// Err is nil while the listener was active at the last check; before the first check it is not.
+func (w *ListenerWatch) Err() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err == nil && !w.checked {
+		return fmt.Errorf("envoyadmin: listener %s not checked yet", w.Name)
+	}
+	return w.err
+}
+
+// Check reads the listeners once.
+func (w *ListenerWatch) Check(ctx context.Context) {
+	ls, err := w.Admin.Listeners(ctx)
+	switch port, ok := ls[w.Name]; {
+	case err != nil:
+		err = fmt.Errorf("envoyadmin: listeners: %w", err)
+	case !ok:
+		err = fmt.Errorf("envoyadmin: listener %s is not active (its bind may have failed)", w.Name)
+	case port != w.Port:
+		err = fmt.Errorf("envoyadmin: listener %s is on port %d, want %d", w.Name, port, w.Port)
+	}
+	w.mu.Lock()
+	w.err, w.checked = err, true
+	w.mu.Unlock()
+}
+
+// Run checks at once, then every Interval until ctx ends.
+func (w *ListenerWatch) Run(ctx context.Context) {
+	t := time.NewTicker(w.Interval)
+	defer t.Stop()
+	for {
+		w.Check(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

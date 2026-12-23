@@ -1,6 +1,7 @@
 package gatewaysock
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,5 +80,28 @@ func TestNoSNIChainsAreRoutedOnlyWhenSet(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("without a handler: status %d", resp.StatusCode)
+	}
+}
+
+// A redirect listener Envoy did not bind makes /healthz/certs answer 503, so node-agent never takes the pod as healthy.
+func TestCertsNotReady(t *testing.T) {
+	ready := errors.New("listener egress is not active")
+	h := &Handler{Certs: func() Certs { return Certs{CanDecrypt: true} }, Ready: func() error { return ready }}
+	srv := httptest.NewServer(h.Mux())
+	defer srv.Close()
+	status := func() int {
+		resp, err := http.Get(srv.URL + "/healthz/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := status(); got != http.StatusServiceUnavailable {
+		t.Fatalf("not ready: status %d, want 503", got)
+	}
+	ready = nil
+	if got := status(); got != http.StatusOK {
+		t.Fatalf("ready: status %d, want 200", got)
 	}
 }

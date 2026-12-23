@@ -201,7 +201,7 @@ node-agent probes the gateway to decide whether to keep redirecting. `internal/x
 
 Any other path is a 404. A process that is down gives a 503 on its own path only. The two routed paths time out at 300 ms, under the probe's own 400 ms.
 
-`/healthz/certs` answers 200 whenever the node controller is up. The body says whether the node can decrypt: `canDecrypt` is false with no intermediate, or when the one held has less than one leaf lifetime left. `decryptValidUntil` is the earliest expiry among the intermediate and the leaves the node controller holds, and is left out when there is no intermediate.
+`/healthz/certs` answers 200 whenever the node controller is up and Envoy has the redirect listener (`egress`) active on this pod's port. The node controller reads Envoy's admin `/listeners` every second: Envoy accepts or rejects each listener on its own, so the health listener can serve while the redirect port is taken (by another process, for example). Until the redirect listener is listed on its port, the path answers 503, and node-agent counts no certificate answer: it never moves the redirect to such a pod (the blue/green handoff and the return to pair A both need one). The body says whether the node can decrypt: `canDecrypt` is false with no intermediate, or when the one held has less than one leaf lifetime left. `decryptValidUntil` is the earliest expiry among the intermediate and the leaves the node controller holds, and is left out when there is no intermediate.
 
 The listener takes connections from this node only. Its matcher lists the address of every pod on the node (node-agent is one of them), IPv4 and IPv6, the node's own interface addresses and `127.0.0.1` and `::1`; any other source gets no chain and is reset.
 

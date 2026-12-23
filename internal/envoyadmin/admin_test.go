@@ -79,3 +79,40 @@ func TestDownEnvoyIsAnError(t *testing.T) {
 		t.Fatal("a non-200 answer is an error")
 	}
 }
+
+// The watch passes only while the named listener is active on its port; a listener whose bind failed is not listed.
+func TestListenerWatch(t *testing.T) {
+	body := ""
+	mux := http.NewServeMux()
+	mux.HandleFunc("/listeners", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("format") != "json" {
+			http.Error(w, "want json", http.StatusBadRequest)
+			return
+		}
+		if body == "" {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	})
+	w := &ListenerWatch{Admin: serve(t, mux), Name: "egress", Port: 18445}
+	if w.Err() == nil {
+		t.Fatal("passes before any check")
+	}
+	health := `{"name":"health","local_address":{"socket_address":{"address":"10.0.0.1","port_value":18446}}}`
+	for _, c := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"admin down", "", false},
+		{"egress not bound (port in use)", `{"listener_statuses":[` + health + `]}`, false},
+		{"egress on another port", `{"listener_statuses":[` + health + `,{"name":"egress","local_address":{"socket_address":{"address":"10.0.0.1","port_value":18443}}}]}`, false},
+		{"egress active", `{"listener_statuses":[` + health + `,{"name":"egress","local_address":{"socket_address":{"address":"10.0.0.1","port_value":18445}}}]}`, true},
+	} {
+		body = c.body
+		w.Check(context.Background())
+		if err := w.Err(); (err == nil) != c.ok {
+			t.Errorf("%s: err %v, want ok %v", c.name, err, c.ok)
+		}
+	}
+}
