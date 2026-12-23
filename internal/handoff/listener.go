@@ -49,6 +49,18 @@ func (l *Listener) Load() error {
 	return nil
 }
 
+// LoadInitial is Load at start: a configured file must be there and readable, since the processor serves the
+// listener the node controller claimed (an empty path keeps the configured port).
+func (l *Listener) LoadInitial() error {
+	if l.path == "" {
+		return nil
+	}
+	if _, err := Load(l.path); err != nil {
+		return err
+	}
+	return l.Load()
+}
+
 // Run reloads the file every interval until ctx ends.
 func (l *Listener) Run(ctx context.Context, every time.Duration) {
 	if l.path == "" {

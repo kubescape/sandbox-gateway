@@ -84,8 +84,8 @@ func Run(o Options) {
 		os.Exit(1)
 	}
 	listener := handoff.NewListener(*portsFile, uint16(*listenerPort), log)
-	// A wrong listener would read another connection's entry: a ports file that is there must be readable.
-	if err := listener.Load(); err != nil {
+	// A wrong listener would read another connection's entry: a configured ports file must be there and readable.
+	if err := listener.LoadInitial(); err != nil {
 		log.Error("read the ports file", "error", err)
 		os.Exit(1)
 	}

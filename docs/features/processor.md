@@ -71,16 +71,18 @@ Integers are in host byte order. Addresses are 16 bytes, IPv4 in its IPv6-mapped
 
 The processor opens both maps read-only at start and exits if either is missing or has another key or value size. It needs `CAP_BPF` and the bpffs mount. A `conns` map with either key size is read; the lookup key is encoded for the map that is open.
 
-The listener port in the 20-byte key is the gateway listener the pod connected to: during a blue/green handoff a pod can have connections from one source port to both `18443` and `18445`. Envoy's `destination.address` is the original destination, not the listener, so the processor takes its own listener port from the pod's ports file (`-ports-file`, written by `drainctl color`, reread every 5 seconds), or from `-listener-port` while there is no file. A ports file that is there but unreadable stops the processor at start: a wrong listener could read another connection's entry.
+The listener port in the 20-byte key is the gateway listener the pod connected to: during a blue/green handoff a pod can have connections from one source port to both `18443` and `18445`. Envoy's `destination.address` is the original destination, not the listener, so the processor takes its own listener port from the pod's ports file (`-ports-file`, written by `drainctl color`, reread every 5 seconds), or from `-listener-port` while there is no file. A configured ports file that is missing or unreadable at start stops the processor (as it stops the node controller): a wrong listener could read another connection's entry. After start, a reload that fails keeps the last known port.
 
 node-agent drops pins whose layout changed and pins new maps, while the processor still holds the old ones. At most once a second, a lookup opens both pins again and compares the kernel map ids. When either changed, the processor moves to the new maps, logs `connection tables pinned again` and counts it (`connTableRepins` on the debug server's `/stats`). A missing pin (node-agent between dropping and pinning) keeps the open maps. A new map with a layout the processor cannot read is never read: every lookup fails with `connection_table_error` until a readable map is pinned.
 
 ### Upgrading to the 20-byte key
 
-The listener port joins the `conns` key in two releases, so node-agent and the gateway DaemonSets can roll out in any order:
+The listener port joins the `conns` key in two releases:
 
-1. This processor, which reads both layouts and follows a re-pinned map. Deploy it on every cluster first.
-2. A later node-agent release that pins `conns` with the 20-byte key. Installing it while an older processor still runs makes every redirected request fail with `connection_table_error` (an older processor keeps reading the dropped map, and exits on restart because it refuses the new layout) until the processor is upgraded.
+1. Prerequisite: this processor, which reads both layouts and follows a re-pinned map, on every cluster, with the same ports file as the node controller in handoff pods (the chart passes `-ports-file` there). Only once it is everywhere:
+2. A later node-agent release that pins `conns` with the 20-byte key. Installing it while an older processor still runs fails redirected requests (`no_connection_entry` on lookups of the dropped map; an older processor that restarts exits because it refuses the new layout) until the processor is upgraded.
+
+After step 1 is everywhere, node-agent and the gateway DaemonSets can roll out in either order.
 
 ## The evaluator
 
