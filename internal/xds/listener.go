@@ -426,14 +426,14 @@ func (c Config) sniffConfig() (*anypb.Any, error) {
 	return anypb.New(wrapperspb.String(string(js)))
 }
 
-// netnsFilter names the connection's source address and port under the shim's prefix, for the upstream connection only.
+// netnsFilter names the connection's source address and port, and this listener's port, under the shim's prefix, for the upstream connection only.
 func (c Config) netnsFilter() (*listenerv3.Filter, error) {
 	a, err := anypb.New(&setfilterstatev3.Config{OnNewConnection: []*setfilterstatecommonv3.FilterStateValue{{
 		Key:        &setfilterstatecommonv3.FilterStateValue_ObjectKey{ObjectKey: netnsFilterStateKey},
 		FactoryKey: netnsFilterStateFactory,
 		Value: &setfilterstatecommonv3.FilterStateValue_FormatString{FormatString: &corev3.SubstitutionFormatString{
 			Format: &corev3.SubstitutionFormatString_TextFormatSource{TextFormatSource: &corev3.DataSource{
-				Specifier: &corev3.DataSource_InlineString{InlineString: c.NetnsLinkDir + "/%DOWNSTREAM_REMOTE_ADDRESS%"},
+				Specifier: &corev3.DataSource_InlineString{InlineString: fmt.Sprintf("%s/%%DOWNSTREAM_REMOTE_ADDRESS%% %d", c.NetnsLinkDir, c.Port)},
 			}},
 		}},
 		SharedWithUpstream: setfilterstatecommonv3.FilterStateValue_ONCE,
