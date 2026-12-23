@@ -3,10 +3,12 @@ package otlpemit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,6 +91,76 @@ func TestHTTPSenderReportsAStatus(t *testing.T) {
 	e.Add(time.Now(), map[string]any{"verdict": "allow"})
 	if err := e.Flush(); err == nil || e.Failed != 1 {
 		t.Fatalf("error %v, failed %d", err, e.Failed)
+	}
+}
+
+// An OTLP/HTTP collector returns 200 even when it rejects part of a batch.
+func TestHTTPPartialSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		rejected            int64
+		records, wantFailed int
+	}{
+		{"one rejected", 1, 2, 1},
+		{"warning only", 0, 2, 0},
+		{"later request still sent", 2, maxRecordsPerRequest + 1, 2},
+		{"impossible count", 3, 2, 2},
+		{"negative count", -1, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply, err := proto.Marshal(&collogs.ExportLogsServiceResponse{
+				PartialSuccess: &collogs.ExportLogsPartialSuccess{RejectedLogRecords: tc.rejected, ErrorMessage: "collector diagnostic"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/x-protobuf")
+				if calls.Add(1) == 1 {
+					_, _ = w.Write(reply)
+				}
+			}))
+			defer srv.Close()
+
+			e := New(srv.URL, "node-a", "acct-1")
+			for range tc.records {
+				e.Add(time.Now(), map[string]any{"verdict": "allow"})
+			}
+			err = e.Flush()
+			if (err != nil) != (tc.wantFailed > 0) || e.Sent != tc.records-tc.wantFailed || e.Failed != tc.wantFailed {
+				t.Fatalf("sent=%d failed=%d err=%v, want sent=%d failed=%d", e.Sent, e.Failed, err, tc.records-tc.wantFailed, tc.wantFailed)
+			}
+			if tc.rejected > 0 && tc.rejected <= int64(tc.records) && !strings.Contains(err.Error(), fmt.Sprintf("rejected_log_records=%d", tc.rejected)) {
+				t.Fatalf("missing rejection count in %v", err)
+			}
+			if got, want := int(calls.Load()), (tc.records+maxRecordsPerRequest-1)/maxRecordsPerRequest; got != want {
+				t.Fatalf("got %d requests, want %d without retries", got, want)
+			}
+		})
+	}
+}
+
+func TestHTTPInvalidResponse(t *testing.T) {
+	oversized, err := proto.Marshal(&collogs.ExportLogsServiceResponse{
+		PartialSuccess: &collogs.ExportLogsPartialSuccess{ErrorMessage: strings.Repeat("x", 4<<20)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string][]byte{"malformed": {0xff}, "oversized": oversized} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/x-protobuf")
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+			e := New(srv.URL, "node-a", "acct-1")
+			e.Add(time.Now(), map[string]any{"verdict": "allow"})
+			if err := e.Flush(); err == nil || e.Sent != 0 || e.Failed != 1 {
+				t.Fatalf("sent=%d failed=%d err=%v", e.Sent, e.Failed, err)
+			}
+		})
 	}
 }
 

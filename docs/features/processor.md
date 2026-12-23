@@ -322,6 +322,8 @@ The records are batched once a second. By default they are POSTed as OTLP/HTTP p
 
 A flush is split into requests of at most 1,000 records and 4 MiB encoded (a gRPC collector's default limit), so long `gateway.path` values cannot push a request over it. A record too large for any request is dropped and counted failed on its own. A request that fails counts only its own records failed; the requests after it are still sent. One five-second deadline covers the whole flush, so a hanging collector costs one timeout however many requests are queued, and the records not sent by then count failed.
 
+When an OTLP/HTTP collector reports rejected records in an HTTP 200 response, the processor logs the rejected count and counts only those records as failed. It does not retry the batch. A warning with zero rejections leaves the whole batch counted as sent. The processor counts a request as failed if the response is malformed or exceeds 4 MiB after decompression.
+
 ## Flags
 
 | Flag | Default | |

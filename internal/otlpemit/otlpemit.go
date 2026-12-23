@@ -83,6 +83,13 @@ func (e *Exporter) WithCluster(name string) *Exporter {
 	return e
 }
 
+// A partial rejection is final. Retrying would duplicate the accepted records.
+type rejectedRecords int64
+
+func (n rejectedRecords) Error() string {
+	return fmt.Sprintf("otlp: collector rejected_log_records=%d", int64(n))
+}
+
 // httpSender POSTs each request as protobuf to <endpoint>/v1/logs.
 func httpSender(endpoint string) Sender {
 	client := &http.Client{}
@@ -100,10 +107,27 @@ func httpSender(endpoint string) Sender {
 		if err != nil {
 			return err
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+		defer resp.Body.Close()
 		if resp.StatusCode/100 != 2 {
+			_, _ = io.Copy(io.Discard, resp.Body)
 			return fmt.Errorf("otlp: status %d", resp.StatusCode)
+		}
+		// Full and partial success both use HTTP 200. Bound the decoded body
+		// before unmarshalling it, including when net/http decompresses it.
+		const maxResponseBytes = 4 << 20
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+		if err != nil {
+			return fmt.Errorf("otlp: read response: %w", err)
+		}
+		if len(body) > maxResponseBytes {
+			return fmt.Errorf("otlp: response exceeds %d bytes", maxResponseBytes)
+		}
+		var result collogs.ExportLogsServiceResponse
+		if err := proto.Unmarshal(body, &result); err != nil {
+			return fmt.Errorf("otlp: decode response: %w", err)
+		}
+		if n := result.GetPartialSuccess().GetRejectedLogRecords(); n != 0 {
+			return rejectedRecords(n)
 		}
 		return nil
 	}
@@ -150,6 +174,15 @@ func (e *Exporter) Flush() error {
 			return
 		}
 		if err := e.send(ctx, e.request(recs)); err != nil {
+			if n, ok := err.(rejectedRecords); ok {
+				if n > 0 && n <= rejectedRecords(len(recs)) {
+					sent += len(recs) - int(n)
+					failed += int(n)
+					errs = append(errs, err)
+					return
+				}
+				err = fmt.Errorf("otlp: invalid rejection count %d for %d records", int64(n), len(recs))
+			}
 			errs = append(errs, err)
 			failed += len(recs)
 			return
