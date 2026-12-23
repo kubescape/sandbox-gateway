@@ -10,6 +10,58 @@ import (
 	"github.com/kubescape/sandbox-gateway/internal/extproc"
 )
 
+// The observer only watches: off unless a route turns it on, never waited on, never failing a request, and joined by the processor.
+func TestTheObserverOnlyWatches(t *testing.T) {
+	l, err := Config{}.Egress(pods(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, fc := range l.GetFilterChains() {
+		for _, f := range fc.GetFilters() {
+			if f.GetName() != "envoy.filters.network.http_connection_manager" {
+				continue
+			}
+			var hcm hcmv3.HttpConnectionManager
+			if err := f.GetTypedConfig().UnmarshalTo(&hcm); err != nil {
+				t.Fatal(err)
+			}
+			fs := hcm.GetHttpFilters()
+			if len(fs) != 3 || fs[0].GetName() != "envoy.filters.http.ext_proc" || fs[1].GetName() != ObserverFilter {
+				t.Fatalf("chain %s: filters %v", fc.GetName(), fs)
+			}
+			var main, obs extprocfilterv3.ExternalProcessor
+			if err := fs[0].GetTypedConfig().UnmarshalTo(&main); err != nil {
+				t.Fatal(err)
+			}
+			if err := fs[1].GetTypedConfig().UnmarshalTo(&obs); err != nil {
+				t.Fatal(err)
+			}
+			m := obs.GetProcessingMode()
+			switch {
+			case main.GetObservabilityMode() || main.GetFailureModeAllow():
+				t.Errorf("chain %s: the main filter must wait for the processor and fail closed", fc.GetName())
+			case !fs[1].GetDisabled() || !obs.GetObservabilityMode() || !obs.GetFailureModeAllow():
+				t.Errorf("chain %s: observer disabled %v, observability %v, fail open %v", fc.GetName(), fs[1].GetDisabled(), obs.GetObservabilityMode(), obs.GetFailureModeAllow())
+			case obs.GetDeferredCloseTimeout().AsDuration() != extproc.ObserverCloseTimeout:
+				t.Errorf("chain %s: deferred_close_timeout %v, the processor waits for %v", fc.GetName(), obs.GetDeferredCloseTimeout().AsDuration(), extproc.ObserverCloseTimeout)
+			case m.GetRequestHeaderMode() != extprocfilterv3.ProcessingMode_SEND || m.GetRequestBodyMode() != extprocfilterv3.ProcessingMode_STREAMED ||
+				m.GetResponseBodyMode() != extprocfilterv3.ProcessingMode_STREAMED: // the only body mode observability mode sends
+				t.Errorf("chain %s: observer mode %v", fc.GetName(), m)
+			case obs.GetGrpcService().GetEnvoyGrpc().GetClusterName() != main.GetGrpcService().GetEnvoyGrpc().GetClusterName():
+				t.Errorf("chain %s: the observer goes to another processor", fc.GetName())
+			}
+			n++
+		}
+	}
+	if n < 2 {
+		t.Fatalf("%d HTTP connection managers", n)
+	}
+	if ObservedHeader != extproc.ObservedHeader {
+		t.Fatalf("routes mark %q, the processor reads %q", ObservedHeader, extproc.ObservedHeader)
+	}
+}
+
 // Envoy's message_timeout must be the bound the processor checks its header-answer budget against.
 func TestTheMessageTimeoutIsTheProcessorsBound(t *testing.T) {
 	l, err := Config{}.Egress(pods(), nil)

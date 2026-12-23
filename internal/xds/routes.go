@@ -372,28 +372,54 @@ func normalizeHost(h string) string {
 
 // headersOnly sends the processor headers only; bodies pass straight through.
 var headersOnly = &extprocv3.ExtProcPerRoute{Override: &extprocv3.ExtProcPerRoute_Overrides{Overrides: &extprocv3.ExtProcOverrides{
-	ProcessingMode: &extprocv3.ProcessingMode{
-		RequestHeaderMode:   extprocv3.ProcessingMode_SEND,
-		ResponseHeaderMode:  extprocv3.ProcessingMode_SEND,
-		RequestBodyMode:     extprocv3.ProcessingMode_NONE,
-		ResponseBodyMode:    extprocv3.ProcessingMode_NONE,
-		RequestTrailerMode:  extprocv3.ProcessingMode_SKIP,
-		ResponseTrailerMode: extprocv3.ProcessingMode_SEND, // keeps the stream (and an in-flight slot) open until the response ends
-	},
+	ProcessingMode: headersOnlyMode,
 }}}
 
-// routeConfig sends upgrade requests to upgrade, when it differs from cluster, through a twin placed just before each route.
+var headersOnlyMode = &extprocv3.ProcessingMode{
+	RequestHeaderMode:   extprocv3.ProcessingMode_SEND,
+	ResponseHeaderMode:  extprocv3.ProcessingMode_SEND,
+	RequestBodyMode:     extprocv3.ProcessingMode_NONE,
+	ResponseBodyMode:    extprocv3.ProcessingMode_NONE,
+	RequestTrailerMode:  extprocv3.ProcessingMode_SKIP,
+	ResponseTrailerMode: extprocv3.ProcessingMode_SEND, // keeps the stream (and an in-flight slot) open until the response ends
+}
+
+// ObserverFilter is the connection manager's observability-mode ext_proc filter (templates/hcm.yaml).
+const ObserverFilter = "sandbox.ext_proc_observer"
+
+// ObservedHeader is the gRPC metadata that tells the processor an observer stream carries this upgrade's frames.
+const ObservedHeader = "x-sandbox-observed"
+
+// observedHeadersOnly is headersOnly for an upgrade whose frames go to the observer instead.
+var observedHeadersOnly = &extprocv3.ExtProcPerRoute{Override: &extprocv3.ExtProcPerRoute_Overrides{Overrides: &extprocv3.ExtProcOverrides{
+	ProcessingMode:      headersOnlyMode,
+	GrpcInitialMetadata: []*corev3.HeaderValue{{Key: ObservedHeader, Value: "true"}},
+}}}
+
+// observe turns the observer on; its mode is the filter's own.
+var observe = &extprocv3.ExtProcPerRoute{Override: &extprocv3.ExtProcPerRoute_Overrides{Overrides: &extprocv3.ExtProcOverrides{}}}
+
+// perRoute is the filter configs a route can carry, marshalled once per route configuration.
+type perRoute struct{ headersOnly, observedHeadersOnly, observe *anypb.Any }
+
+// routeConfig puts an upgrade twin before each route that needs one: to reach upgrade when it differs from cluster, or to stream through the observer.
 func routeConfig(name, cluster, upgrade string, plan []route) (*routev3.RouteConfiguration, error) {
-	perRoute, err := anypb.New(headersOnly)
-	if err != nil {
-		return nil, err
+	var pr perRoute
+	var err error
+	for _, m := range []struct {
+		dst **anypb.Any
+		msg *extprocv3.ExtProcPerRoute
+	}{{&pr.headersOnly, headersOnly}, {&pr.observedHeadersOnly, observedHeadersOnly}, {&pr.observe, observe}} {
+		if *m.dst, err = anypb.New(m.msg); err != nil {
+			return nil, err
+		}
 	}
 	var routes []*routev3.Route
 	for _, p := range plan {
-		if upgrade != cluster {
-			routes = append(routes, newRoute(slices.Concat(p.headers, []*routev3.HeaderMatcher{present("upgrade")}), upgrade, p.streamed, perRoute))
+		if upgrade != cluster || p.streamed {
+			routes = append(routes, newRoute(slices.Concat(p.headers, []*routev3.HeaderMatcher{present("upgrade")}), upgrade, p.streamed, true, pr))
 		}
-		routes = append(routes, newRoute(p.headers, cluster, p.streamed, perRoute))
+		routes = append(routes, newRoute(p.headers, cluster, p.streamed, false, pr))
 	}
 	rc := &routev3.RouteConfiguration{
 		Name: name,
@@ -410,7 +436,7 @@ func routeConfig(name, cluster, upgrade string, plan []route) (*routev3.RouteCon
 	return rc, nil
 }
 
-func newRoute(headers []*routev3.HeaderMatcher, cluster string, streamed bool, perRoute *anypb.Any) *routev3.Route {
+func newRoute(headers []*routev3.HeaderMatcher, cluster string, streamed, upgrade bool, pr perRoute) *routev3.Route {
 	r := &routev3.Route{
 		Match: &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}, Headers: headers},
 		Action: &routev3.Route_Route{Route: &routev3.RouteAction{
@@ -418,14 +444,18 @@ func newRoute(headers []*routev3.HeaderMatcher, cluster string, streamed bool, p
 			Timeout:          durationpb.New(0), IdleTimeout: durationpb.New(300 * time.Second),
 		}},
 	}
-	if streamed {
-		// Uncompressed, so the processor reads the stream; set at the router, after ext_proc.
-		r.RequestHeadersToAdd = []*corev3.HeaderValueOption{{
-			Header:       &corev3.HeaderValue{Key: "accept-encoding", Value: "identity"},
-			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
-		}}
-	} else {
-		r.TypedPerFilterConfig = map[string]*anypb.Any{"envoy.filters.http.ext_proc": perRoute}
+	switch {
+	case !streamed:
+		r.TypedPerFilterConfig = map[string]*anypb.Any{"envoy.filters.http.ext_proc": pr.headersOnly}
+		return r
+	case upgrade:
+		// An upgraded stream ends in a reset, which drops a frame ext_proc still holds; so only the observer sees its frames.
+		r.TypedPerFilterConfig = map[string]*anypb.Any{"envoy.filters.http.ext_proc": pr.observedHeadersOnly, ObserverFilter: pr.observe}
 	}
+	// Uncompressed, so the processor reads the stream; set at the router, after ext_proc.
+	r.RequestHeadersToAdd = []*corev3.HeaderValueOption{{
+		Header:       &corev3.HeaderValue{Key: "accept-encoding", Value: "identity"},
+		AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+	}}
 	return r
 }

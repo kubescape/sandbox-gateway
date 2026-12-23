@@ -443,7 +443,8 @@ func TestTheTLSChainMintsOnDemandAndBoundsTheHandshake(t *testing.T) {
 		t.Fatalf("transport_socket_connect_timeout = %v", got)
 	}
 	js := string(stable(t, l))
-	if strings.Contains(js, `"failureModeAllow": true`) {
+	// Only the observer, which decides nothing, may fail open.
+	if strings.Count(js, `"failureModeAllow": true`) != strings.Count(js, `"observabilityMode": true`) {
 		t.Error("ext_proc must fail closed")
 	}
 	for _, want := range []string{

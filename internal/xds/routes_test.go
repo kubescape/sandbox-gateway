@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	"github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -125,7 +126,7 @@ func TestEachChainRoutesToItsOriginalDestination(t *testing.T) {
 	}
 	for i, want := range []string{"orig_dst_tls", "orig_dst"} {
 		rc := rcs[i]
-		upgrades := map[string]string{"orig_dst_tls": "orig_dst_tls_h1"}[want]
+		upgrades := map[string]string{"orig_dst_tls": "orig_dst_tls_h1", "orig_dst": "orig_dst"}[want]
 		if !slices.Equal(rc.GetResponseHeadersToRemove(), []string{"alt-svc"}) || !slices.Equal(rc.GetRequestHeadersToRemove(), []string{"x-envoy-external-address"}) {
 			t.Errorf("%s: headers removed %v %v", rc.GetName(), rc.GetResponseHeadersToRemove(), rc.GetRequestHeadersToRemove())
 		}
@@ -145,7 +146,7 @@ func TestEachChainRoutesToItsOriginalDestination(t *testing.T) {
 	}
 }
 
-// An upgrade (WebSocket) on the TLS chain goes to the HTTP/1.1 cluster, streamed exactly as the same request without it.
+// An upgrade (WebSocket) on the TLS chain goes to the HTTP/1.1 cluster, streamed (through the observer) exactly as the same request without it.
 func TestUpgradeRequestsGoOverHTTP1(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	upgrade := map[string]string{"upgrade": "websocket"}
@@ -161,49 +162,76 @@ func TestUpgradeRequestsGoOverHTTP1(t *testing.T) {
 				req := request{"https", h, p}
 				wantStreamed, j := pickRoute(t, tls, req)
 				got, k := pickRouteWith(t, tls, req, upgrade)
+				// A streamed upgrade must reach the observer: the main filter would hold the last frame back.
+				if got && perRouteOf(t, tls[k], ObserverFilter) == nil {
+					t.Fatalf("config %d %+v: streamed upgrade on route %d without the observer", i, req, k)
+				}
 				if got != wantStreamed || tls[k].GetRoute().GetCluster() != OrigDstTLSH1Cluster || tls[j].GetRoute().GetCluster() != OrigDstTLSCluster {
 					t.Fatalf("config %d %+v, %+v: upgrade route %d (%s, streamed %v), plain route %d (%s, streamed %v)",
 						i, c, req, k, tls[k].GetRoute().GetCluster(), got, j, tls[j].GetRoute().GetCluster(), wantStreamed)
 				}
-				// The plain HTTP chain needs no twin: its cluster follows the downstream's protocol.
-				if _, k := pickRouteWith(t, plain, request{"http", h, p}, upgrade); plain[k].GetRoute().GetCluster() != OrigDstCluster {
-					t.Fatalf("plain chain: upgrade to %s", plain[k].GetRoute().GetCluster())
+				// The plain HTTP chain keeps its cluster, which follows the downstream's protocol.
+				wantStreamed, _ = pickRoute(t, plain, request{"http", h, p})
+				if got, k := pickRouteWith(t, plain, request{"http", h, p}, upgrade); got != wantStreamed || plain[k].GetRoute().GetCluster() != OrigDstCluster ||
+					(got && perRouteOf(t, plain[k], ObserverFilter) == nil) {
+					t.Fatalf("plain chain: upgrade to %s, streamed %v, want %v", plain[k].GetRoute().GetCluster(), got, wantStreamed)
 				}
 			}
 		}
 	}
-	// A TLS cluster a test stack names has no twin, and gets no upgrade routes.
+	// A TLS cluster a test stack names has no HTTP/1.1 twin, so its upgrades stay on it.
 	rcs, err := Config{TLSCluster: "mock_tls"}.Routes(RouteInput{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if routes := rcs[0].GetVirtualHosts()[0].GetRoutes(); len(routes) != 1 || routes[0].GetRoute().GetCluster() != "mock_tls" {
+	if routes := rcs[0].GetVirtualHosts()[0].GetRoutes(); len(routes) != 2 || routes[0].GetRoute().GetCluster() != "mock_tls" || routes[1].GetRoute().GetCluster() != "mock_tls" {
 		t.Fatalf("mock_tls: routes %v", routes)
 	}
 }
 
-// streamed tells a streamed route from a headers-only one; neither or both fails.
+// streamed tells a streamed route from a headers-only one; neither or both fails. An upgrade route streams through the observer only.
 func streamed(t *testing.T, r *routev3.Route) bool {
 	t.Helper()
 	identity := false
 	for _, h := range r.GetRequestHeadersToAdd() {
 		identity = identity || (h.GetHeader().GetKey() == "accept-encoding" && h.GetHeader().GetValue() == "identity")
 	}
-	var per extprocv3.ExtProcPerRoute
-	headersOnly := false
-	if a := r.GetTypedPerFilterConfig()["envoy.filters.http.ext_proc"]; a != nil {
-		if err := a.UnmarshalTo(&per); err != nil {
-			t.Fatal(err)
+	main := perRouteOf(t, r, "envoy.filters.http.ext_proc")
+	m := main.GetOverrides().GetProcessingMode()
+	headersOnly := main != nil && m.GetRequestBodyMode() == extprocv3.ProcessingMode_NONE && m.GetResponseBodyMode() == extprocv3.ProcessingMode_NONE &&
+		m.GetRequestHeaderMode() == extprocv3.ProcessingMode_SEND && m.GetResponseHeaderMode() == extprocv3.ProcessingMode_SEND &&
+		m.GetResponseTrailerMode() == extprocv3.ProcessingMode_SEND // else Envoy ends the stream, and its slot, at the response headers
+	marked := slices.ContainsFunc(main.GetOverrides().GetGrpcInitialMetadata(), func(h *corev3.HeaderValue) bool { return h.GetKey() == ObservedHeader })
+	observer := perRouteOf(t, r, ObserverFilter)
+	upgrade := slices.ContainsFunc(r.GetMatch().GetHeaders(), func(h *routev3.HeaderMatcher) bool { return h.GetName() == "upgrade" && h.GetPresentMatch() })
+	if observer != nil {
+		// The observer runs only on an upgrade route whose main filter sends headers only and tells the processor so.
+		if !upgrade || !identity || !headersOnly || !marked || observer.GetOverrides() == nil || observer.GetOverrides().GetProcessingMode() != nil {
+			t.Fatalf("route %v: observer %v, upgrade %v, identity %v, headers-only %v, marked %v", r.GetMatch(), observer, upgrade, identity, headersOnly, marked)
 		}
-		m := per.GetOverrides().GetProcessingMode()
-		headersOnly = m.GetRequestBodyMode() == extprocv3.ProcessingMode_NONE && m.GetResponseBodyMode() == extprocv3.ProcessingMode_NONE &&
-			m.GetRequestHeaderMode() == extprocv3.ProcessingMode_SEND && m.GetResponseHeaderMode() == extprocv3.ProcessingMode_SEND &&
-			m.GetResponseTrailerMode() == extprocv3.ProcessingMode_SEND // else Envoy ends the stream, and its slot, at the response headers
+		return true
 	}
-	if identity == headersOnly {
-		t.Fatalf("route %v: identity %v, headers-only %v; want exactly one", r.GetMatch(), identity, headersOnly)
+	if identity == headersOnly || marked {
+		t.Fatalf("route %v: identity %v, headers-only %v, marked %v; want exactly one of the first two", r.GetMatch(), identity, headersOnly, marked)
+	}
+	if upgrade && identity {
+		t.Fatalf("route %v: an upgrade streamed through the main filter", r.GetMatch())
 	}
 	return identity
+}
+
+// perRouteOf is a route's ExtProcPerRoute for one filter, or nil.
+func perRouteOf(t *testing.T, r *routev3.Route, filter string) *extprocv3.ExtProcPerRoute {
+	t.Helper()
+	a := r.GetTypedPerFilterConfig()[filter]
+	if a == nil {
+		return nil
+	}
+	var per extprocv3.ExtProcPerRoute
+	if err := a.UnmarshalTo(&per); err != nil {
+		t.Fatal(err)
+	}
+	return &per
 }
 
 func TestIdentityOnlyWhereStreamed(t *testing.T) {
