@@ -234,6 +234,21 @@ func TestTheH1ClustersAreTheTLSClustersOverHTTP1(t *testing.T) {
 	}
 }
 
+// Over TLS 1.2 BoringSSL refuses a server key on a curve the client did not offer (BAD_ECC_CERT).
+func TestTheTLSClustersOfferP384(t *testing.T) {
+	b := loadBootstrap(t)
+	for _, name := range []string{OrigDstTLSCluster, OrigDstTLSNetnsCluster, OrigDstTLSH1Cluster, OrigDstTLSNetnsH1Cluster} {
+		ctx := &tlsv3.UpstreamTlsContext{}
+		if err := bootstrapCluster(t, b, name).GetTransportSocket().GetTypedConfig().UnmarshalTo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Envoy's default list, then P-384.
+		if curves := ctx.GetCommonTlsContext().GetTlsParams().GetEcdhCurves(); !slices.Equal(curves, []string{"X25519MLKEM768", "X25519", "P-256", "P-384"}) {
+			t.Errorf("%s: ecdh_curves %v", name, curves)
+		}
+	}
+}
+
 // runEnvoy runs run-envoy.sh with a fake cgroup and a stand-in Envoy that prints its
 // arguments, and returns the heap limit it rendered and Envoy's arguments.
 func runEnvoy(t *testing.T, cgroupFile, cgroupValue string, env ...string) (heap uint64, args string, err error) {
