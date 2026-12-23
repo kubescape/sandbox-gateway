@@ -97,3 +97,54 @@ func (c *Client) ServerInfo(ctx context.Context) (Info, error) {
 	}
 	return info, nil
 }
+
+// Listeners returns the active listeners by name with their port: /listeners lists only the listeners Envoy bound and
+// serves, so one whose bind failed (the port in use) is absent.
+func (c *Client) Listeners(ctx context.Context) (map[string]uint32, error) {
+	var doc struct {
+		Statuses []struct {
+			Name  string `json:"name"`
+			Local struct {
+				Socket struct {
+					Port uint32 `json:"port_value"`
+				} `json:"socket_address"`
+			} `json:"local_address"`
+		} `json:"listener_statuses"`
+	}
+	if err := c.get(ctx, "/listeners", url.Values{"format": {"json"}}, &doc); err != nil {
+		return nil, err
+	}
+	out := make(map[string]uint32, len(doc.Statuses))
+	for _, s := range doc.Statuses {
+		out[s.Name] = s.Local.Socket.Port
+	}
+	return out, nil
+}
+
+// ListenerCheck tells whether one listener is active on its port, asking Envoy's admin interface on every call: a
+// cached answer could come from an Envoy that has since restarted and no longer serves the listener.
+type ListenerCheck struct {
+	Admin   *Client
+	Name    string
+	Port    uint32
+	Timeout time.Duration // bound on one admin read; 0 is none
+}
+
+// Check reads the listeners once and returns nil when the listener is active on Port.
+func (c *ListenerCheck) Check(ctx context.Context) error {
+	if c.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.Timeout)
+		defer cancel()
+	}
+	ls, err := c.Admin.Listeners(ctx)
+	switch port, ok := ls[c.Name]; {
+	case err != nil:
+		return fmt.Errorf("envoyadmin: listeners: %w", err)
+	case !ok:
+		return fmt.Errorf("envoyadmin: listener %s is not active (its bind may have failed)", c.Name)
+	case port != c.Port:
+		return fmt.Errorf("envoyadmin: listener %s is on port %d, want %d", c.Name, port, c.Port)
+	}
+	return nil
+}

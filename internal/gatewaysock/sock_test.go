@@ -1,11 +1,18 @@
 package gatewaysock
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kubescape/sandbox-gateway/internal/envoyadmin"
 )
 
 func TestCerts(t *testing.T) {
@@ -79,5 +86,65 @@ func TestNoSNIChainsAreRoutedOnlyWhenSet(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("without a handler: status %d", resp.StatusCode)
+	}
+}
+
+// A redirect listener Envoy did not bind makes /healthz/certs answer 503, so node-agent never takes the pod as healthy.
+func TestCertsNotReady(t *testing.T) {
+	ready := errors.New("listener egress is not active")
+	h := &Handler{Certs: func() Certs { return Certs{CanDecrypt: true} }, Ready: func(context.Context) error { return ready }}
+	srv := httptest.NewServer(h.Mux())
+	defer srv.Close()
+	status := func() int {
+		resp, err := http.Get(srv.URL + "/healthz/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := status(); got != http.StatusServiceUnavailable {
+		t.Fatalf("not ready: status %d, want 503", got)
+	}
+	ready = nil
+	if got := status(); got != http.StatusOK {
+		t.Fatalf("ready: status %d, want 200", got)
+	}
+}
+
+// TestCertsAfterEnvoyRestart: once egress is gone from Envoy's admin answer (a replacement Envoy that serves only
+// health), the very next probe fails; no earlier success is reused.
+func TestCertsAfterEnvoyRestart(t *testing.T) {
+	health := `{"name":"health","local_address":{"socket_address":{"port_value":18444}}}`
+	egress := `,{"name":"egress","local_address":{"socket_address":{"port_value":18443}}}`
+	var body atomic.Value
+	body.Store(`{"listener_statuses":[` + health + egress + `]}`)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/listeners", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body.Load().(string))) })
+	sock := filepath.Join(t.TempDir(), "admin.sock")
+	lis, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := &http.Server{Handler: mux}
+	go func() { _ = admin.Serve(lis) }()
+	t.Cleanup(func() { _ = admin.Close() })
+	check := &envoyadmin.ListenerCheck{Admin: envoyadmin.New(sock), Name: "egress", Port: 18443, Timeout: time.Second}
+	srv := httptest.NewServer((&Handler{Ready: check.Check, Certs: func() Certs { return Certs{CanDecrypt: true} }}).Mux())
+	defer srv.Close()
+	status := func() int {
+		resp, err := http.Get(srv.URL + "/healthz/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := status(); got != http.StatusOK {
+		t.Fatalf("egress active: status %d, want 200", got)
+	}
+	body.Store(`{"listener_statuses":[` + health + `]}`)
+	if got := status(); got != http.StatusServiceUnavailable {
+		t.Fatalf("next probe after egress went away: status %d, want 503", got)
 	}
 }
