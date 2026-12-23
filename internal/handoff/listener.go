@@ -55,10 +55,15 @@ func (l *Listener) LoadInitial() error {
 	if l.path == "" {
 		return nil
 	}
-	if _, err := Load(l.path); err != nil {
+	p, err := Load(l.path) // read once: a file gone between two reads must not keep the fallback
+	if err != nil {
 		return err
 	}
-	return l.Load()
+	if p.Listener != l.Port() {
+		l.port.Store(uint32(p.Listener))
+		l.log.Info("listener port from the ports file", "path", l.path, "port", p.Listener)
+	}
+	return nil
 }
 
 // Run reloads the file every interval until ctx ends.
