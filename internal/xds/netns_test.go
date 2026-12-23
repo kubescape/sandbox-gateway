@@ -152,7 +152,7 @@ func TestNetnsChainsGoOnlyToTheNetnsClusters(t *testing.T) {
 		}
 		slices.Sort(used)
 		used = slices.Compact(used)
-		want := []string{OrigDstNetnsCluster, OrigDstTLSNetnsCluster}
+		want := []string{OrigDstNetnsCluster, OrigDstTLSNetnsCluster, OrigDstTLSNetnsH1Cluster}
 		if !slices.Equal(used, want) {
 			t.Errorf("%s: chains and routes go to %v, want %v", name, used, want)
 		}

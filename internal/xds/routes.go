@@ -51,7 +51,7 @@ func (c Config) Routes(in RouteInput) ([]*routev3.RouteConfiguration, error) {
 		chains = append(chains, struct{ chain, cluster string }{NoSNIChain, c.NoSNICluster})
 	}
 	for _, ch := range chains {
-		rc, err := routeConfig(RouteName(ch.chain), ch.cluster, plan)
+		rc, err := routeConfig(RouteName(ch.chain), ch.cluster, upgradeCluster(ch.cluster), plan)
 		if err != nil {
 			return nil, err
 		}
@@ -382,30 +382,18 @@ var headersOnly = &extprocv3.ExtProcPerRoute{Override: &extprocv3.ExtProcPerRout
 	},
 }}}
 
-func routeConfig(name, cluster string, plan []route) (*routev3.RouteConfiguration, error) {
+// routeConfig sends upgrade requests to upgrade, when it differs from cluster, through a twin placed just before each route.
+func routeConfig(name, cluster, upgrade string, plan []route) (*routev3.RouteConfiguration, error) {
 	perRoute, err := anypb.New(headersOnly)
 	if err != nil {
 		return nil, err
 	}
 	var routes []*routev3.Route
 	for _, p := range plan {
-		r := &routev3.Route{
-			Match: &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}, Headers: p.headers},
-			Action: &routev3.Route_Route{Route: &routev3.RouteAction{
-				ClusterSpecifier: &routev3.RouteAction_Cluster{Cluster: cluster},
-				Timeout:          durationpb.New(0), IdleTimeout: durationpb.New(300 * time.Second),
-			}},
+		if upgrade != cluster {
+			routes = append(routes, newRoute(slices.Concat(p.headers, []*routev3.HeaderMatcher{present("upgrade")}), upgrade, p.streamed, perRoute))
 		}
-		if p.streamed {
-			// Uncompressed, so the processor reads the stream; set at the router, after ext_proc.
-			r.RequestHeadersToAdd = []*corev3.HeaderValueOption{{
-				Header:       &corev3.HeaderValue{Key: "accept-encoding", Value: "identity"},
-				AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
-			}}
-		} else {
-			r.TypedPerFilterConfig = map[string]*anypb.Any{"envoy.filters.http.ext_proc": perRoute}
-		}
-		routes = append(routes, r)
+		routes = append(routes, newRoute(p.headers, cluster, p.streamed, perRoute))
 	}
 	rc := &routev3.RouteConfiguration{
 		Name: name,
@@ -420,4 +408,24 @@ func routeConfig(name, cluster string, plan []route) (*routev3.RouteConfiguratio
 		return nil, err
 	}
 	return rc, nil
+}
+
+func newRoute(headers []*routev3.HeaderMatcher, cluster string, streamed bool, perRoute *anypb.Any) *routev3.Route {
+	r := &routev3.Route{
+		Match: &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}, Headers: headers},
+		Action: &routev3.Route_Route{Route: &routev3.RouteAction{
+			ClusterSpecifier: &routev3.RouteAction_Cluster{Cluster: cluster},
+			Timeout:          durationpb.New(0), IdleTimeout: durationpb.New(300 * time.Second),
+		}},
+	}
+	if streamed {
+		// Uncompressed, so the processor reads the stream; set at the router, after ext_proc.
+		r.RequestHeadersToAdd = []*corev3.HeaderValueOption{{
+			Header:       &corev3.HeaderValue{Key: "accept-encoding", Value: "identity"},
+			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+		}}
+	} else {
+		r.TypedPerFilterConfig = map[string]*anypb.Any{"envoy.filters.http.ext_proc": perRoute}
+	}
+	return r
 }

@@ -10,6 +10,31 @@
         "routes": [
           {
             "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
               "prefix": "/"
             },
             "route": {
@@ -46,6 +71,31 @@
           "*"
         ],
         "routes": [
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
           {
             "match": {
               "prefix": "/"
@@ -95,11 +145,73 @@
                       "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -145,11 +257,69 @@
                 {
                   "name": "mcp-session-id",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
+                  "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -205,6 +375,45 @@
                       "regex": "(?i).*text/event-stream.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
                 }
               ]
             },
@@ -222,6 +431,35 @@
                 "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
               }
             ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
           },
           {
             "match": {
@@ -276,11 +514,73 @@
                       "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -326,6 +626,35 @@
                 {
                   "name": "mcp-session-id",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
                 }
               ]
             },
@@ -351,11 +680,79 @@
                 {
                   "name": "mcp-method",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
+                  "presentMatch": true
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -421,11 +818,86 @@
                       "regex": "(?i).*json.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "content-type",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*json.*"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "content-type",
+                  "presentMatch": true,
+                  "invertMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -482,6 +954,39 @@
                       "regex": "(?i)(?:mcp\\.example\\.com\\.?)(?::[^:]*)?"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:mcp\\.example\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
                 }
               ]
             },
@@ -499,6 +1004,35 @@
                 "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
               }
             ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
           },
           {
             "match": {
@@ -553,11 +1087,73 @@
                       "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -603,6 +1199,35 @@
                 {
                   "name": "mcp-session-id",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
                 }
               ]
             },
@@ -628,11 +1253,79 @@
                 {
                   "name": "mcp-method",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
+                  "presentMatch": true
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -698,11 +1391,86 @@
                       "regex": "(?i).*json.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "content-type",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*json.*"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "content-type",
+                  "presentMatch": true,
+                  "invertMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -759,6 +1527,39 @@
                       "regex": "(?i)(?:mcp\\.example\\.com\\.?)(?::[^:]*)?"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:mcp\\.example\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
                 }
               ]
             },
@@ -776,6 +1577,35 @@
                 "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
               }
             ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
           },
           {
             "match": {
@@ -830,11 +1660,73 @@
                       "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -880,6 +1772,35 @@
                 {
                   "name": "mcp-session-id",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
                 }
               ]
             },
@@ -905,11 +1826,79 @@
                 {
                   "name": "mcp-method",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
+                  "presentMatch": true
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -969,11 +1958,77 @@
                       "regex": "(?i)(?:api\\.openai\\.com\\.?)(?::[^:]*)?"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:api\\.openai\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:[^:]*\\.openai\\.azure\\.com\\.{0,2})(?::[^:]*)?"
+                    }
+                  }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -1018,6 +2073,35 @@
           },
           {
             "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "match": {
               "prefix": "/"
             },
             "route": {
@@ -1058,6 +2142,31 @@
           "*"
         ],
         "routes": [
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
           {
             "match": {
               "prefix": "/"
@@ -1107,11 +2216,73 @@
                       "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -1157,6 +2328,35 @@
                 {
                   "name": "mcp-session-id",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
                 }
               ]
             },
@@ -1182,11 +2382,79 @@
                 {
                   "name": "mcp-method",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
+                  "presentMatch": true
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -1246,6 +2514,39 @@
                       "regex": "(?i)(?:(?:[^:]*\\.)?a\\.example\\.com\\.?)(?::[^:]*)?"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:(?:[^:]*\\.)?a\\.example\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
                 }
               ]
             },
@@ -1263,6 +2564,35 @@
                 "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
               }
             ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
           },
           {
             "match": {
@@ -1317,11 +2647,73 @@
                       "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": ".*[\\[\\]].*|[^:]*:[^:]*:.*"
+                    }
+                  }
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-protocol-version",
+                  "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -1367,6 +2759,35 @@
                 {
                   "name": "mcp-session-id",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-session-id",
+                  "presentMatch": true
                 }
               ]
             },
@@ -1392,11 +2813,79 @@
                 {
                   "name": "mcp-method",
                   "presentMatch": true
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "mcp-method",
+                  "presentMatch": true
                 }
               ]
             },
             "route": {
               "cluster": "orig_dst_tls",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":method",
+                  "stringMatch": {
+                    "exact": "POST"
+                  }
+                },
+                {
+                  "name": "accept",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i).*text/event-stream.*"
+                    }
+                  }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
             },
@@ -1456,6 +2945,39 @@
                       "regex": "(?i)(?:api\\.[^:]*[^:.]\\.?|api\\.(?:[^:]*\\.)?\\.)(?::[^:]*)?"
                     }
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:api\\.[^:]*[^:.]\\.?|api\\.(?:[^:]*\\.)?\\.)(?::[^:]*)?"
+                    }
+                  }
                 }
               ]
             },
@@ -1473,6 +2995,43 @@
                 "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
               }
             ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:(?:[^:]*\\.)?api\\.example\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
           },
           {
             "match": {
@@ -1531,6 +3090,52 @@
                   "stringMatch": {
                     "contains": "/v1/"
                   }
+                },
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "requestHeadersToAdd": [
+              {
+                "header": {
+                  "key": "accept-encoding",
+                  "value": "identity"
+                },
+                "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
+              }
+            ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": ":scheme",
+                  "stringMatch": {
+                    "exact": "https",
+                    "ignoreCase": true
+                  }
+                },
+                {
+                  "name": ":authority",
+                  "stringMatch": {
+                    "safeRegex": {
+                      "regex": "(?i)(?:[^:]*\\.openai\\.com\\.?)(?::[^:]*)?"
+                    }
+                  }
+                },
+                {
+                  "name": ":path",
+                  "stringMatch": {
+                    "contains": "/v1/"
+                  }
                 }
               ]
             },
@@ -1548,6 +3153,35 @@
                 "appendAction": "OVERWRITE_IF_EXISTS_OR_ADD"
               }
             ]
+          },
+          {
+            "match": {
+              "prefix": "/",
+              "headers": [
+                {
+                  "name": "upgrade",
+                  "presentMatch": true
+                }
+              ]
+            },
+            "route": {
+              "cluster": "orig_dst_tls_h1",
+              "timeout": "0s",
+              "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  }
+                }
+              }
+            }
           },
           {
             "match": {

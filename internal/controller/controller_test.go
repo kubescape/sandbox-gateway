@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -222,8 +223,17 @@ func TestRunReactsToAChangeAndToAKick(t *testing.T) {
 }
 
 // streamedRoutes counts the TLS chain's routes that stream bodies.
+// isUpgradeTwin is a route that only sends upgrades to the HTTP/1.1 cluster, with its twin's body mode.
+func isUpgradeTwin(r *routev3.Route) bool {
+	return slices.ContainsFunc(r.GetMatch().GetHeaders(), func(h *routev3.HeaderMatcher) bool { return h.GetName() == "upgrade" })
+}
+
+// streamedRoutes counts the TLS chain's routes, upgrade twins left out.
 func streamedRoutes(f *fakeListeners) (streamed, total int) {
 	for _, r := range f.routes[0].GetVirtualHosts()[0].GetRoutes() {
+		if isUpgradeTwin(r) {
+			continue
+		}
 		total++
 		if len(r.GetRequestHeadersToAdd()) > 0 {
 			streamed++
@@ -304,7 +314,15 @@ func TestRunCoalescesABurstOfChanges(t *testing.T) {
 func TestARefusedRouteSetIsReplacedByOneThatStreamsEverything(t *testing.T) {
 	c, _, out := newController()
 	c.Capture = func() *capture.Config { return &capture.Config{DefaultLevel: capture.LevelHeaders} }
-	refused := func(rs []*routev3.RouteConfiguration) bool { return len(rs[0].GetVirtualHosts()[0].GetRoutes()) > 1 }
+	refused := func(rs []*routev3.RouteConfiguration) bool {
+		n := 0
+		for _, r := range rs[0].GetVirtualHosts()[0].GetRoutes() {
+			if !isUpgradeTwin(r) {
+				n++
+			}
+		}
+		return n > 1
+	}
 	out.rejected = refused
 	if err := c.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)

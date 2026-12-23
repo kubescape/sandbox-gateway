@@ -125,6 +125,7 @@ func TestEachChainRoutesToItsOriginalDestination(t *testing.T) {
 	}
 	for i, want := range []string{"orig_dst_tls", "orig_dst"} {
 		rc := rcs[i]
+		upgrades := map[string]string{"orig_dst_tls": "orig_dst_tls_h1"}[want]
 		if !slices.Equal(rc.GetResponseHeadersToRemove(), []string{"alt-svc"}) || !slices.Equal(rc.GetRequestHeadersToRemove(), []string{"x-envoy-external-address"}) {
 			t.Errorf("%s: headers removed %v %v", rc.GetName(), rc.GetResponseHeadersToRemove(), rc.GetRequestHeadersToRemove())
 		}
@@ -133,10 +134,51 @@ func TestEachChainRoutesToItsOriginalDestination(t *testing.T) {
 			t.Fatalf("%s: one virtual host for every domain, got %v", rc.GetName(), vhs)
 		}
 		for _, r := range vhs[0].GetRoutes() {
-			if got := r.GetRoute().GetCluster(); got != want {
-				t.Errorf("%s: route to %s, want %s", rc.GetName(), got, want)
+			w := want
+			if slices.ContainsFunc(r.GetMatch().GetHeaders(), func(h *routev3.HeaderMatcher) bool { return h.GetName() == "upgrade" }) {
+				w = upgrades
+			}
+			if got := r.GetRoute().GetCluster(); got != w {
+				t.Errorf("%s: route %v to %s, want %s", rc.GetName(), r.GetMatch(), got, w)
 			}
 		}
+	}
+}
+
+// An upgrade (WebSocket) on the TLS chain goes to the HTTP/1.1 cluster, streamed exactly as the same request without it.
+func TestUpgradeRequestsGoOverHTTP1(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	upgrade := map[string]string{"upgrade": "websocket"}
+	for i := range 200 {
+		c := randomConfig(r)
+		rcs, err := Config{}.Routes(RouteInput{Capture: &c})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tls, plain := rcs[0].GetVirtualHosts()[0].GetRoutes(), rcs[1].GetVirtualHosts()[0].GetRoutes()
+		for _, h := range reqHosts {
+			for _, p := range paths {
+				req := request{"https", h, p}
+				wantStreamed, j := pickRoute(t, tls, req)
+				got, k := pickRouteWith(t, tls, req, upgrade)
+				if got != wantStreamed || tls[k].GetRoute().GetCluster() != OrigDstTLSH1Cluster || tls[j].GetRoute().GetCluster() != OrigDstTLSCluster {
+					t.Fatalf("config %d %+v, %+v: upgrade route %d (%s, streamed %v), plain route %d (%s, streamed %v)",
+						i, c, req, k, tls[k].GetRoute().GetCluster(), got, j, tls[j].GetRoute().GetCluster(), wantStreamed)
+				}
+				// The plain HTTP chain needs no twin: its cluster follows the downstream's protocol.
+				if _, k := pickRouteWith(t, plain, request{"http", h, p}, upgrade); plain[k].GetRoute().GetCluster() != OrigDstCluster {
+					t.Fatalf("plain chain: upgrade to %s", plain[k].GetRoute().GetCluster())
+				}
+			}
+		}
+	}
+	// A TLS cluster a test stack names has no twin, and gets no upgrade routes.
+	rcs, err := Config{TLSCluster: "mock_tls"}.Routes(RouteInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routes := rcs[0].GetVirtualHosts()[0].GetRoutes(); len(routes) != 1 || routes[0].GetRoute().GetCluster() != "mock_tls" {
+		t.Fatalf("mock_tls: routes %v", routes)
 	}
 }
 
@@ -455,7 +497,7 @@ func TestAnUntranslatablePolicyHostStreamsEverything(t *testing.T) {
 
 func TestStreamAllStreamsEveryRoute(t *testing.T) {
 	routes := tlsRoutes(t, RouteInput{Capture: cfg(capture.LevelNone), StreamAll: true})
-	if len(routes) != 1 || !streamed(t, routes[0]) {
+	if len(routes) != 2 || !streamed(t, routes[0]) || !streamed(t, routes[1]) {
 		t.Fatalf("routes = %v", routes)
 	}
 	// Negative control: without it, capture level none streams no ordinary host.
