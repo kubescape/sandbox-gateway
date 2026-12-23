@@ -221,12 +221,20 @@ func Run(ctx context.Context, c Config) error {
 	}
 	g := grpc.NewServer()
 	extprocv3.RegisterExternalProcessorServer(g, srv)
+	stopped := make(chan struct{})
 	go func() {
 		<-ctx.Done()
 		g.GracefulStop()
+		close(stopped)
 	}()
 	log.Info("processor listening", "addr", c.Listen, "evaluator", EvaluatorState(c.Evaluator))
-	return g.Serve(lis)
+	err = g.Serve(lis)
+	if ctx.Err() != nil {
+		<-stopped // Serve returns before the last streams end
+	}
+	// Records still waiting for an observer go out before the outputs close.
+	srv.FlushJoins()
+	return err
 }
 
 // EvaluatorState is "available" when the build has an evaluator and

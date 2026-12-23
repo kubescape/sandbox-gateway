@@ -174,3 +174,33 @@ func (h *harness) snapshot() []Record {
 	defer h.mu.Unlock()
 	return append([]Record(nil), h.records...)
 }
+
+// A record waiting for its observer goes out when the processor shuts down.
+func TestFlushJoinsEmitsWaitingRecords(t *testing.T) {
+	_, h := start(t, Config{Evaluator: allowAll()})
+	h.srv.joins.wait = time.Hour
+	st := mainStream(t, h, true)
+	upgradeHeaders(t, st, "ws-5")
+	upgradeResponse(t, st)
+	must(t, st.CloseSend())
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.srv.joins.mu.Lock()
+		waiting := h.srv.joins.m["ws-5"] != nil && h.srv.joins.m["ws-5"].rec != nil
+		h.srv.joins.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the record never waited for its observer")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := len(h.snapshot()); n != 0 {
+		t.Fatalf("%d records before the flush", n)
+	}
+	h.srv.FlushJoins()
+	if r := h.waitRecords(t, 1)[0]; r.TransactionID != "ws-5" || r.ObservabilityMode {
+		t.Fatalf("record %+v", r)
+	}
+}

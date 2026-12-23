@@ -106,6 +106,25 @@ func (j *joins) flush(id string, e *join) {
 	j.emit(*e.rec)
 }
 
+// FlushJoins emits every record still waiting for its observer, without the counts; call it once the gRPC server has stopped.
+func (s *Server) FlushJoins() {
+	j := s.joins
+	j.mu.Lock()
+	var recs []Record
+	for id, e := range j.m {
+		if e.rec == nil {
+			continue // its main stream is still running and emits on its own
+		}
+		e.timer.Stop()
+		delete(j.m, id)
+		recs = append(recs, *e.rec)
+	}
+	j.mu.Unlock()
+	for _, r := range recs {
+		j.emit(r)
+	}
+}
+
 // merge puts the observer's counts on the main stream's record.
 func merge(rec Record, o *observedCounts) Record {
 	rec.RequestBytes += o.requestBytes
