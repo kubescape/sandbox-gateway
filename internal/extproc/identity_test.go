@@ -292,3 +292,22 @@ func TestLookupForAnotherBindingNotUsed(t *testing.T) {
 		t.Fatalf("identity = %+v", id)
 	}
 }
+
+// The pod's listener port is part of the key; a request on another listener's entry is not this connection's.
+func TestListenerInKey(t *testing.T) {
+	onHandoff := func() *fakeTable {
+		tbl := newTable()
+		for k, c := range tbl.conns {
+			delete(tbl.conns, k)
+			k.Listener = 18445
+			tbl.conns[k] = c
+		}
+		return tbl
+	}
+	st, _ := start(t, Config{Conns: onHandoff(), Listener: func() uint16 { return 18445 }})
+	if r := headersFrom(t, st, testSource); r.GetImmediateResponse() != nil {
+		t.Fatalf("listener 18445 rejected: %v", r)
+	}
+	st, h := start(t, Config{Conns: onHandoff(), Listener: func() uint16 { return 18443 }})
+	wantRejected(t, headersFrom(t, st, testSource), h, "no_connection_entry")
+}

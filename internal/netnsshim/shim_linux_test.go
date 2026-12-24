@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -131,6 +132,17 @@ func (c *connector) serve(conn *net.UnixConn) {
 	}
 	key := strings.TrimPrefix(strings.TrimSuffix(line, "\n"), "socket ")
 	c.requests <- line
+	if addr, listener, ok := strings.Cut(key, " "); ok {
+		switch {
+		case listener != "18443":
+			_, _ = conn.Write([]byte("err 1\n"))
+			return
+		case addr == "10.0.0.2:4022":
+			_, _ = conn.Write([]byte("err 22\n")) // a request not understood
+			return
+		}
+		key = addr
+	}
 	reply := func(msg, dst string) {
 		var oob []byte
 		if dst != "" {
@@ -230,6 +242,43 @@ func TestShim(t *testing.T) {
 	t.Run("connector down", func(t *testing.T) {
 		if got, want := run(t, shim, client, filepath.Join(t.TempDir(), "none.sock"), "seq", "10.0.0.2:4001", "4", "1", "wild", dst4), "own_real=1 open=1 setns="+e(unix.ENOENT); got != want {
 			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	})
+	t.Run("the listener port goes to the connector, and a refusal is never asked again", func(t *testing.T) {
+		ok := "own_real=1 open=1 setns=0 socket=1 dead=0 cloexec=1 bind=0 leave=0 connect=" + e(unix.EINPROGRESS) + " connected=0 echo=peer"
+		for _, tc := range []struct {
+			name, key, want string
+			requests        []string
+		}{
+			{"taken", "10.0.0.2:4001 18443", ok, []string{"socket 10.0.0.2:4001 18443\n"}},
+			{"IPv6, taken", "[fd00::2]:4001 18443", ok, []string{"socket [fd00::2]:4001 18443\n"}},
+			{"refused with EINVAL: not asked again without it", "10.0.0.2:4022 18443", "own_real=1 open=1 setns=" + e(unix.EINVAL),
+				[]string{"socket 10.0.0.2:4022 18443\n"}},
+			{"refused with another errno: not asked again", "10.0.0.2:4013 18443", "own_real=1 open=1 setns=" + e(unix.EACCES),
+				[]string{"socket 10.0.0.2:4013 18443\n"}},
+			{"another listener port: refused, not asked again", "10.0.0.2:4001 18444", "own_real=1 open=1 setns=" + e(unix.EPERM),
+				[]string{"socket 10.0.0.2:4001 18444\n"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for len(c.requests) > 0 {
+					<-c.requests
+				}
+				fam, dst := "4", dst4
+				if strings.HasPrefix(tc.key, "[") {
+					fam, dst = "6", dst6
+				}
+				got := run(t, shim, client, c.path, "seq", tc.key, fam, "1", "wild", dst)
+				if got != tc.want {
+					t.Errorf("got  %s\nwant %s", got, tc.want)
+				}
+				var reqs []string
+				for len(c.requests) > 0 {
+					reqs = append(reqs, <-c.requests)
+				}
+				if !slices.Equal(reqs, tc.requests) {
+					t.Errorf("requests %q, want %q", reqs, tc.requests)
+				}
+			})
 		}
 	})
 	t.Run("one request per connection, as the protocol says", func(t *testing.T) {

@@ -20,7 +20,7 @@ env:
   ENVOY_VERSION: v1.40.2
 
 jobs:
-  # Unit tests with the race detector, plus the org's license, secret and vulnerability scans.
+  # Unit tests with the race detector, plus the org's license and vulnerability scans (secret scanning is handled by the GitGuardian GitHub App).
   pr-created:
     permissions:
       contents: read
@@ -33,10 +33,9 @@ jobs:
     with:
       CGO_ENABLED: 0
       GO_VERSION: "1.27.4"
-    # Only the two secrets the workflow declares, not everything the repo can see.
+    # Only forward SNYK_TOKEN; secret scanning is handled by the GitGuardian GitHub App.
     secrets:
       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
-      GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}
 
   build-and-lint:
     name: Build and lint

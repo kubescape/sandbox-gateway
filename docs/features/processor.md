@@ -16,7 +16,7 @@ The program is `pkg/processor.Run(Options)`; `cmd/processor` calls `Main()`, whi
 Identity comes from two tables node-agent pins under `/sys/fs/bpf/kubescape-sandbox/http/` (`internal/conntable`), and from node-agent's workload lookup (`internal/lookup`). Nothing the client sends is used.
 
 1. Envoy passes the downstream remote address as the `source.address` request attribute. That is the pod socket's own address and port. An IPv4 address in its IPv6-mapped form is the same key.
-2. `conns`, keyed on that address and port, gives the cgroup, the pid, the binding and the original destination. It is read on every request and never cached by address, because the kernel reuses an address and port for another pod's connection once the first one closes.
+2. `conns`, keyed on that address and port (and, in node-agent's 20-byte layout, this pod's listener port), gives the cgroup, the pid, the binding and the original destination. It is read on every request and never cached by address, because the kernel reuses an address and port for another pod's connection once the first one closes.
 3. `bindings`, keyed on the cgroup, gives the pod's fail posture (`allow` or `deny`) and its health-gate state. Its binding id must equal the one in the `conns` entry.
 4. `GET /v1/workload?cgroup=<id>` on `/run/kubescape-sandbox/lookup.sock` names the namespace, pod, container, controller and the policy objects that cover the pod.
 
@@ -66,10 +66,23 @@ Integers are in host byte order. Addresses are 16 bytes, IPv4 in its IPv6-mapped
 
 | Map | Key | Value |
 |---|---|---|
-| `conns` | address (16), port `u16`: 18 bytes | cgroup `u64`, pid `u32`, binding `u32`, original destination address (16) and port `u16`, padded to 40 bytes |
+| `conns` | address (16), port `u16`: 18 bytes; or address (16), port `u16`, listener port `u16`: 20 bytes | cgroup `u64`, pid `u32`, binding `u32`, original destination address (16) and port `u16`, padded to 40 bytes |
 | `bindings` | cgroup `u64`: 8 bytes | binding `u32`, posture `u8` (0 allow, 1 deny), gate `u8` (0 redirecting, 1 failing open, 2 recovering), padded to 8 bytes |
 
-The processor opens both maps read-only at start and exits if either is missing or has another key or value size. It needs `CAP_BPF` and the bpffs mount.
+The processor opens both maps read-only at start and exits if either is missing or has another key or value size. It needs `CAP_BPF` and the bpffs mount. A `conns` map with either key size is read; the lookup key is encoded for the map that is open.
+
+The listener port in the 20-byte key is the gateway listener the pod connected to: during a blue/green handoff a pod can have connections from one source port to both `18443` and `18445`. Envoy's `destination.address` is the original destination, not the listener, so the processor takes its own listener port from the pod's ports file (`-ports-file`, written by `drainctl color`, reread every 5 seconds), or from `-listener-port` while there is no file. A configured ports file that is missing or unreadable at start stops the processor (as it stops the node controller): a wrong listener could read another connection's entry. After start, a reload that fails keeps the last known port.
+
+node-agent drops pins whose layout changed and pins new maps, while the processor still holds the old ones. At most once a second, a lookup opens both pins again and compares the kernel map ids. When either changed, the processor moves to the new maps, logs `connection tables pinned again` and counts it (`connTableRepins` on the debug server's `/stats`). A missing pin (node-agent between dropping and pinning) keeps the open maps. A new map with a layout the processor cannot read is never read: every lookup fails with `connection_table_error` until a readable map is pinned.
+
+### Upgrading to the 20-byte key
+
+The listener port joins the `conns` key in two releases:
+
+1. Prerequisite: this processor, which reads both layouts and follows a re-pinned map, on every cluster, with the same ports file as the node controller in handoff pods (the chart passes `-ports-file` there). Only once it is everywhere:
+2. A later node-agent release that pins `conns` with the 20-byte key. Installing it while an older processor still runs fails redirected requests (`no_connection_entry` on lookups of the dropped map; an older processor that restarts exits because it refuses the new layout) until the processor is upgraded.
+
+After step 1 is everywhere, node-agent and the gateway DaemonSets can roll out in either order.
 
 ## The evaluator
 
@@ -336,6 +349,8 @@ When an OTLP/HTTP collector reports rejected records in an HTTP 200 response, th
 |---|---|---|
 | `-listen` | `unix:///run/kubescape-sandbox/extproc.sock` | gRPC address for Envoy |
 | `-maps-dir` | `/sys/fs/bpf/kubescape-sandbox/http` | where `conns` and `bindings` are pinned |
+| `-listener-port` | `18443` | the redirect listener's port, part of the 20-byte `conns` key |
+| `-ports-file` | empty | the pod's blue/green color from `drainctl color`; its listener port overrides `-listener-port` |
 | `-lookup-socket` | `/run/kubescape-sandbox/lookup.sock` | node-agent's workload lookup |
 | `-lookup-refresh` | `5s` | ask node-agent again once a cached answer is this old |
 | `-chunk-budget` | `3s` | the stall watchdog, and the budget of each evaluator call and body write; `0` turns the watchdog off |

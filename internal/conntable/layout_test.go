@@ -12,9 +12,10 @@ func TestKeyBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := k.bytes()
-	if len(b) != ConnKeySize || ConnKeySize != 18 {
-		t.Fatalf("key is %d bytes, want 18", len(b))
+	k.Listener = 18445
+	b, err := k.bytes(ConnKeySizeV1)
+	if err != nil || len(b) != 18 {
+		t.Fatalf("v1 key is %d bytes (%v), want 18", len(b), err)
 	}
 	wantAddr := []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5}
 	if !bytes.Equal(b[:16], wantAddr) {
@@ -22,6 +23,15 @@ func TestKeyBytes(t *testing.T) {
 	}
 	if got := binary.NativeEndian.Uint16(b[16:]); got != 4242 {
 		t.Fatalf("port = %d, want 4242 in host byte order", got)
+	}
+	v2, err := k.bytes(ConnKeySizeV2)
+	if err != nil || len(v2) != 20 || !bytes.Equal(v2[:18], b) || binary.NativeEndian.Uint16(v2[18:]) != 18445 {
+		t.Fatalf("v2 key = % x (%v), want the v1 key then listener 18445", v2, err)
+	}
+	for _, size := range []uint32{0, 8, 19, 22} {
+		if _, err := k.bytes(size); err == nil {
+			t.Errorf("a %d-byte key was encoded", size)
+		}
 	}
 }
 
@@ -35,7 +45,9 @@ func TestParseKeyMapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a != b || a.bytes() != b.bytes() {
+	ab, _ := a.bytes(ConnKeySizeV1)
+	bb, _ := b.bytes(ConnKeySizeV1)
+	if a != b || !bytes.Equal(ab, bb) {
 		t.Fatalf("%v and %v are different keys", a, b)
 	}
 	v6, err := ParseKey("[2001:db8::1]:443")

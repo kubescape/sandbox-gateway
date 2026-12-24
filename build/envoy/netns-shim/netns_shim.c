@@ -5,7 +5,7 @@
 // capability. Envoy's execInNetworkNamespace does, per upstream connection: open(<netns path>),
 // setns, create the connection (socket, options, bind), setns back, and later connect. Here:
 //
-//   open(<prefix>/<key>)   remembers <key> (the downstream "ip:port") and returns /dev/null
+//   open(<prefix>/<key>)   remembers <key> (the downstream "ip:port", then the listener port) and returns /dev/null
 //   setns, entering        asks the connector for a socket already connecting from the pod
 //   socket                 hands that socket out
 //   bind(any, port 0)      no-op on it
@@ -223,7 +223,7 @@ static int is_wildcard(const struct sockaddr *sa, socklen_t len)
 	return 0;
 }
 
-// ask sends "socket <key>" to the connector and returns a socket fd and its destination, or -errno.
+// ask sends "socket <key>" (the pod's ip:port and the listener port) to the connector and returns a socket fd and its destination, or -errno.
 static int ask(const char *k, struct dst *d)
 {
 	struct sockaddr_un a = { .sun_family = AF_UNIX };

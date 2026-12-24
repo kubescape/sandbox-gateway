@@ -120,6 +120,8 @@ type Config struct {
 	// request attribute. It is the only identity source. A request whose
 	// connection is not in it is rejected; with no table every request is.
 	Conns conntable.Table
+	// Listener is this pod's listener port, part of the conns key in node-agent's 20-byte layout; nil is 0.
+	Listener func() uint16
 	// Lookup names the workload that owns a cgroup. nil leaves the record with
 	// the kernel half of the identity only.
 	Lookup LookupFunc
@@ -583,6 +585,10 @@ func (s *Server) identify(ctx context.Context, t *txn) (rejectReason string) {
 	key, err := conntable.ParseKey(t.rec.Downstream)
 	if err != nil {
 		return "no_source_address"
+	}
+	// Envoy's destination.address is the original destination, so the listener comes from this pod's own port.
+	if s.cfg.Listener != nil {
+		key.Listener = s.cfg.Listener()
 	}
 	// Read on every request and never cached here: the kernel reuses an
 	// address and port for another pod's connection once the first one closes.
