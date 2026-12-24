@@ -230,7 +230,7 @@ func Run(ctx context.Context, c Config) error {
 	log.Info("processor listening", "addr", c.Listen, "evaluator", EvaluatorState(c.Evaluator))
 	err = g.Serve(lis)
 	if ctx.Err() != nil {
-		<-stopped // Serve returns before the last streams end
+		<-stopped // grpc-go v1.85 Serve already waits for GracefulStop; keep the order explicit
 	}
 	// Records still waiting for an observer go out before the outputs close.
 	srv.FlushJoins()

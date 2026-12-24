@@ -19,6 +19,7 @@ import (
 	collogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -400,5 +401,93 @@ func TestRecordSenderReplacesTheEndpoint(t *testing.T) {
 			case <-time.After(1500 * time.Millisecond):
 			}
 		})
+	}
+}
+
+// An observed upgrade whose observer never comes still reaches the records file when Run stops, even with its stream open at the cancel.
+func TestRunFlushesAWaitingUpgradeRecord(t *testing.T) {
+	dir, err := os.MkdirTemp("", "app") // short: a unix socket path has a length limit
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock, records := filepath.Join(dir, "p.sock"), filepath.Join(dir, "records.jsonl")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, Config{Listen: "unix://" + sock, Conns: boundTable{}, RecordsFile: records}) }()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("socket never appeared")
+		}
+	}
+	conn, err := grpc.NewClient("passthrough:///p", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	sctx := metadata.AppendToOutgoingContext(context.Background(), extproc.ObservedHeader, "true")
+	st, err := extprocv3.NewExternalProcessorClient(conn).Process(sctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdrs := func(kv ...string) *corev3.HeaderMap {
+		m := &corev3.HeaderMap{}
+		for i := 0; i < len(kv); i += 2 {
+			m.Headers = append(m.Headers, &corev3.HeaderValue{Key: kv[i], RawValue: []byte(kv[i+1])})
+		}
+		return m
+	}
+	attrs, _ := structpb.NewStruct(map[string]any{"source.address": "10.0.0.5:4242"})
+	if err := st.Send(&extprocv3.ProcessingRequest{
+		Attributes: map[string]*structpb.Struct{"envoy.filters.http.ext_proc": attrs},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hdrs(
+			":method", "GET", ":path", "/ws", ":authority", "echo.example.com", "upgrade", "websocket", "connection", "upgrade", "x-request-id", "ws-run")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := st.Recv(); err != nil || r.GetImmediateResponse() != nil {
+		t.Fatalf("upgrade refused: %v %v", r, err)
+	}
+	if err := st.Send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extprocv3.HttpHeaders{Headers: hdrs(":status", "101")}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	// Cancel with the stream still open, so the record reaches the join only during the graceful stop.
+	cancel()
+	time.Sleep(200 * time.Millisecond)
+	_ = st.CloseSend()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(4 * time.Second): // under the 5 s join wait, so only the shutdown flush can write it
+		t.Fatal("Run did not stop")
+	}
+	b, err := os.ReadFile(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var r struct {
+			TransactionID string `json:"transaction_id"`
+		}
+		if json.Unmarshal([]byte(line), &r) == nil && r.TransactionID != "" {
+			got = append(got, r.TransactionID)
+		}
+	}
+	if len(got) != 1 || got[0] != "ws-run" {
+		t.Fatalf("records %q", got)
 	}
 }
