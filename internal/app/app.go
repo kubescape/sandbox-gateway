@@ -37,7 +37,9 @@ import (
 type Config struct {
 	Listen string // unix:///path or host:port
 	Conns  conntable.Table
-	Lookup extproc.LookupFunc
+	// Listener is extproc.Config's.
+	Listener func() uint16
+	Lookup   extproc.LookupFunc
 	// Evaluator decides requests; nil passes every request and reports the
 	// evaluator as unavailable.
 	Evaluator         plugin.Evaluator
@@ -175,6 +177,7 @@ func Run(ctx context.Context, c Config) error {
 		MaxNodeRequests:   c.MaxNodeRequests,
 		Providers:         c.Providers,
 		Conns:             c.Conns,
+		Listener:          c.Listener,
 		Lookup:            c.Lookup,
 		Faults:            c.Faults,
 		Remove:            c.Remove,
@@ -199,6 +202,9 @@ func Run(ctx context.Context, c Config) error {
 		s := stats(srv, c.Evaluator)
 		if c.CaptureWatch != nil {
 			s["captureConfig"] = c.CaptureWatch.Stats()
+		}
+		if r, ok := c.Conns.(conntable.RepinCounter); ok {
+			s["connTableRepins"] = r.Repins()
 		}
 		return s
 	})

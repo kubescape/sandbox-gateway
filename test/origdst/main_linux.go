@@ -40,8 +40,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("load %s: %v", *obj, err)
 	}
-	if m := spec.Maps["conns"]; m.KeySize != conntable.ConnKeySize || m.ValueSize != conntable.ConnValueSize {
-		log.Fatalf("conns is %d/%d bytes in the program, the processor reads %d/%d", m.KeySize, m.ValueSize, conntable.ConnKeySize, conntable.ConnValueSize)
+	if m := spec.Maps["conns"]; m.KeySize != conntable.ConnKeySizeV1 || m.ValueSize != conntable.ConnValueSize {
+		log.Fatalf("conns is %d/%d bytes in the program, the processor reads %d/%d", m.KeySize, m.ValueSize, conntable.ConnKeySizeV1, conntable.ConnValueSize)
 	}
 	if err := spec.Variables["listen_port"].Set(uint16(*port)); err != nil {
 		log.Fatalf("set the listener port: %v", err)
@@ -77,7 +77,7 @@ func main() {
 		s := src.As16()
 		// The upper half holds Linux's ephemeral range (32768-60999), where client ports come from; the map fits 16 clients.
 		for p := 32768; p < 65536; p++ {
-			key := make([]byte, conntable.ConnKeySize)
+			key := make([]byte, conntable.ConnKeySizeV1)
 			copy(key, s[:])
 			binary.NativeEndian.PutUint16(key[16:], uint16(p))
 			if err := coll.Maps["conns"].Put(key, value); err != nil {

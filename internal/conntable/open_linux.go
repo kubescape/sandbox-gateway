@@ -4,64 +4,53 @@ package conntable
 
 import (
 	"errors"
-	"fmt"
-	"path/filepath"
+	"log/slog"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
 
-type pinned struct{ conns, bindings *ebpf.Map }
-
 // Open opens the conns and bindings maps pinned under dir, read-only. It
 // fails if either is missing or does not have this package's layout, so a
-// processor never runs against tables it would misread.
+// processor never runs against tables it would misread. Lookups follow maps
+// node-agent pins again; they log through slog's default logger.
 func Open(dir string) (Table, error) {
-	conns, err := openMap(filepath.Join(dir, "conns"), ConnKeySize, ConnValueSize)
-	if err != nil {
-		return nil, err
-	}
-	bindings, err := openMap(filepath.Join(dir, "bindings"), BindingKeySize, BindingValueSize)
-	if err != nil {
-		_ = conns.Close()
-		return nil, err
-	}
-	return &pinned{conns: conns, bindings: bindings}, nil
+	return openPinned(dir, loadEBPF, time.Now, slog.Default())
 }
 
-func openMap(path string, keySize, valueSize uint32) (*ebpf.Map, error) {
+type ebpfMap struct{ m *ebpf.Map }
+
+func loadEBPF(path string) (mapHandle, error) {
 	m, err := ebpf.LoadPinnedMap(path, &ebpf.LoadPinOptions{ReadOnly: true})
 	if err != nil {
-		return nil, fmt.Errorf("conntable: open %s: %w", path, err)
+		return nil, err
 	}
-	if m.KeySize() != keySize || m.ValueSize() != valueSize {
-		_ = m.Close()
-		return nil, fmt.Errorf("conntable: %s has key %d and value %d bytes, want %d and %d",
-			path, m.KeySize(), m.ValueSize(), keySize, valueSize)
-	}
-	return m, nil
+	return ebpfMap{m}, nil
 }
 
-func (p *pinned) Conn(k Key) (Conn, bool, error) {
-	key := k.bytes()
-	val := make([]byte, ConnValueSize)
-	if err := p.conns.Lookup(key[:], &val); err != nil {
-		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return Conn{}, false, nil
-		}
-		return Conn{}, false, fmt.Errorf("conntable: conns lookup: %w", err)
+func (e ebpfMap) KeySize() uint32   { return e.m.KeySize() }
+func (e ebpfMap) ValueSize() uint32 { return e.m.ValueSize() }
+func (e ebpfMap) Close() error      { return e.m.Close() }
+
+func (e ebpfMap) ID() (uint64, error) {
+	info, err := e.m.Info()
+	if err != nil {
+		return 0, err
 	}
-	c, err := decodeConn(val)
-	return c, err == nil, err
+	id, ok := info.ID()
+	if !ok {
+		return 0, errors.New("the kernel does not report map ids")
+	}
+	return uint64(id), nil
 }
 
-func (p *pinned) Binding(cgroupID uint64) (Binding, bool, error) {
-	val := make([]byte, BindingValueSize)
-	if err := p.bindings.Lookup(cgroupID, &val); err != nil {
+func (e ebpfMap) Lookup(key []byte) ([]byte, bool, error) {
+	val := make([]byte, e.m.ValueSize())
+	if err := e.m.Lookup(key, &val); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return Binding{}, false, nil
+			return nil, false, nil
 		}
-		return Binding{}, false, fmt.Errorf("conntable: bindings lookup: %w", err)
+		return nil, false, err
 	}
-	b, err := decodeBinding(val)
-	return b, err == nil, err
+	return val, true, nil
 }
