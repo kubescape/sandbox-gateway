@@ -28,16 +28,18 @@ const (
 )
 
 // Key identifies a connection by the pod socket's own address and port. Seen
-// from Envoy that is the downstream remote address (source.address). Envoy's
-// downstream local address is the listener, the same for every connection,
-// and is never the key.
+// from Envoy that is the downstream remote address (source.address). Listener
+// is the gateway listener port the pod connected to; it is part of the key only
+// in the 20-byte layout, where a pod can reach two listeners during a handoff.
 type Key struct {
-	Addr netip.Addr
-	Port uint16
+	Addr     netip.Addr
+	Port     uint16
+	Listener uint16
 }
 
 // ParseKey reads Envoy's source.address ("ip:port" or "[ip]:port"). An IPv4
 // address written in its IPv6-mapped form gives the same key as the plain one.
+// The caller sets Listener.
 func ParseKey(sourceAddress string) (Key, error) {
 	ap, err := netip.ParseAddrPort(sourceAddress)
 	if err != nil {
@@ -49,7 +51,9 @@ func ParseKey(sourceAddress string) (Key, error) {
 	return Key{Addr: ap.Addr().Unmap(), Port: ap.Port()}, nil
 }
 
-func (k Key) String() string { return netip.AddrPortFrom(k.Addr, k.Port).String() }
+func (k Key) String() string {
+	return fmt.Sprintf("%s listener %d", netip.AddrPortFrom(k.Addr, k.Port), k.Listener)
+}
 
 // Conn is what the kernel recorded for one redirected connection.
 type Conn struct {

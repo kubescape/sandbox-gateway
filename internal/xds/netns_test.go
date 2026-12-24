@@ -3,6 +3,7 @@ package xds
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -20,7 +21,7 @@ import (
 func netnsConfigs() map[string]Config {
 	return map[string]Config{
 		"stock":        {NetnsUpstream: true},
-		"module":       {NetnsUpstream: true, ListenerFilter: ListenerFilterModule},
+		"module":       {NetnsUpstream: true, ListenerFilter: ListenerFilterModule, Port: 28443},
 		"module+nosni": {NetnsUpstream: true, ListenerFilter: ListenerFilterModule, NoSNI: true},
 	}
 }
@@ -103,7 +104,7 @@ func TestEveryChainOpensItsUpstreamInThePodsNamespace(t *testing.T) {
 				Key:        &setfilterstatecommonv3.FilterStateValue_ObjectKey{ObjectKey: "envoy.network.upstream_bind_override.network_namespace"},
 				FactoryKey: "envoy.hashable_string",
 				Value: &setfilterstatecommonv3.FilterStateValue_FormatString{FormatString: mustFormat(
-					"/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS%")},
+					fmt.Sprintf("/run/kubescape-sandbox/netns/%%DOWNSTREAM_REMOTE_ADDRESS%% %d", c.withDefaults().Port))},
 				SharedWithUpstream: setfilterstatecommonv3.FilterStateValue_ONCE,
 			}}}
 			if !proto.Equal(cfg, want) {

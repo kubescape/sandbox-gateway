@@ -2,9 +2,9 @@
 // shim's protocol from a file of connections instead of node-agent's conns map.
 //
 // Each line of -conns is "<pod ip:port> <destination ip:port>"; port 0 matches any pod port.
-// A request "socket <pod ip:port>" for a listed connection gets a socket made in the namespace
-// <-links>/<pod ip>, already connecting to the destination, passed with SCM_RIGHTS; anything
-// else gets "err <errno>". "check" gets "ok". Only peers with uid -peer-uid are served.
+// A request "socket <pod ip:port>[ <listener port>]" for a listed connection, on -listener if it names one,
+// gets a socket made in the namespace <-links>/<pod ip>, already connecting to the destination, passed
+// with SCM_RIGHTS; anything else gets "err <errno>". "check" gets "ok". Only peers with uid -peer-uid are served.
 package main
 
 import (
@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ func main() {
 	conns := flag.String("conns", "/etc/netns/conns", "the connections, one per line")
 	links := flag.String("links", "/run/kubescape-sandbox/netns", "a link per pod address to its network namespace")
 	peerUID := flag.Int("peer-uid", 101, "the only uid served")
+	flag.IntVar(&listenerPort, "listener", 18443, "the gateway listener port a request may name")
 	gid := flag.Int("gid", 101, "group of the socket")
 	flag.Parse()
 
@@ -52,6 +54,8 @@ func main() {
 		go serve(c, *conns, *links, *peerUID)
 	}
 }
+
+var listenerPort int
 
 func serve(c *net.UnixConn, connsFile, links string, peerUID int) {
 	defer func() { _ = c.Close() }()
@@ -94,9 +98,13 @@ func answer(c *net.UnixConn, req, connsFile, links string, peerUID int) (int, ne
 		return -1, netip.AddrPort{}, nil
 	}
 	key, ok := strings.CutPrefix(req, "socket ")
+	key, listener, hasListener := strings.Cut(key, " ")
 	src, err := netip.ParseAddrPort(key)
 	if !ok || err != nil {
 		return -1, netip.AddrPort{}, unix.EINVAL
+	}
+	if hasListener && listener != strconv.Itoa(listenerPort) {
+		return -1, netip.AddrPort{}, unix.EPERM
 	}
 	dst, ok := lookup(connsFile, src)
 	if !ok {

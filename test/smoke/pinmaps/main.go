@@ -29,7 +29,7 @@ func main() {
 		name       string
 		key, value uint32
 	}{
-		{"conns", conntable.ConnKeySize, conntable.ConnValueSize},
+		{"conns", conntable.ConnKeySizeV1, conntable.ConnValueSize},
 		{"bindings", conntable.BindingKeySize, conntable.BindingValueSize},
 	} {
 		path := filepath.Join(*dir, m.name)
