@@ -4,8 +4,7 @@
 // Each line of -conns is "<pod ip:port> <destination ip:port>"; port 0 matches any pod port.
 // A request "socket <pod ip:port>[ <listener port>]" for a listed connection, on -listener if it names one,
 // gets a socket made in the namespace <-links>/<pod ip>, already connecting to the destination, passed
-// with SCM_RIGHTS; anything else gets "err <errno>". With -no-listener a listener port gets EINVAL, as
-// node-agent's connector before it took one. "check" gets "ok". Only peers with uid -peer-uid are served.
+// with SCM_RIGHTS; anything else gets "err <errno>". "check" gets "ok". Only peers with uid -peer-uid are served.
 package main
 
 import (
@@ -32,7 +31,6 @@ func main() {
 	links := flag.String("links", "/run/kubescape-sandbox/netns", "a link per pod address to its network namespace")
 	peerUID := flag.Int("peer-uid", 101, "the only uid served")
 	flag.IntVar(&listenerPort, "listener", 18443, "the gateway listener port a request may name")
-	flag.BoolVar(&noListener, "no-listener", false, "refuse a request that names a listener port with EINVAL")
 	gid := flag.Int("gid", 101, "group of the socket")
 	flag.Parse()
 
@@ -57,10 +55,7 @@ func main() {
 	}
 }
 
-var (
-	listenerPort int
-	noListener   bool
-)
+var listenerPort int
 
 func serve(c *net.UnixConn, connsFile, links string, peerUID int) {
 	defer func() { _ = c.Close() }()
@@ -105,7 +100,7 @@ func answer(c *net.UnixConn, req, connsFile, links string, peerUID int) (int, ne
 	key, ok := strings.CutPrefix(req, "socket ")
 	key, listener, hasListener := strings.Cut(key, " ")
 	src, err := netip.ParseAddrPort(key)
-	if !ok || err != nil || (hasListener && noListener) {
+	if !ok || err != nil {
 		return -1, netip.AddrPort{}, unix.EINVAL
 	}
 	if hasListener && listener != strconv.Itoa(listenerPort) {

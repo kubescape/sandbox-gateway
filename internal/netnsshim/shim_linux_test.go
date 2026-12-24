@@ -138,7 +138,7 @@ func (c *connector) serve(conn *net.UnixConn) {
 			_, _ = conn.Write([]byte("err 1\n"))
 			return
 		case addr == "10.0.0.2:4022":
-			_, _ = conn.Write([]byte("err 22\n")) // a connector that takes no listener port
+			_, _ = conn.Write([]byte("err 22\n")) // a request not understood
 			return
 		}
 		key = addr
@@ -167,8 +167,6 @@ func (c *connector) serve(conn *net.UnixConn) {
 		reply("ok "+c.dst4+"\n", "") // no fd
 	case "10.0.0.2:4003":
 		reply("ok "+c.dst6+"\n", c.dst4) // claims IPv6, hands IPv4
-	case "10.0.0.2:4022":
-		reply("ok "+c.dst4+"\n", c.dst4)
 	case "10.0.0.2:4004":
 		time.Sleep(4 * time.Second) // never answers in time
 	default:
@@ -246,7 +244,7 @@ func TestShim(t *testing.T) {
 			t.Errorf("got  %s\nwant %s", got, want)
 		}
 	})
-	t.Run("the listener port goes to the connector, and without it only after an EINVAL", func(t *testing.T) {
+	t.Run("the listener port goes to the connector, and a refusal is never asked again", func(t *testing.T) {
 		ok := "own_real=1 open=1 setns=0 socket=1 dead=0 cloexec=1 bind=0 leave=0 connect=" + e(unix.EINPROGRESS) + " connected=0 echo=peer"
 		for _, tc := range []struct {
 			name, key, want string
@@ -254,8 +252,8 @@ func TestShim(t *testing.T) {
 		}{
 			{"taken", "10.0.0.2:4001 18443", ok, []string{"socket 10.0.0.2:4001 18443\n"}},
 			{"IPv6, taken", "[fd00::2]:4001 18443", ok, []string{"socket [fd00::2]:4001 18443\n"}},
-			{"refused with EINVAL: asked again without it", "10.0.0.2:4022 18443", ok,
-				[]string{"socket 10.0.0.2:4022 18443\n", "socket 10.0.0.2:4022\n"}},
+			{"refused with EINVAL: not asked again without it", "10.0.0.2:4022 18443", "own_real=1 open=1 setns=" + e(unix.EINVAL),
+				[]string{"socket 10.0.0.2:4022 18443\n"}},
 			{"refused with another errno: not asked again", "10.0.0.2:4013 18443", "own_real=1 open=1 setns=" + e(unix.EACCES),
 				[]string{"socket 10.0.0.2:4013 18443\n"}},
 			{"another listener port: refused, not asked again", "10.0.0.2:4001 18444", "own_real=1 open=1 setns=" + e(unix.EPERM),

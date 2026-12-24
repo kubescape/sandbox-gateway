@@ -381,13 +381,6 @@ if [ "${NETNS:-}" = 1 ]; then
     done
     fail "no connection through the connector"
   }
-  echo "--- a connector that takes no listener port (node-agent before it did): asked again without it"
-  connector -no-listener
-  serves
-  ns a -proto l4 -addr 10.99.1.1:18443 -n 20 -c 5 -want 10.99.1.2
-  "${COMPOSE[@]}" exec -T envoy-netns cat /tmp/connector.log >generated/netns-connector-old.log
-  grep -Eq '"socket 10\.99\.1\.2:[0-9]+ 18443": invalid argument' generated/netns-connector-old.log || fail "no refused listener: $(tail -5 generated/netns-connector-old.log)"
-  grep -Eq '"socket 10\.99\.1\.2:[0-9]+": ok ' generated/netns-connector-old.log || fail "not asked again without the listener"
   echo "--- negative control: a connector on another listener port refuses every connection"
   connector -listener 18999
   ns a -proto l4 -addr 10.99.1.1:18443 -n 10 -c 5 -expect fail

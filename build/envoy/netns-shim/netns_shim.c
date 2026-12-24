@@ -223,8 +223,8 @@ static int is_wildcard(const struct sockaddr *sa, socklen_t len)
 	return 0;
 }
 
-// ask_once sends "socket <k's first n_key bytes>" to the connector and returns a socket fd and its destination, or -errno.
-static int ask_once(const char *k, int n_key, struct dst *d)
+// ask sends "socket <key>" (the pod's ip:port and the listener port) to the connector and returns a socket fd and its destination, or -errno.
+static int ask(const char *k, struct dst *d)
 {
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
 	struct timeval tv = { .tv_sec = 2 };
@@ -240,7 +240,7 @@ static int ask_once(const char *k, int n_key, struct dst *d)
 		return -errno;
 	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	int n = snprintf(line, sizeof(line), "socket %.*s\n", n_key, k);
+	int n = snprintf(line, sizeof(line), "socket %s\n", k);
 	if (real_connect(s, (struct sockaddr *)&a, sizeof(a)) < 0 || send(s, line, n, MSG_NOSIGNAL) != n)
 		goto fail;
 	while (got < sizeof(reply) - 1 && !memchr(reply, '\n', got)) {
@@ -296,17 +296,6 @@ fail:
 	if (fd >= 0)
 		close(fd);
 	return -e;
-}
-
-// ask sends the key; a connector that refuses its listener port with EINVAL (node-agent before it took one) is asked without.
-static int ask(const char *k, struct dst *d)
-{
-	const char *sp = strchr(k, ' ');
-	int fd = ask_once(k, strlen(k), d);
-
-	if (fd == -EINVAL && sp)
-		fd = ask_once(k, sp - k, d);
-	return fd;
 }
 
 static int intercept_open(const char *path)
