@@ -75,7 +75,7 @@ func main() {
 	noSNICache := flag.Duration("nosni-cache", 10*time.Second, "how long the sniff filter uses a confirmed no-SNI chain before asking again")
 	tlsCluster := flag.String("tls-cluster", "", "bootstrap cluster decrypted TLS requests go to (default orig_dst_tls, or orig_dst_tls_netns with -netns-upstream); test stacks point it at a mock")
 	netnsUpstream := flag.Bool("netns-upstream", false, "open every upstream connection in the source pod's network namespace, through node-agent's connector and the Envoy image's netns shim (SANDBOX_GATEWAY_NETNS_UPSTREAM=true); a connection the connector refuses gets no upstream")
-	netnsLinkDir := flag.String("netns-link-dir", xds.DefaultNetnsLinkDir, "with -netns-upstream: the virtual directory the filter state names (<dir>/<pod ip:port>), the shim's NETNS_SHIM_PREFIX; never opened")
+	netnsLinkDir := flag.String("netns-link-dir", xds.DefaultNetnsLinkDir, "with -netns-upstream: the virtual directory the filter state names (<dir>/<pod ip:port> <listener port>), the shim's NETNS_SHIM_PREFIX; never opened")
 	issuerURL := flag.String("issuer-url", "", "base URL of the operator's intermediate signing endpoint, e.g. https://operator.kubescape.svc:8446")
 	issuerToken := flag.String("issuer-token", "/var/run/secrets/sandbox-gateway/token", "projected service-account token sent to the issuer; read on every request")
 	trustBundle := flag.String("trust-bundle", "/etc/sandbox-gateway/trust/ca.crt", "PEM roots the issuer and its answers are checked against (the trust ConfigMap's ca.crt)")
