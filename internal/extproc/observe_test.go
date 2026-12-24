@@ -2,6 +2,8 @@ package extproc
 
 import (
 	"context"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -202,5 +204,75 @@ func TestFlushJoinsEmitsWaitingRecords(t *testing.T) {
 	h.srv.FlushJoins()
 	if r := h.waitRecords(t, 1)[0]; r.TransactionID != "ws-5" || r.ObservabilityMode {
 		t.Fatalf("record %+v", r)
+	}
+}
+
+// Shutdown waits for a timer emit already off the map, so the outputs never close under it.
+func TestFlushJoinsWaitsForTimerEmit(t *testing.T) {
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	j := newJoins(func(Record) { close(started); <-release; close(done) })
+	j.wait = time.Millisecond
+	j.expect("id")
+	j.mainDone("id", Record{})
+	<-started
+	returned := make(chan struct{})
+	go func() { (&Server{joins: j}).FlushJoins(); close(returned) }()
+	select {
+	case <-returned:
+		t.Fatal("FlushJoins returned while a timer emit was still writing")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	<-done
+	<-returned
+}
+
+// Every record goes out exactly once and none after FlushJoins returns, with timers firing during the flush.
+func TestFlushJoinsRacesTimers(t *testing.T) {
+	const n = 50
+	var mu sync.Mutex
+	closed := false
+	seen := map[string]int{}
+	j := newJoins(func(r Record) {
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			t.Errorf("record %s written after the outputs closed", r.TransactionID)
+		}
+		seen[r.TransactionID]++
+	})
+	j.wait = time.Millisecond
+	for i := range n {
+		id := strconv.Itoa(i)
+		j.expect(id)
+		j.mainDone(id, Record{TransactionID: id})
+	}
+	time.Sleep(5 * time.Millisecond)
+	(&Server{joins: j}).FlushJoins()
+	mu.Lock()
+	closed = true
+	got := len(seen)
+	for id, c := range seen {
+		if c != 1 {
+			t.Errorf("record %s emitted %d times", id, c)
+		}
+	}
+	mu.Unlock()
+	if got != n {
+		t.Fatalf("%d of %d records emitted", got, n)
+	}
+}
+
+// After the flush, a late main stream emits at once rather than starting a timer.
+func TestNoJoinAfterFlush(t *testing.T) {
+	var got []Record
+	j := newJoins(func(r Record) { got = append(got, r) })
+	j.wait = time.Hour
+	(&Server{joins: j}).FlushJoins()
+	j.expect("late")
+	j.mainDone("late", Record{TransactionID: "late"})
+	if len(got) != 1 || len(j.m) != 0 {
+		t.Fatalf("%d records, %d joins pending", len(got), len(j.m))
 	}
 }

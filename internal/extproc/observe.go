@@ -32,10 +32,12 @@ type join struct {
 
 // joins holds each observed upgrade's record until both its streams end, keyed by transaction id.
 type joins struct {
-	mu   sync.Mutex
-	m    map[string]*join
-	wait time.Duration
-	emit func(Record)
+	mu       sync.Mutex
+	m        map[string]*join
+	wait     time.Duration
+	emit     func(Record)
+	closed   bool           // set by FlushJoins: no new joins, records go out at once
+	inflight sync.WaitGroup // timer emits taken off the map but not yet written
 }
 
 func newJoins(emit func(Record)) *joins {
@@ -52,14 +54,17 @@ func observed(stream extprocv3.ExternalProcessor_ProcessServer) bool {
 func (j *joins) expect(id string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.m[id] = &join{}
+	if !j.closed {
+		j.m[id] = &join{}
+	}
 }
 
 // mainDone takes the main stream's record; it goes out now if the observer is done, else when it is or after wait.
 func (j *joins) mainDone(id string, rec Record) {
 	j.mu.Lock()
 	e := j.m[id]
-	if e == nil {
+	if e == nil || (j.closed && e.obs == nil) {
+		delete(j.m, id)
 		j.mu.Unlock()
 		j.emit(rec)
 		return
@@ -102,14 +107,17 @@ func (j *joins) flush(id string, e *join) {
 		return
 	}
 	delete(j.m, id)
+	j.inflight.Add(1)
 	j.mu.Unlock()
+	defer j.inflight.Done()
 	j.emit(*e.rec)
 }
 
-// FlushJoins emits every record still waiting for its observer, without the counts; call it once the gRPC server has stopped.
+// FlushJoins emits every record still waiting for its observer, without the counts, and waits for timer emits in flight; call it once the gRPC server has stopped.
 func (s *Server) FlushJoins() {
 	j := s.joins
 	j.mu.Lock()
+	j.closed = true
 	var recs []Record
 	for id, e := range j.m {
 		if e.rec == nil {
@@ -123,6 +131,7 @@ func (s *Server) FlushJoins() {
 	for _, r := range recs {
 		j.emit(r)
 	}
+	j.inflight.Wait()
 }
 
 // merge puts the observer's counts on the main stream's record.
