@@ -19,7 +19,8 @@ import (
 
 	filterstateoverridev3 "github.com/envoyproxy/go-control-plane/envoy/extensions/local_address_selectors/filter_state_override/v3"
 	fixedheapv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/fixed_heap/v3"
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
+	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+	httpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 )
 
 func loadBootstrap(t *testing.T) *bootstrapv3.Bootstrap {
@@ -118,7 +119,7 @@ func TestTheBootstrapHasTheClustersTheChainsName(t *testing.T) {
 	}
 	for _, netns := range []bool{false, true} {
 		c := Config{NetnsUpstream: netns}.withDefaults()
-		for _, want := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.NoSNICluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster, "xds"} {
+		for _, want := range []string{c.ExtProcCluster, c.TLSCluster, upgradeCluster(c.TLSCluster), c.PlainCluster, c.NoSNICluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster, "xds"} {
 			if !have[want] {
 				t.Errorf("netns %v: the bootstrap has no cluster %q", netns, want)
 			}
@@ -139,7 +140,7 @@ func bootstrapCluster(t *testing.T, b *bootstrapv3.Bootstrap, name string) *clus
 
 func TestTheNetnsClustersConnectFromThePodsNamespace(t *testing.T) {
 	b := loadBootstrap(t)
-	for node, netns := range map[string]string{OrigDstCluster: OrigDstNetnsCluster, OrigDstTLSCluster: OrigDstTLSNetnsCluster} {
+	for node, netns := range map[string]string{OrigDstCluster: OrigDstNetnsCluster, OrigDstTLSCluster: OrigDstTLSNetnsCluster, OrigDstTLSH1Cluster: OrigDstTLSNetnsH1Cluster} {
 		c := bootstrapCluster(t, b, netns)
 		bind := c.GetUpstreamBindConfig()
 		if bind.GetSourceAddress().GetAddress() != "0.0.0.0" || bind.GetSourceAddress().GetPortValue() != 0 {
@@ -175,10 +176,75 @@ func TestTheNetnsClustersConnectFromThePodsNamespace(t *testing.T) {
 // upstream connection reused after that fails the request with 503 UC.
 func TestTheUpstreamClustersKeepIdleConnectionsAlive(t *testing.T) {
 	b := loadBootstrap(t)
-	for _, name := range []string{OrigDstCluster, OrigDstTLSCluster, OrigDstNetnsCluster, OrigDstTLSNetnsCluster} {
+	for _, name := range []string{OrigDstCluster, OrigDstTLSCluster, OrigDstNetnsCluster, OrigDstTLSNetnsCluster, OrigDstTLSH1Cluster, OrigDstTLSNetnsH1Cluster} {
 		ka := bootstrapCluster(t, b, name).GetUpstreamConnectionOptions().GetTcpKeepalive()
 		if ka.GetKeepaliveTime().GetValue() != 10 || ka.GetKeepaliveInterval().GetValue() != 5 || ka.GetKeepaliveProbes().GetValue() != 2 {
 			t.Errorf("%s: tcp_keepalive = %v", name, ka)
+		}
+	}
+}
+
+func protocolOptions(t *testing.T, c *clusterv3.Cluster) *httpv3.HttpProtocolOptions {
+	t.Helper()
+	o := &httpv3.HttpProtocolOptions{}
+	a := c.GetTypedExtensionProtocolOptions()["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+	if a == nil || a.UnmarshalTo(o) != nil {
+		t.Fatalf("%s: no HttpProtocolOptions", c.GetName())
+	}
+	return o
+}
+
+// gRPC over h2c needs HTTP/2 upstream, or its trailers are dropped; HTTP/1 requests stay HTTP/1.
+func TestThePlainClustersKeepTheDownstreamsProtocol(t *testing.T) {
+	b := loadBootstrap(t)
+	for _, name := range []string{OrigDstCluster, OrigDstNetnsCluster} {
+		d := protocolOptions(t, bootstrapCluster(t, b, name)).GetUseDownstreamProtocolConfig()
+		if d.GetHttpProtocolOptions() == nil || d.GetHttp2ProtocolOptions() == nil {
+			t.Errorf("%s: want use_downstream_protocol_config with HTTP/1 and HTTP/2, got %v", name, d)
+		}
+	}
+}
+
+// An upgrade over h2 needs extended CONNECT, which most servers lack: the h1 clusters offer only HTTP/1.1.
+func TestTheH1ClustersAreTheTLSClustersOverHTTP1(t *testing.T) {
+	b := loadBootstrap(t)
+	for tls, h1 := range map[string]string{OrigDstTLSCluster: OrigDstTLSH1Cluster, OrigDstTLSNetnsCluster: OrigDstTLSNetnsH1Cluster} {
+		c := bootstrapCluster(t, b, h1)
+		o := protocolOptions(t, c)
+		if o.GetExplicitHttpConfig().GetHttpProtocolOptions() == nil || !o.GetUpstreamHttpProtocolOptions().GetAutoSni() || !o.GetUpstreamHttpProtocolOptions().GetAutoSanValidation() {
+			t.Errorf("%s: protocol options %v", h1, o)
+		}
+		ctx := &tlsv3.UpstreamTlsContext{}
+		if err := c.GetTransportSocket().GetTypedConfig().UnmarshalTo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if alpn := ctx.GetCommonTlsContext().GetAlpnProtocols(); !slices.Equal(alpn, []string{"http/1.1"}) {
+			t.Errorf("%s: ALPN %v", h1, alpn)
+		}
+		// Otherwise the TLS cluster: same certificate check, keepalive and namespace settings.
+		same, want := proto.Clone(c).(*clusterv3.Cluster), proto.Clone(bootstrapCluster(t, b, tls)).(*clusterv3.Cluster)
+		same.Name, same.TypedExtensionProtocolOptions, want.TypedExtensionProtocolOptions = tls, nil, nil
+		ctx.CommonTlsContext.AlpnProtocols = []string{"h2", "http/1.1"}
+		if err := same.GetTransportSocket().GetTypedConfig().MarshalFrom(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !proto.Equal(same, want) {
+			t.Errorf("%s differs from %s in more than the protocol", h1, tls)
+		}
+	}
+}
+
+// Over TLS 1.2 BoringSSL refuses a server key on a curve the client did not offer (BAD_ECC_CERT).
+func TestTheTLSClustersOfferP384(t *testing.T) {
+	b := loadBootstrap(t)
+	for _, name := range []string{OrigDstTLSCluster, OrigDstTLSNetnsCluster, OrigDstTLSH1Cluster, OrigDstTLSNetnsH1Cluster} {
+		ctx := &tlsv3.UpstreamTlsContext{}
+		if err := bootstrapCluster(t, b, name).GetTransportSocket().GetTypedConfig().UnmarshalTo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Envoy's default list, then P-384.
+		if curves := ctx.GetCommonTlsContext().GetTlsParams().GetEcdhCurves(); !slices.Equal(curves, []string{"X25519MLKEM768", "X25519", "P-256", "P-384"}) {
+			t.Errorf("%s: ecdh_curves %v", name, curves)
 		}
 	}
 }

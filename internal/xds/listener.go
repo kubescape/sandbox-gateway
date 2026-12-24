@@ -148,7 +148,21 @@ const (
 	OrigDstTLSCluster      = "orig_dst_tls"
 	OrigDstNetnsCluster    = "orig_dst_netns"
 	OrigDstTLSNetnsCluster = "orig_dst_tls_netns"
+	// HTTP/1.1-only twins of the TLS clusters, for upgrade requests.
+	OrigDstTLSH1Cluster      = "orig_dst_tls_h1"
+	OrigDstTLSNetnsH1Cluster = "orig_dst_tls_netns_h1"
 )
+
+// upgradeCluster is where a chain sends upgrade requests: the HTTP/1.1 twin of a bootstrap TLS cluster, else the chain's own.
+func upgradeCluster(cluster string) string {
+	switch cluster {
+	case OrigDstTLSCluster:
+		return OrigDstTLSH1Cluster
+	case OrigDstTLSNetnsCluster:
+		return OrigDstTLSNetnsH1Cluster
+	}
+	return cluster
+}
 
 // The filter state the bootstrap's netns clusters read their network namespace from.
 const (
@@ -456,14 +470,14 @@ func (c Config) checkClusters() error {
 	if !c.NetnsUpstream {
 		// Without the namespace filter state, a netns cluster would quietly connect from the node's namespace.
 		for _, cl := range []string{c.ExtProcCluster, c.TLSCluster, c.PlainCluster, c.NoSNICluster, c.ProcessorHealthCluster, c.NodeControllerCluster, c.AccessLogCluster} {
-			if cl == OrigDstNetnsCluster || cl == OrigDstTLSNetnsCluster {
+			if cl == OrigDstNetnsCluster || cl == OrigDstTLSNetnsCluster || cl == OrigDstTLSNetnsH1Cluster {
 				return fmt.Errorf("xds: cluster %q needs netns upstream on", cl)
 			}
 		}
 		return nil
 	}
 	for _, cl := range []string{c.TLSCluster, c.PlainCluster, c.NoSNICluster} {
-		if cl == OrigDstCluster || cl == OrigDstTLSCluster {
+		if cl == OrigDstCluster || cl == OrigDstTLSCluster || cl == OrigDstTLSH1Cluster {
 			return fmt.Errorf("xds: cluster %q connects from the node's network namespace, not the pod's", cl)
 		}
 	}
