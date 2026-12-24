@@ -84,6 +84,24 @@
         metadata_options:
           forwarding_namespaces: { untyped: [kubescape.sandbox.attribution] }
           receiving_namespaces: { untyped: [kubescape.sandbox.audit] }
+    # Copies an upgraded stream's frames to the processor for its counts; on only where a route turns it on, and never waited on.
+    - name: sandbox.ext_proc_observer
+      disabled: true
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+        grpc_service: { envoy_grpc: { cluster_name: {{.ExtProcCluster}} } }
+        observability_mode: true
+        # The stream outlives the HTTP stream by this much, so the last frames still arrive (extproc.ObserverCloseTimeout).
+        deferred_close_timeout: 2s
+        # It only watches, so it must never fail a request.
+        failure_mode_allow: true
+        processing_mode:
+          request_header_mode: SEND
+          response_header_mode: SKIP
+          request_body_mode: STREAMED
+          response_body_mode: STREAMED
+          request_trailer_mode: SKIP
+          response_trailer_mode: SKIP
     - name: envoy.filters.http.router
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

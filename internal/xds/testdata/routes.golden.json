@@ -23,6 +23,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -85,6 +108,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -157,6 +203,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -215,6 +284,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -269,6 +361,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -322,6 +437,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -386,6 +524,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -526,6 +687,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -584,6 +768,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -638,6 +845,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -691,6 +921,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -755,6 +1008,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -829,6 +1105,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -900,6 +1199,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -965,6 +1287,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -1099,6 +1444,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -1157,6 +1525,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -1211,6 +1602,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -1264,6 +1678,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -1328,6 +1765,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -1402,6 +1862,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -1473,6 +1956,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -1538,6 +2044,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -1672,6 +2201,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -1730,6 +2282,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -1784,6 +2359,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -1837,6 +2435,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -1901,6 +2522,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -1969,6 +2613,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -2031,6 +2698,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -2157,6 +2847,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -2228,6 +2941,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -2286,6 +3022,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -2340,6 +3099,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -2393,6 +3175,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -2457,6 +3262,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -2525,6 +3353,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -2659,6 +3510,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -2717,6 +3591,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -2771,6 +3668,29 @@
               "timeout": "0s",
               "idleTimeout": "300s"
             },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
+            },
             "requestHeadersToAdd": [
               {
                 "header": {
@@ -2824,6 +3744,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -2888,6 +3831,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -2956,6 +3922,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {
@@ -3101,6 +4090,29 @@
               "cluster": "orig_dst_tls_h1",
               "timeout": "0s",
               "idleTimeout": "300s"
+            },
+            "typedPerFilterConfig": {
+              "envoy.filters.http.ext_proc": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SEND",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SEND"
+                  },
+                  "grpcInitialMetadata": [
+                    {
+                      "key": "x-sandbox-observed",
+                      "value": "true"
+                    }
+                  ]
+                }
+              },
+              "sandbox.ext_proc_observer": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute",
+                "overrides": {}
+              }
             },
             "requestHeadersToAdd": [
               {

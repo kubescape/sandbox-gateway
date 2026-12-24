@@ -251,7 +251,7 @@ type Record struct {
 	WatchdogFired     bool       `json:"watchdog_fired,omitempty"`
 	WebSocket         *WSStats   `json:"websocket,omitempty"`
 	MCP               *MCPRecord `json:"mcp,omitempty"`
-	ObservabilityMode bool       `json:"observability_mode,omitempty"`
+	ObservabilityMode bool       `json:"observability_mode,omitempty"` // the frame counts came from the observer stream
 	// HeadersOnly: the route sends no body, so the request is decided at its headers.
 	HeadersOnly bool   `json:"headers_only,omitempty"`
 	Ended       string `json:"ended"` // eos | trailers | headers_only | stream_closed | stream_error | watchdog | edit_error | denied | rejected | shed
@@ -298,6 +298,7 @@ type Server struct {
 	lastNodeShed atomic.Int64 // unix nanos of the last request shed at the node limit
 	Active       atomic.Int64
 	Total        atomic.Int64
+	joins        *joins
 }
 
 // DegradedDecisions is the number of transactions so far whose decision was
@@ -326,7 +327,7 @@ func New(cfg Config) *Server {
 	hosts := newHostCache(cfg.Resolve, nil)
 	hosts.noSNINamedHost = cfg.NoSNINamedHost
 	return &Server{cfg: cfg, calls: newCalls(cfg.MaxEvaluatorCalls), hosts: hosts,
-		limits: newLimits(cfg.MaxPodRequests, cfg.MaxNodeRequests)}
+		limits: newLimits(cfg.MaxPodRequests, cfg.MaxNodeRequests), joins: newJoins(cfg.Emit)}
 }
 
 // budget bounds one evaluator call or one write of the body to it.
@@ -375,6 +376,8 @@ type txn struct {
 	mcp                mcpState
 	admitted           bool   // holds a slot in the limits until the transaction ends
 	admittedPod        uint32 // the binding that slot belongs to
+	observed           bool   // Envoy sends this upgrade's frames to an observer stream, not here
+	joined             bool   // the record waits in joins for the observer's counts
 
 	// Shared with the watchdog goroutine.
 	provider      atomic.Value // string: the provider Classify named
@@ -446,14 +449,18 @@ func (s *Server) streamError(t *txn, reason string) []byte {
 	return frame
 }
 
-// Process handles one HTTP transaction.
+// Process handles one HTTP transaction, or counts an upgrade's frames for one (observe).
 func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error {
+	first, firstErr := stream.Recv()
+	if firstErr == nil && first.GetObservabilityMode() {
+		return s.observe(stream, first)
+	}
 	s.Active.Add(1)
 	s.Total.Add(1)
 	defer s.Active.Add(-1)
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
-	t := &txn{ctx: ctx}
+	t := &txn{ctx: ctx, observed: observed(stream)}
 	defer t.mcp.finish() // stops a body decoder still running
 	defer func() {
 		if t.admitted {
@@ -500,11 +507,19 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			// The stream's context ends when the handler returns; an exporter may queue past it.
 			s.cfg.Exporter.Export(context.WithoutCancel(ctx), tx)
 		}
+		if t.joined {
+			s.joins.mainDone(t.rec.TransactionID, t.rec)
+			return
+		}
 		s.cfg.Emit(t.rec)
 	}
 
 	for {
-		req, err := stream.Recv()
+		req, err := first, firstErr
+		if first == nil && firstErr == nil {
+			req, err = stream.Recv()
+		}
+		first, firstErr = nil, nil
 		if errors.Is(err, io.EOF) {
 			emit(t.closedHow())
 			return nil
@@ -512,9 +527,6 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 		if err != nil {
 			emit("stream_error")
 			return err
-		}
-		if req.GetObservabilityMode() {
-			t.rec.ObservabilityMode = true
 		}
 		_, isRespBody := req.Request.(*extprocv3.ProcessingRequest_ResponseBody)
 		if isRespBody {
@@ -529,6 +541,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 		if resp == nil {
 			continue
 		}
+		s.expectObserver(t, req, resp)
 		if err := t.send(stream, resp); err != nil {
 			emit("stream_error")
 			return err
@@ -537,6 +550,21 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			emit(t.rec.Ended)
 		}
 	}
+}
+
+// expectObserver registers a passed upgrade whose frames an observer stream will count, before Envoy can start that stream.
+func (s *Server) expectObserver(t *txn, req *extprocv3.ProcessingRequest, resp *extprocv3.ProcessingResponse) {
+	if _, headers := req.Request.(*extprocv3.ProcessingRequest_RequestHeaders); !headers || !t.observed || t.joined {
+		return
+	}
+	if _, refused := resp.Response.(*extprocv3.ProcessingResponse_ImmediateResponse); refused {
+		return
+	}
+	if t.rec.WebSocket == nil || t.rec.TransactionID == "" {
+		return
+	}
+	t.joined = true
+	s.joins.expect(t.rec.TransactionID)
 }
 
 // closedHow names a stream Envoy closed: on a headers-only route the processor cannot tell a finished response from an abort.

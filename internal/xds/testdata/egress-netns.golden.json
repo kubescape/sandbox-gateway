@@ -81,6 +81,29 @@
                 }
               },
               {
+                "name": "sandbox.ext_proc_observer",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
+                  "grpcService": {
+                    "envoyGrpc": {
+                      "clusterName": "ext_proc"
+                    }
+                  },
+                  "failureModeAllow": true,
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SKIP",
+                    "requestBodyMode": "STREAMED",
+                    "responseBodyMode": "STREAMED",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SKIP"
+                  },
+                  "observabilityMode": true,
+                  "deferredCloseTimeout": "2s"
+                },
+                "disabled": true
+              },
+              {
                 "name": "envoy.filters.http.router",
                 "typedConfig": {
                   "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
@@ -275,6 +298,29 @@
                     }
                   }
                 }
+              },
+              {
+                "name": "sandbox.ext_proc_observer",
+                "typedConfig": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
+                  "grpcService": {
+                    "envoyGrpc": {
+                      "clusterName": "ext_proc"
+                    }
+                  },
+                  "failureModeAllow": true,
+                  "processingMode": {
+                    "requestHeaderMode": "SEND",
+                    "responseHeaderMode": "SKIP",
+                    "requestBodyMode": "STREAMED",
+                    "responseBodyMode": "STREAMED",
+                    "requestTrailerMode": "SKIP",
+                    "responseTrailerMode": "SKIP"
+                  },
+                  "observabilityMode": true,
+                  "deferredCloseTimeout": "2s"
+                },
+                "disabled": true
               },
               {
                 "name": "envoy.filters.http.router",
