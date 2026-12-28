@@ -297,7 +297,7 @@ func main() {
 	// The certificate health path, reached through Envoy's health listener.
 	sock := &gatewaysock.Handler{Ready: egress.Check, Certs: func() gatewaysock.Certs {
 		state := authority.State()
-		c := gatewaysock.Certs{CanDecrypt: state.CanDecrypt, RootFingerprint: state.RootFingerprint, StartedAt: startedAt, PodUID: podUID}
+		c := gatewaysock.Certs{CanDecrypt: state.CanDecrypt, RootFingerprint: state.RootFingerprint, StartedAt: startedAt, PodUID: podUID, PolicyWithoutHTTP: true}
 		if !state.ValidUntil.IsZero() {
 			until := state.ValidUntil.UTC()
 			c.DecryptValidUntil = &until

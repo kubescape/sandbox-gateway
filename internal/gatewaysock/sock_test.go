@@ -43,6 +43,11 @@ func TestCerts(t *testing.T) {
 	if got, want := get(), `{"canDecrypt":true,"rootFingerprint":"ab12","startedAt":"2026-12-21T09:00:00Z","podUID":"pod-1"}`; got != want {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}
+	// node-agent binds a pod with only policies without an http section when this is set.
+	state = Certs{CanDecrypt: true, RootFingerprint: "ab12", PolicyWithoutHTTP: true}
+	if got, want := get(), `{"canDecrypt":true,"rootFingerprint":"ab12","policyWithoutHTTP":true}`; got != want {
+		t.Fatalf("body = %s\nwant   %s", got, want)
+	}
 	state = Certs{}
 	if got, want := get(), `{"canDecrypt":false,"rootFingerprint":""}`; got != want {
 		t.Fatalf("body = %s\nwant   %s", got, want)

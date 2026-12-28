@@ -691,7 +691,7 @@ grep -q '^200 ok' generated/health-envoy.txt
 health client /healthz/processor | tee generated/health-processor.txt
 grep -q '^200 .*"evaluator":"available"' generated/health-processor.txt
 health client /healthz/certs | tee generated/health-certs.txt
-grep -Eq '^200 \{"canDecrypt":true,"decryptValidUntil":"20[0-9T:.Z-]+","rootFingerprint":"[0-9a-f]{64}"\}' generated/health-certs.txt
+grep -Eq '^200 \{"canDecrypt":true,"decryptValidUntil":"20[0-9T:.Z-]+","rootFingerprint":"[0-9a-f]{64}","policyWithoutHTTP":true\}' generated/health-certs.txt
 health client /quitquitquit | tee generated/health-other.txt
 grep -q '^404' generated/health-other.txt
 

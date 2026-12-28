@@ -110,7 +110,7 @@ func TestAPodIsEnforcedByAnyEnforcePolicy(t *testing.T) {
 			nsPolicy("team", "m1", map[string]any{"app": "mixed"}, "audit", true),
 			nsPolicy("team", "m2", map[string]any{"app": "mixed"}, "enforce", true),
 			nsPolicy("team", "q1", map[string]any{"app": "quiet"}, "audit", true),
-			// Negative controls: enforce with no http section, and enforce turned off, apply to nothing.
+			// Negative controls: enforce with no http section audits, and enforce turned off applies to nothing.
 			nsPolicy("team", "q2", map[string]any{"app": "quiet"}, "enforce", false),
 			nsPolicy("team", "a2", map[string]any{"app": "audited"}, "off", true)))
 	got := map[string]bool{}
@@ -178,6 +178,23 @@ func TestHTTPSectionsOfPoliciesOnTheNode(t *testing.T) {
 	}
 }
 
+// A policy with no http section brings its pods to the listener, in audit mode and with no http section to route by,
+// so node-agent can redirect them for observation. A pod on the host network still never reaches the listener.
+func TestAPolicyWithoutHTTPBringsThePodInAudit(t *testing.T) {
+	on := map[string]any{"app": "a"}
+	host := pod("team", "host", "node-a", "10.0.0.9", on)
+	host.Object["spec"].(map[string]any)["hostNetwork"] = true
+	snap := build("node-a", us(pod("team", "a", "node-a", "10.0.0.1", on), host), us(namespace("team", nil)),
+		us(nsPolicy("team", "kernel-only", on, "enforce", false)))
+	want := []Pod{{Namespace: "team", Name: "a", Addrs: []netip.Addr{netip.MustParseAddr("10.0.0.1")}}}
+	if !reflect.DeepEqual(snap.Pods, want) {
+		t.Fatalf("pods = %+v, want %+v", snap.Pods, want)
+	}
+	if len(snap.HTTP) != 0 {
+		t.Fatalf("http sections = %+v, want none", snap.HTTP)
+	}
+}
+
 func TestWhatAppliesToNothing(t *testing.T) {
 	on := map[string]any{"app": "a"}
 	cases := []struct {
@@ -188,8 +205,6 @@ func TestWhatAppliesToNothing(t *testing.T) {
 	}{
 		{"mode off", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", nil)),
 			us(nsPolicy("team", "p", on, "off", true))},
-		{"no http section", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", nil)),
-			us(nsPolicy("team", "p", on, "enforce", false))},
 		{"policy in another namespace", us(pod("team", "a", "node-a", "10.0.0.1", on)), us(namespace("team", nil)),
 			us(nsPolicy("other", "p", on, "enforce", true))},
 		{"labels do not match", us(pod("team", "a", "node-a", "10.0.0.1", map[string]any{"app": "z"})), us(namespace("team", nil)),
