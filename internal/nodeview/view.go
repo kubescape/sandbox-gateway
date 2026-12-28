@@ -1,7 +1,8 @@
 // Package nodeview is the node controller's view of the cluster: the pods
-// scheduled on this node, and which of them a policy object with an http
-// section selects. Only those reach the redirect listener. The http sections
-// of those objects decide which routes stream bodies to the processor.
+// scheduled on this node, and which of them an active policy object selects,
+// with or without an http section. Only those reach the redirect listener. The
+// http sections of those objects decide which routes stream bodies to the
+// processor.
 package nodeview
 
 import (
@@ -17,8 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// Pod is one pod on the node that at least one policy object with an http
-// section selects.
+// Pod is one pod on the node that at least one active policy object selects.
 type Pod struct {
 	Namespace, Name string
 	// Addrs are the pod's own addresses. Envoy sees them as the source of the
@@ -71,6 +71,7 @@ type policy struct {
 	name      string
 	cluster   bool
 	enforce   bool
+	hasHTTP   bool
 	http      v1alpha1.HTTPSection
 	pods      labels.Selector
 	spaces    labels.Selector // cluster policies only
@@ -105,8 +106,9 @@ func readPod(u *unstructured.Unstructured) podInfo {
 }
 
 // readPolicy returns the object's selectors. ok is false
-// for an object that applies to nothing: no http section, mode "off", or a
-// selector that does not parse.
+// for an object that applies to nothing: mode "off", or a selector that does
+// not parse. An object with no http section brings its pods to the listener in
+// audit mode: node-agent redirects them for observation.
 func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 	var spec v1alpha1.PolicySpec
 	var podSel metav1.LabelSelector
@@ -133,13 +135,15 @@ func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 	default:
 		return policy{}, false
 	}
-	if spec.HTTP == nil || spec.Mode == "off" {
+	if spec.Mode == "off" {
 		return policy{}, false
 	}
-	p.http = *spec.HTTP
-	p.enforce = spec.Mode == v1alpha1.ModeEnforce || slices.ContainsFunc(p.http.Rules, func(r v1alpha1.HTTPRule) bool {
-		return r.Mode == v1alpha1.RuleEnforce && r.Action == v1alpha1.ActionDeny
-	})
+	if spec.HTTP != nil {
+		p.http, p.hasHTTP = *spec.HTTP, true
+		p.enforce = spec.Mode == v1alpha1.ModeEnforce || slices.ContainsFunc(p.http.Rules, func(r v1alpha1.HTTPRule) bool {
+			return r.Mode == v1alpha1.RuleEnforce && r.Action == v1alpha1.ActionDeny
+		})
+	}
 	var err error
 	if p.pods, err = metav1.LabelSelectorAsSelector(&podSel); err != nil {
 		return policy{}, false
@@ -226,7 +230,7 @@ func build(node string, pods, namespaces, policies []*unstructured.Unstructured)
 		snap.OnNode = append(snap.OnNode, a)
 	}
 	for i, p := range applying {
-		if used[i] {
+		if used[i] && p.hasHTTP {
 			snap.HTTP = append(snap.HTTP, p.http)
 		}
 	}

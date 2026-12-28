@@ -27,6 +27,9 @@ type Certs struct {
 	StartedAt *time.Time `json:"startedAt,omitempty"`
 	// PodUID is this pod's UID: node-agent moves the redirect here only once this pod's outbound limit is attached.
 	PodUID string `json:"podUID,omitempty"`
+	// PolicyWithoutHTTP: the redirect listener accepts a pod that only policies without an http section select.
+	// node-agent binds such a pod only when the gateway says so.
+	PolicyWithoutHTTP bool `json:"policyWithoutHTTP,omitempty"`
 }
 
 // Handler serves the socket's routes.
