@@ -747,7 +747,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if s.cfg.Exporter != nil {
 			t.capture = s.capturePolicy().Begin(t.rec.TransactionID, h[":scheme"], t.rec.Authority,
 				t.rec.Method, t.rec.Path, t.workload())
-			t.capture.Headers(capture.Request, t.rec.Method+" "+t.rec.Path, withHost(t.headers, t.rec.Authority))
+			t.capture.Headers(capture.Request, capture.RequestLine(t.rec.Method, t.rec.Path), withHost(t.headers, t.rec.Authority))
 		}
 		if !pre.CallEvaluate {
 			resp.DynamicMetadata = s.auditMeta(t)
@@ -852,7 +852,7 @@ func (s *Server) handle(stream extprocv3.ExternalProcessor_ProcessServer, t *txn
 		if ce := h["content-encoding"]; ce != "" && ce != "identity" {
 			t.rec.ContentEncoding = ce
 		}
-		t.capture.Headers(capture.Response, h[":status"], httpHeaders(v.ResponseHeaders.GetHeaders()))
+		t.capture.Headers(capture.Response, capture.StatusLine(h[":status"]), httpHeaders(v.ResponseHeaders.GetHeaders()))
 		// Events can be framed only in an uncompressed body.
 		kind := streamKind(h["content-type"])
 		plain := t.rec.ContentEncoding == ""
