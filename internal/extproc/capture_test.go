@@ -84,13 +84,13 @@ func TestCaptureFullTransaction(t *testing.T) {
 			respBody += string(f.Data)
 		}
 	}
-	if !strings.HasPrefix(reqHead, "POST /v1/messages\r\n") || !strings.Contains(reqHead, "Host: api.anthropic.com\r\n") {
+	if !strings.HasPrefix(reqHead, "POST /v1/messages HTTP/1.1\r\n") || !strings.Contains(reqHead, "Host: api.anthropic.com\r\n") {
 		t.Errorf("request headers %q", reqHead)
 	}
 	if strings.Contains(reqHead, "fake-token-for-tests") || !strings.Contains(reqHead, "Authorization: [masked]") {
 		t.Errorf("credential not masked: %q", reqHead)
 	}
-	if reqBodyGot != reqBody || respBody != strings.Join(respSSE, "") || !strings.HasPrefix(respHead, "200\r\n") {
+	if reqBodyGot != reqBody || respBody != strings.Join(respSSE, "") || !strings.HasPrefix(respHead, "HTTP/1.1 200 OK\r\n") {
 		t.Errorf("bodies not recorded whole: request %d bytes, response %q", len(reqBodyGot), respBody)
 	}
 }

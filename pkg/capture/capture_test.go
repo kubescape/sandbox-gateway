@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"net/http"
@@ -259,5 +260,35 @@ func TestParseDownloaded(t *testing.T) {
 		case !reflect.DeepEqual(got, tt.want):
 			t.Errorf("%s: got %+v, want %+v", tt.name, got, tt.want)
 		}
+	}
+}
+
+// SUB-10941: header blocks carry standard start lines, so net/http readers parse them.
+func TestStartLinesParse(t *testing.T) {
+	t.Parallel()
+	for status, want := range map[string]string{"200": "HTTP/1.1 200 OK", "101": "HTTP/1.1 101 Switching Protocols", "599": "HTTP/1.1 599", "": "HTTP/1.1 "} {
+		if got := StatusLine(status); got != want {
+			t.Errorf("StatusLine(%q) = %q, want %q", status, got, want)
+		}
+	}
+	r := NewPolicy(Config{DefaultLevel: LevelHeaders}, nil).
+		Begin("id", "https", "bedrock-runtime.us-east-1.amazonaws.com", "POST", "/model/m%3A0/converse", plugin.Workload{})
+	r.Headers(Request, RequestLine("POST", "/model/m%3A0/converse"),
+		http.Header{"Host": {"bedrock-runtime.us-east-1.amazonaws.com"}, "X-Amz-Security-Token": {"fake"}})
+	r.Headers(Response, StatusLine("200"), http.Header{"Content-Type": {"application/json"}})
+	tx, _ := r.Finish()
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(tx.Fragments[0].Data)))
+	if err != nil {
+		t.Fatalf("request block %q: %v", tx.Fragments[0].Data, err)
+	}
+	if req.Method != "POST" || req.URL.Path != "/model/m:0/converse" || req.Header.Get("X-Amz-Security-Token") != "[masked]" {
+		t.Errorf("request parsed as %s %s %v", req.Method, req.URL.Path, req.Header)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(tx.Fragments[1].Data)), nil)
+	if err != nil {
+		t.Fatalf("response block %q: %v", tx.Fragments[1].Data, err)
+	}
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("response parsed as %d %v", resp.StatusCode, resp.Header)
 	}
 }

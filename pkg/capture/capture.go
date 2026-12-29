@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/kubescape/sandbox-gateway/internal/hostname"
@@ -147,6 +148,20 @@ func validLevel(l Level) Level {
 		return l
 	}
 	return LevelNone
+}
+
+// RequestLine is the HTTP/1.1 request line for a header block, as the node-agent tap records it.
+func RequestLine(method, path string) string {
+	return method + " " + path + " HTTP/1.1"
+}
+
+// StatusLine is the HTTP/1.1 status line for a header block, as the node-agent tap records it.
+func StatusLine(status string) string {
+	code, err := strconv.Atoi(status)
+	if err != nil || http.StatusText(code) == "" {
+		return "HTTP/1.1 " + status
+	}
+	return "HTTP/1.1 " + status + " " + http.StatusText(code)
 }
 
 // headerBlock writes a start line and the headers, sorted and masked, in
