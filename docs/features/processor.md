@@ -126,7 +126,7 @@ The record carries `provider`, `model`, `model_unreadable`, `host_unverified`, `
 3. Otherwise the first matching allow, which beats every default. Allows are a union across objects, as in the kernel sections: an allow in an audit-mode object lifts an enforce-mode object's default deny, and an audit deny that also matches then stands over that default.
 4. Otherwise the section default for the traffic class: `mcp` for an MCP request (`Request.MCP` set; on a model provider's host only a JSON-RPC body or no body, see "MCP requests"), `llm` for a model provider endpoint, `other` for the rest. Across objects the most limiting default wins: an enforce deny, then an audit deny, then `audit`, then `allow`. `audit` and `allow` both pass. The rule is `default/<class>`.
 
-A rule's mode is its own `mode`, else `spec.mode` (audit when unset). A default has no mode and runs at `spec.mode`. A deny in audit mode passes with `would_deny`.
+A rule's mode is its own `mode`, else `spec.mode` (audit when unset). A default's mode is its class in `defaultMode` (`llm`, `mcp` or `other`), else `spec.mode`. Thus an `other: deny` default with `defaultMode: {other: enforce}` blocks under an audit `spec.mode`. A deny in audit mode passes with `would_deny`.
 
 A target's predicates are ANDed and the entries of each list ORed. A target with no predicate the gateway knows matches nothing, so an exception like that lifts nothing and a rule like that never widens.
 

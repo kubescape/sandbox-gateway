@@ -151,6 +151,31 @@ func TestAnEnforceDenyRuleEnforcesThePod(t *testing.T) {
 	}
 }
 
+// A deny default with its own enforce mode enforces the pod under an audit policy.
+func TestAnEnforceDenyDefaultEnforcesThePod(t *testing.T) {
+	withDefault := func(u *unstructured.Unstructured, other, mode string) *unstructured.Unstructured {
+		_ = unstructured.SetNestedField(u.Object, other, "spec", "http", "default", "other")
+		_ = unstructured.SetNestedField(u.Object, mode, "spec", "http", "defaultMode", "other")
+		return u
+	}
+	snap := build("node-a",
+		us(pod("team", "confined", "node-a", "10.0.0.1", map[string]any{"app": "confined"}),
+			pod("team", "recorded", "node-a", "10.0.0.2", map[string]any{"app": "recorded"}),
+			pod("team", "open", "node-a", "10.0.0.3", map[string]any{"app": "open"})),
+		us(namespace("team", nil)),
+		us(withDefault(nsPolicy("team", "c1", map[string]any{"app": "confined"}, "audit", true), "deny", "enforce"),
+			// Negative controls: a deny default in audit, and an allow default in enforce, which blocks nothing.
+			withDefault(nsPolicy("team", "r1", map[string]any{"app": "recorded"}, "audit", true), "deny", "audit"),
+			withDefault(nsPolicy("team", "o1", map[string]any{"app": "open"}, "audit", true), "allow", "enforce")))
+	got := map[string]bool{}
+	for _, p := range snap.Pods {
+		got[p.Name] = p.Enforce
+	}
+	if want := map[string]bool{"confined": true, "recorded": false, "open": false}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("enforce = %v, want %v", got, want)
+	}
+}
+
 // Only the http sections of policies selecting a pod on this node are kept.
 func TestHTTPSectionsOfPoliciesOnTheNode(t *testing.T) {
 	withRule := func(u *unstructured.Unstructured, rule string) *unstructured.Unstructured {

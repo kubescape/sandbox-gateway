@@ -497,6 +497,43 @@ rules:
 	}
 }
 
+// A default runs at its own mode, else spec.mode: an enforce other default blocks under an audit spec.mode.
+func TestDefaultOwnMode(t *testing.T) {
+	t.Parallel()
+	confined := section(t, "p", "audit", `
+default: {llm: deny, mcp: deny, other: deny}
+defaultMode: {llm: audit, other: enforce}
+rules:
+  - {name: approvedDestinations/http-names, target: {host: [api.github.com]}, action: allow, mode: enforce}
+`)
+	check(t, evaluate(t, "example.com", "/", ``, confined),
+		want{plugin.ActionDeny, plugin.ModeEnforce, "default/other", "p", false})
+	check(t, evaluate(t, "api.github.com", "/", ``, confined),
+		want{plugin.ActionAllow, plugin.ModeEnforce, "approvedDestinations/http-names", "p", false})
+	check(t, evaluate(t, "api.anthropic.com", "/v1/messages", `{"model":"x"}`, confined),
+		want{plugin.ActionDeny, plugin.ModeAudit, "default/llm", "p", true})
+	// mcp has no mode of its own here, so it runs at spec.mode.
+	check(t, evaluateMCP(t, "mcp.example.com", calls(call("tools/list", "1")), false, confined),
+		want{plugin.ActionDeny, plugin.ModeAudit, "default/mcp", "p", true})
+
+	// An audit default only records under an enforce spec.mode.
+	recorded := section(t, "q", "enforce", `
+default: {llm: allow, mcp: allow, other: deny}
+defaultMode: {other: audit}
+`)
+	check(t, evaluate(t, "example.com", "/", ``, recorded),
+		want{plugin.ActionDeny, plugin.ModeAudit, "default/other", "q", true})
+
+	// Policy off still wins over a default's own mode.
+	off := section(t, "off", "off", `
+default: {llm: deny, mcp: deny, other: deny}
+defaultMode: {llm: enforce, mcp: enforce, other: enforce}
+`)
+	if v := evaluate(t, "example.com", "/", ``, off); v.Action != "" {
+		t.Errorf("a policy in mode off decided: %+v", v)
+	}
+}
+
 // An object with no http section takes no part in the verdict.
 func TestNoHTTPSectionIsNotActive(t *testing.T) {
 	t.Parallel()

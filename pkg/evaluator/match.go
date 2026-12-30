@@ -22,9 +22,9 @@ const (
 
 // Traffic classes, as the section default names them.
 const (
-	ClassLLM   = "llm"
-	ClassMCP   = "mcp"
-	ClassOther = "other"
+	ClassLLM   = v1alpha1.HTTPClassLLM
+	ClassMCP   = v1alpha1.HTTPClassMCP
+	ClassOther = v1alpha1.HTTPClassOther
 )
 
 // request is what the rules look at, derived once per request.
