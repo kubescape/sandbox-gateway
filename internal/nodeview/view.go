@@ -158,10 +158,12 @@ func readPolicy(u *unstructured.Unstructured) (policy, bool) {
 
 // defaultEnforces reports a deny default whose own mode is enforce.
 func defaultEnforces(s v1alpha1.HTTPSection) bool {
-	m, d := s.DefaultMode, s.Default
-	return m != nil && ((d.LLM == v1alpha1.HTTPDefaultDeny && m.LLM == v1alpha1.RuleEnforce) ||
-		(d.MCP == v1alpha1.HTTPDefaultDeny && m.MCP == v1alpha1.RuleEnforce) ||
-		(d.Other == v1alpha1.HTTPDefaultDeny && m.Other == v1alpha1.RuleEnforce))
+	for _, class := range []string{v1alpha1.HTTPClassLLM, v1alpha1.HTTPClassMCP, v1alpha1.HTTPClassOther} {
+		if s.Default.For(class) == v1alpha1.HTTPDefaultDeny && s.DefaultMode.For(class) == v1alpha1.RuleEnforce {
+			return true
+		}
+	}
+	return false
 }
 
 func (p policy) selects(pod podInfo, namespaceLabels map[string]map[string]string) bool {

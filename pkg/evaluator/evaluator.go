@@ -223,7 +223,7 @@ func defaultHit(active []*plugin.PolicySection, classes ...string) hit {
 	bestRank := -1
 	for _, class := range classes {
 		for _, s := range active {
-			a := defaultFor(s.HTTP.Default, class)
+			a := s.HTTP.Default.For(class)
 			h := hit{s: s, action: plugin.ActionAllow, mode: defaultMode(s, class), rule: RuleDefaultPrefix + class}
 			if a == v1alpha1.HTTPDefaultDeny {
 				h.action = plugin.ActionDeny
@@ -238,31 +238,10 @@ func defaultHit(active []*plugin.PolicySection, classes ...string) hit {
 
 // defaultMode is the class default's own mode, else spec.mode.
 func defaultMode(s *plugin.PolicySection, class string) string {
-	if m := s.HTTP.DefaultMode; m != nil {
-		var mode v1alpha1.RuleMode
-		switch class {
-		case ClassLLM:
-			mode = m.LLM
-		case ClassMCP:
-			mode = m.MCP
-		default:
-			mode = m.Other
-		}
-		if mode != "" {
-			return string(mode)
-		}
+	if m := s.HTTP.DefaultMode.For(class); m != "" {
+		return string(m)
 	}
 	return sectionMode(s)
-}
-
-func defaultFor(d v1alpha1.HTTPDefault, class string) v1alpha1.HTTPDefaultAction {
-	switch class {
-	case ClassLLM:
-		return d.LLM
-	case ClassMCP:
-		return d.MCP
-	}
-	return d.Other
 }
 
 // limitRank orders defaults from least to most limiting.
