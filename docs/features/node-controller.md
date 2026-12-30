@@ -477,7 +477,7 @@ Pods the view leaves out:
 - a pod on another node, a pod with no address yet, and a pod that has finished (its address may already belong to another pod);
 - a pod on the host network. Its connections carry the node's address, which every host process shares, so it never reaches the redirect listener.
 
-A pod is in enforce mode (`Pod.Enforce`) when any policy object that applies to it has `spec.mode: enforce`, or an `http` deny rule with `mode: enforce` (a rule's own mode overrides the policy's, as in the evaluator; an enforce allow rule blocks nothing); otherwise it is audited. With the module, the mode picks the pod's L4 chain.
+A pod is in enforce mode (`Pod.Enforce`) when any policy object that applies to it has `spec.mode: enforce`, or an `http` deny rule with `mode: enforce`, or a `deny` default whose own `defaultMode` is `enforce` (a rule's or a default's own mode overrides the policy's, as in the evaluator; an enforce allow rule or allow default blocks nothing); otherwise it is audited. With the module, the mode picks the pod's L4 chain.
 
 `Snapshot.HTTP` holds the `http` sections of the policy objects that have one and select at least one pod on the node, in namespace and name order. The routes read them (see "Body mode per route").
 
